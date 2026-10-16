@@ -1,0 +1,10 @@
+{
+  "name": "nova-benchmarks",
+  "version": "0.1.0",
+  "type": "module",
+  "private": true,
+  "description": "Repeatable performance and low-memory benchmark fixtures for Nova platform",
+  "scripts": {
+    "benchmark": "node run.js"
+  }
+}

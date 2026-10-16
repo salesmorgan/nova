@@ -1,0 +1,20 @@
+{
+  "small": {
+    "name": "small-card-component",
+    "description": "Simple hero banner with title and button (typical small document)",
+    "nodeCount": 15,
+    "sourceText": "component HeroBanner {\n  state title = \"Welcome to Nova\"\n  \n  render {\n    view(class: \"hero-container\") {\n      text(content: title, class: \"hero-title\")\n      button(label: \"Get Started\", onClick: \"handleStart()\", class: \"primary-btn\")\n    }\n  }\n}"
+  },
+  "medium": {
+    "name": "medium-dashboard-view",
+    "description": "Multi-section dashboard view with navigation, cards, and data list (approx 150 nodes)",
+    "nodeCount": 150,
+    "repeats": 10
+  },
+  "large": {
+    "name": "large-enterprise-page",
+    "description": "Synthetic large complex document stress test (approx 1500 nodes)",
+    "nodeCount": 1500,
+    "repeats": 100
+  }
+}

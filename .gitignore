@@ -1,8 +1,6 @@
 # Dependencies
 node_modules/
 .pnpm-store/
-jspm_packages/
-bower_components/
 
 # Rust build artifacts
 target/
@@ -11,22 +9,9 @@ Cargo.lock
 # Build outputs
 dist/
 build/
-out/
-.output/
 *.tsbuildinfo
 
-# Coverage and caches
-coverage/
-.nyc_output/
-.cache/
-.parcel-cache/
-
-# Environment files
-.env
-.env.*
-!.env.example
-
-# OS & Editor files
+# OS & Editor
 .DS_Store
 Thumbs.db
 .vscode/
