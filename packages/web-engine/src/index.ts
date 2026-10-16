@@ -26,18 +26,22 @@ export class WebCompiler {
     const liveReloadScript = options.enableLiveReload
       ? `
     <script>
-      // Nova Lightweight Polling Live-Reload
-      let lastVer = null;
-      setInterval(async () => {
-        try {
-          const res = await fetch('/__nova_status');
-          const data = await res.json();
-          if (lastVer !== null && data.version !== lastVer) {
-            window.location.reload();
-          }
-          lastVer = data.version;
-        } catch (e) {}
-      }, 500);
+      // Nova Event-Driven Live Reload (Zero Idle CPU)
+      const evtSource = new EventSource('/__nova_live');
+      evtSource.onmessage = function(event) {
+        if (event.data === 'reload') {
+          window.location.reload();
+        }
+      };
+
+      // Nova Zero-GPU Throttle: Freeze animations & repaints when tab is backgrounded
+      document.addEventListener('visibilitychange', () => {
+        if (document.hidden) {
+          document.body.classList.add('nova-paused');
+        } else {
+          document.body.classList.remove('nova-paused');
+        }
+      });
     </script>`
       : "";
 
@@ -55,6 +59,12 @@ export class WebCompiler {
     .hero-title { font-size: 2rem; font-weight: bold; margin-bottom: 1rem; color: #38bdf8; }
     .primary-btn { background: #38bdf8; color: #0f172a; border: none; padding: 0.75rem 1.5rem; border-radius: 8px; font-weight: 600; cursor: pointer; transition: background 0.2s; }
     .primary-btn:hover { background: #0284c7; }
+
+    /* Low-GPU Optimization Rules */
+    body.nova-paused *, body.nova-paused *::before, body.nova-paused *::after {
+      animation-play-state: paused !important;
+      transition: none !important;
+    }
   </style>
 </head>
 <body>
@@ -116,13 +126,24 @@ export class DevServer {
   private server?: http.Server;
   private currentVersion = 1;
   private compiler = new WebCompiler();
+  private sseClients: Set<http.ServerResponse> = new Set();
 
   public start(entryFile: string, port = 3000): Promise<number> {
     return new Promise((resolve, reject) => {
       this.server = http.createServer((req, res) => {
-        if (req.url === "/__nova_status") {
-          res.writeHead(200, { "Content-Type": "application/json" });
-          res.end(JSON.stringify({ version: this.currentVersion }));
+        // SSE Event-Stream endpoint for 0-idle-CPU live reload
+        if (req.url === "/__nova_live") {
+          res.writeHead(200, {
+            "Content-Type": "text/event-stream",
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+          });
+          res.write("data: connected\n\n");
+          this.sseClients.add(res);
+
+          req.on("close", () => {
+            this.sseClients.delete(res);
+          });
           return;
         }
 
@@ -170,10 +191,24 @@ export class DevServer {
 
   public notifyUpdate(): void {
     this.currentVersion++;
+    for (const client of this.sseClients) {
+      try {
+        client.write("data: reload\n\n");
+      } catch {
+        this.sseClients.delete(client);
+      }
+    }
   }
 
   public stop(): Promise<void> {
     return new Promise((resolve) => {
+      for (const client of this.sseClients) {
+        try {
+          client.end();
+        } catch {}
+      }
+      this.sseClients.clear();
+
       if (this.server) {
         this.server.close(() => resolve());
       } else {

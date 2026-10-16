@@ -7,6 +7,7 @@
 import { performance } from "node:perf_hooks";
 import { BoundedLRUCache, BoundedTaskQueue, CancellationTokenSource } from "../packages/core/dist/index.js";
 import { DiagnosticCodes } from "../packages/diagnostics/dist/index.js";
+import { Tokenizer, Parser } from "../packages/language/dist/index.js";
 import fixtures from "./fixtures.json" with { type: "json" };
 
 function formatBytes(bytes) {
@@ -136,6 +137,42 @@ for (const test of testSizes) {
   console.log(`  Latency:     ${duration.toFixed(3)} ms`);
   console.log(`  Heap Delta:  ${formatBytes(Math.max(0, memAfter - memBefore))}`);
 }
+
+// Benchmark 4: Optimized Zero-Copy Tokenizer & AST Parser Throughput
+console.log(`\n--- Test 4: Zero-Copy Tokenizer & Parser Real Throughput ---`);
+
+const sampleTemplate = `component DashboardHero {
+  render {
+    view(class: "hero-section") {
+      text(content: "Welcome to High Performance Nova Platform")
+      button(label: "Deploy Now", class: "primary-action")
+      view(class: "stats-grid") {
+        text(content: "Latency: < 1ms")
+        text(content: "Idle CPU: 0.0%")
+        text(content: "RAM: < 50MB")
+      }
+    }
+  }
+}`.repeat(50); // 50 repeats = realistic medium/large document template
+
+const tokStart = performance.now();
+const heapBeforeTok = process.memoryUsage().heapUsed;
+const tokenizer = new Tokenizer(sampleTemplate);
+const tokens = tokenizer.tokenize();
+const tokDuration = performance.now() - tokStart;
+
+const parseStart = performance.now();
+const parser = new Parser(tokens);
+const parseResult = parser.parse();
+const parseDuration = performance.now() - parseStart;
+const heapAfterTok = process.memoryUsage().heapUsed;
+
+console.log(`- Source Length:        ${sampleTemplate.length} characters`);
+console.log(`- Tokens Generated:     ${tokens.length}`);
+console.log(`- Tokenization Latency: ${tokDuration.toFixed(3)} ms`);
+console.log(`- Parsing Latency:      ${parseDuration.toFixed(3)} ms`);
+console.log(`- Heap Delta:           ${formatBytes(Math.max(0, heapAfterTok - heapBeforeTok))}`);
+console.log(`- Root AST Nodes:       <${parseResult.root?.tag}> with ${parseResult.root?.children.length} direct children`);
 
 const finalMem = getMemorySnapshot();
 console.log(`\n==================================================================`);
