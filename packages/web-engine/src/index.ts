@@ -34,6 +34,26 @@ export function sanitizeCssValue(val: string | number): string {
   return escapeHtml(str);
 }
 
+export function sanitizeAttributeValue(attrName: string, val: string | number | boolean): string {
+  const str = String(val);
+  const lowerName = attrName.toLowerCase();
+
+  // Strip inline JS event handlers if passed as attributes
+  if (lowerName.startsWith("on")) {
+    return "";
+  }
+
+  // Sanitize URLs in href, src, action
+  if (lowerName === "href" || lowerName === "src" || lowerName === "action") {
+    const trimmed = str.trim().toLowerCase();
+    if (trimmed.startsWith("javascript:") || trimmed.startsWith("vbscript:") || trimmed.startsWith("data:text/html")) {
+      return "#";
+    }
+  }
+
+  return escapeHtml(str);
+}
+
 export class WebCompiler {
   /**
    * Compiles an ElementNode tree into valid semantic HTML5 with strict context escaping.
@@ -101,11 +121,12 @@ export class WebCompiler {
     if (node.tag === "image") htmlTag = "img";
 
     const attrs: string[] = [];
-    if (node.attributes.class) {
-      attrs.push(`class="${escapeHtml(String(node.attributes.class))}"`);
-    }
-    if (node.attributes.id) {
-      attrs.push(`id="${escapeHtml(String(node.attributes.id))}"`);
+    for (const [k, v] of Object.entries(node.attributes)) {
+      if (k === "content" || k === "label") continue; // Rendered into element inner content
+      const sanitized = sanitizeAttributeValue(k, v);
+      if (sanitized) {
+        attrs.push(`${escapeHtml(k)}="${sanitized}"`);
+      }
     }
 
     const inlineStyles = Object.entries(node.styles)

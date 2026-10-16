@@ -24,9 +24,16 @@ function getMemorySnapshot() {
   };
 }
 
+import os from "node:os";
+
 console.log("==================================================================");
-console.log(" Nova Low-Memory & Performance Benchmark Baseline");
-console.log(" Target: Low-end PC (4 GB RAM, Dual-core CPU)");
+console.log(" Nova Repeatable Performance Benchmark Harness");
+console.log(" Platform Specs:");
+console.log(` - OS:         ${os.type()} ${os.release()} (${os.arch()})`);
+console.log(` - CPU:        ${os.cpus()[0]?.model || "Unknown"} (${os.cpus().length} cores)`);
+console.log(` - Total RAM:  ${formatBytes(os.totalmem())}`);
+console.log(` - Free RAM:   ${formatBytes(os.freemem())}`);
+console.log(` - Node.js:    ${process.version}`);
 console.log("==================================================================");
 
 const baselineMem = getMemorySnapshot();
@@ -76,7 +83,6 @@ for (let i = 0; i < 20; i++) {
 
   queue.enqueue(async (token) => {
     token.throwIfCancelled();
-    // Simulate lightweight syntax check
     await new Promise((resolve) => setTimeout(resolve, 5));
     token.throwIfCancelled();
     executedTasks++;
@@ -138,45 +144,51 @@ for (const test of testSizes) {
   console.log(`  Heap Delta:  ${formatBytes(Math.max(0, memAfter - memBefore))}`);
 }
 
-// Benchmark 4: Optimized Zero-Copy Tokenizer & AST Parser Throughput
-console.log(`\n--- Test 4: Zero-Copy Tokenizer & Parser Real Throughput ---`);
+// Benchmark 4: Statistical Sampling (Median, p95) of Parser at Multiple Source Sizes
+console.log(`\n--- Test 4: Parser Latency Statistical Distribution (50 samples each) ---`);
 
-const sampleTemplate = `component DashboardHero {
-  render {
-    view(class: "hero-section") {
-      text(content: "Welcome to High Performance Nova Platform")
-      button(label: "Deploy Now", class: "primary-action")
-      view(class: "stats-grid") {
-        text(content: "Latency: < 1ms")
-        text(content: "Idle CPU: 0.0%")
-        text(content: "RAM: < 50MB")
-      }
-    }
+function benchmarkSnippet(snippet, samples = 50) {
+  // Warmup pass
+  for (let w = 0; w < 5; w++) {
+    const t = new Tokenizer(snippet).tokenize();
+    new Parser(t).parse();
   }
-}`.repeat(50); // 50 repeats = realistic medium/large document template
 
-const tokStart = performance.now();
-const heapBeforeTok = process.memoryUsage().heapUsed;
-const tokenizer = new Tokenizer(sampleTemplate);
-const tokens = tokenizer.tokenize();
-const tokDuration = performance.now() - tokStart;
+  const timings = [];
+  for (let s = 0; s < samples; s++) {
+    const t0 = performance.now();
+    const tokens = new Tokenizer(snippet).tokenize();
+    new Parser(tokens).parse();
+    timings.push(performance.now() - t0);
+  }
 
-const parseStart = performance.now();
-const parser = new Parser(tokens);
-const parseResult = parser.parse();
-const parseDuration = performance.now() - parseStart;
-const heapAfterTok = process.memoryUsage().heapUsed;
+  timings.sort((a, b) => a - b);
+  const p50 = timings[Math.floor(timings.length * 0.5)];
+  const p95 = timings[Math.floor(timings.length * 0.95)];
+  return { p50, p95, min: timings[0], max: timings[timings.length - 1] };
+}
 
-console.log(`- Source Length:        ${sampleTemplate.length} characters`);
-console.log(`- Tokens Generated:     ${tokens.length}`);
-console.log(`- Tokenization Latency: ${tokDuration.toFixed(3)} ms`);
-console.log(`- Parsing Latency:      ${parseDuration.toFixed(3)} ms`);
-console.log(`- Heap Delta:           ${formatBytes(Math.max(0, heapAfterTok - heapBeforeTok))}`);
-console.log(`- Root AST Nodes:       <${parseResult.root?.tag}> with ${parseResult.root?.children.length} direct children`);
+const smallSnippet = `component S { render { view { text(content: "hi") } } }`;
+const medSnippet = `component M { render { view { text(content: "hello") button(label: "click") } } }`.repeat(20);
+const largeSnippet = `component L { render { view { text(content: "enterprise") button(label: "action") } } }`.repeat(200);
+
+const smallStats = benchmarkSnippet(smallSnippet);
+const medStats = benchmarkSnippet(medSnippet);
+const largeStats = benchmarkSnippet(largeSnippet);
+
+console.log(`[Small Source: ${smallSnippet.length} chars]`);
+console.log(`  Median (p50): ${smallStats.p50.toFixed(4)} ms | p95: ${smallStats.p95.toFixed(4)} ms`);
+console.log(`[Medium Source: ${medSnippet.length} chars]`);
+console.log(`  Median (p50): ${medStats.p50.toFixed(4)} ms | p95: ${medStats.p95.toFixed(4)} ms`);
+console.log(`[Large Source: ${largeSnippet.length} chars]`);
+console.log(`  Median (p50): ${largeStats.p50.toFixed(4)} ms | p95: ${largeStats.p95.toFixed(4)} ms`);
 
 const finalMem = getMemorySnapshot();
+const passesMemoryTarget = finalMem.rss < 250 * 1024 * 1024;
+
 console.log(`\n==================================================================`);
-console.log(` Final Process State:`);
-console.log(` RSS:       ${formatBytes(finalMem.rss)} (well within 250 MB idle budget)`);
-console.log(` Heap Used: ${formatBytes(finalMem.heapUsed)}`);
+console.log(` Measured Process Status:`);
+console.log(` - RSS:       ${formatBytes(finalMem.rss)}`);
+console.log(` - Heap:      ${formatBytes(finalMem.heapUsed)}`);
+console.log(` - Budget Check (< 250 MB): ${passesMemoryTarget ? "PASS" : "FAIL"}`);
 console.log(`==================================================================\n`);

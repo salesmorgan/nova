@@ -108,7 +108,11 @@ export class ProjectDocument {
   }
 
   public get model(): Readonly<DocumentModel> {
-    return this.document;
+    return {
+      uri: this.document.uri,
+      version: this.document.version,
+      root: JSON.parse(JSON.stringify(this.document.root)),
+    };
   }
 
   public get version(): number {

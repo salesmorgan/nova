@@ -127,7 +127,6 @@ describe("Nova Review Baseline Tests", () => {
 
   it("Security: DevServer must bind to 127.0.0.1 by default", async () => {
     const server = new DevServer();
-    // Default loopback host parameter verification
     expect(server.host).toBe("127.0.0.1");
   });
 
@@ -142,7 +141,70 @@ describe("Nova Review Baseline Tests", () => {
     }
 
     await queue.drain();
-    // Only the latest revision should have executed
     expect(executedCount).toBe(1);
+  });
+
+  it("Security: Unsafe URL schemes (javascript:, vbscript:, data:) in attributes must be disarmed", () => {
+    const compiler = new WebCompiler();
+    const node = {
+      id: "link-node",
+      tag: "view",
+      attributes: {
+        href: "javascript:alert(document.cookie)",
+        src: "vbscript:msgbox",
+        action: "data:text/html,<script>alert(1)</script>",
+        onclick: "exploit()" // inline JS handler
+      },
+      styles: {},
+      children: []
+    };
+
+    const html = compiler.compileToHtml(node);
+    expect(html).not.toContain("javascript:");
+    expect(html).not.toContain("vbscript:");
+    expect(html).not.toContain("data:text/html");
+    expect(html).not.toContain("onclick="); // Stripped
+  });
+
+  it("Project Model: External code cannot mutate internal document state via model getter", () => {
+    const docModel: DocumentModel = {
+      uri: "test.nova",
+      version: 1,
+      root: { id: "root", tag: "view", attributes: {}, styles: {}, children: [] }
+    };
+    const doc = new ProjectDocument(docModel);
+
+    const snapshot = doc.model;
+    // Attempt external mutation directly on returned object
+    (snapshot.root.attributes as any).injected = "mutation";
+
+    // Verify internal state remains uncorrupted
+    expect(doc.model.root.attributes.injected).toBeUndefined();
+  });
+
+  it("Language & Compiler: End-to-end compilation generates valid website structure", () => {
+    const source = `component ProfilePage {
+      render {
+        view(class: "profile-card") {
+          text(content: "Alice Developer", class: "name-text")
+          button(label: "Connect", class: "btn-connect")
+        }
+      }
+    }`;
+
+    const tokens = new Tokenizer(source).tokenize();
+    const parser = new Parser(tokens, "profile.nova");
+    const result = parser.parse();
+
+    expect(result.diagnostics).toHaveLength(0);
+    expect(result.root).toBeDefined();
+
+    const compiler = new WebCompiler();
+    const html = compiler.compileToHtml(result.root!, { title: "User Profile" });
+
+    expect(html).toContain("<!DOCTYPE html>");
+    expect(html).toContain("<title>User Profile</title>");
+    expect(html).toContain("<p class=\"name-text\">Alice Developer</p>");
+    expect(html).toContain("<button class=\"btn-connect\">Connect</button>");
   });
 });
