@@ -1,0 +1,24 @@
+{
+  "name": "@nova/cli",
+  "version": "0.1.0",
+  "description": "Developer command-line interface for the Nova platform",
+  "bin": {
+    "nova": "./dist/bin.js"
+  },
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "scripts": {
+    "build": "tsc",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@nova/core": "workspace:*",
+    "@nova/diagnostics": "workspace:*",
+    "@nova/language": "workspace:*",
+    "@nova/project-model": "workspace:*"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "typescript": "^5.8.0"
+  }
+}
