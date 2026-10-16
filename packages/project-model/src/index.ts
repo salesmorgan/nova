@@ -129,6 +129,15 @@ export class ProjectDocument {
     }
   }
 
+  private unindex(node: ElementNode): void {
+    this.nodeIndex.delete(node.id);
+    for (const child of node.children) {
+      if (typeof child !== "string") {
+        this.unindex(child);
+      }
+    }
+  }
+
   /**
    * Apply an atomic operation with inverse recorded for undo/redo.
    */
@@ -183,7 +192,7 @@ export class ProjectDocument {
           op.previousIndex = idx;
           op.removedNode = target;
           parent.children.splice(idx, 1);
-          this.nodeIndex.delete(target!.id);
+          this.unindex(target!);
         }
         break;
       }
@@ -233,7 +242,7 @@ export class ProjectDocument {
           const idx = parent.children.indexOf(op.node);
           if (idx !== -1) {
             parent.children.splice(idx, 1);
-            this.nodeIndex.delete(op.node.id);
+            this.unindex(op.node);
           }
         }
         break;
