@@ -6,6 +6,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { Tokenizer, Parser } from "@nova/language";
 import { NovaProjectManifest } from "@nova/project-model";
+import { WebCompiler } from "@nova/web-engine";
 
 export function initProject(projectDir: string, projectName: string): void {
   const targetPath = path.resolve(projectDir, projectName);
@@ -89,4 +90,57 @@ export function checkProject(projectDir: string): void {
     }
     console.log("");
   }
+}
+
+export function buildProject(projectDir: string, outDir = "dist"): void {
+  const manifestPath = path.join(projectDir, "nova.project.json");
+  if (!fs.existsSync(manifestPath)) {
+    console.error(`Error: No 'nova.project.json' found in ${projectDir}`);
+    process.exit(1);
+  }
+
+  const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf-8")) as NovaProjectManifest;
+  const entryFile = path.resolve(projectDir, manifest.entry);
+
+  if (!fs.existsSync(entryFile)) {
+    console.error(`Error: Entry file '${manifest.entry}' not found.`);
+    process.exit(1);
+  }
+
+  const source = fs.readFileSync(entryFile, "utf-8");
+  const tokenizer = new Tokenizer(source);
+  const parser = new Parser(tokenizer.tokenize(), entryFile);
+  const result = parser.parse();
+
+  if (!result.root) {
+    console.error("Build failed: No root element parsed.");
+    process.exit(1);
+  }
+
+  const compiler = new WebCompiler();
+  const html = compiler.compileToHtml(result.root, { title: manifest.name });
+
+  const targetOut = path.resolve(projectDir, outDir);
+  fs.mkdirSync(targetOut, { recursive: true });
+  fs.writeFileSync(path.join(targetOut, "index.html"), html, "utf-8");
+
+  console.log(`\n  Build complete! Output emitted to '${outDir}/index.html'\n`);
+}
+
+export async function devProject(projectDir: string, port = 3000): Promise<void> {
+  const manifestPath = path.join(projectDir, "nova.project.json");
+  if (!fs.existsSync(manifestPath)) {
+    console.error(`Error: No 'nova.project.json' found in ${projectDir}`);
+    process.exit(1);
+  }
+
+  const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf-8")) as NovaProjectManifest;
+  const entryFile = path.resolve(projectDir, manifest.entry);
+
+  const { DevServer } = await import("@nova/web-engine");
+  const server = new DevServer();
+  await server.start(entryFile, port);
+
+  console.log(`\n  Nova dev server running at: http://localhost:${port}`);
+  console.log(`  Live preview watching: ${manifest.entry}\n`);
 }

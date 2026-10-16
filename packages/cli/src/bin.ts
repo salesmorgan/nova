@@ -4,7 +4,7 @@
  * Nova CLI Entry Point
  */
 
-import { initProject, checkProject } from "./index.js";
+import { initProject, checkProject, buildProject, devProject } from "./index.js";
 
 const args = process.argv.slice(2);
 const command = args[0];
@@ -19,6 +19,8 @@ Usage:
 Commands:
   init <name>       Initialize a new Nova project in a directory
   check             Check current directory project syntax and diagnostics
+  build             Compile .nova component into production HTML/CSS
+  dev               Start lightweight local preview server
   version           Print Nova version
   help              Show this help message
 `);
@@ -32,6 +34,15 @@ switch (command) {
   }
   case "check": {
     checkProject(process.cwd());
+    break;
+  }
+  case "build": {
+    buildProject(process.cwd());
+    break;
+  }
+  case "dev": {
+    const port = args[1] ? parseInt(args[1], 10) : 3000;
+    void devProject(process.cwd(), port);
     break;
   }
   case "version":

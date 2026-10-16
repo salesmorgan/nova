@@ -26,6 +26,9 @@ importers:
       '@nova/project-model':
         specifier: workspace:*
         version: link:../project-model
+      '@nova/web-engine':
+        specifier: workspace:*
+        version: link:../web-engine
     devDependencies:
       '@types/node':
         specifier: ^22.0.0
@@ -71,6 +74,28 @@ importers:
         specifier: workspace:*
         version: link:../diagnostics
     devDependencies:
+      typescript:
+        specifier: ^5.8.0
+        version: 5.9.3
+
+  packages/web-engine:
+    dependencies:
+      '@nova/core':
+        specifier: workspace:*
+        version: link:../core
+      '@nova/diagnostics':
+        specifier: workspace:*
+        version: link:../diagnostics
+      '@nova/language':
+        specifier: workspace:*
+        version: link:../language
+      '@nova/project-model':
+        specifier: workspace:*
+        version: link:../project-model
+    devDependencies:
+      '@types/node':
+        specifier: ^22.0.0
+        version: 22.20.5
       typescript:
         specifier: ^5.8.0
         version: 5.9.3

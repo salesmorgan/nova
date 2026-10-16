@@ -1,0 +1,184 @@
+/**
+ * @nova/web-engine - HTML/CSS Compiler & Lightweight Dev Server
+ * Renders Nova ElementNode trees to standard web output without third-party frameworks.
+ */
+
+import * as http from "node:http";
+import * as fs from "node:fs";
+import * as path from "node:path";
+import { ElementNode } from "@nova/project-model";
+import { Tokenizer, Parser } from "@nova/language";
+
+export interface CompileOptions {
+  title?: string;
+  enableLiveReload?: boolean;
+  port?: number;
+}
+
+export class WebCompiler {
+  /**
+   * Compiles an ElementNode tree into valid semantic HTML5.
+   */
+  public compileToHtml(root: ElementNode, options: CompileOptions = {}): string {
+    const title = options.title || "Nova App";
+    const bodyHtml = this.renderNode(root);
+
+    const liveReloadScript = options.enableLiveReload
+      ? `
+    <script>
+      // Nova Lightweight Polling Live-Reload
+      let lastVer = null;
+      setInterval(async () => {
+        try {
+          const res = await fetch('/__nova_status');
+          const data = await res.json();
+          if (lastVer !== null && data.version !== lastVer) {
+            window.location.reload();
+          }
+          lastVer = data.version;
+        } catch (e) {}
+      }, 500);
+    </script>`
+      : "";
+
+    return `<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>${title}</title>
+  <style>
+    /* Default Nova Engine Canvas CSS */
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; background: #0f172a; color: #f8fafc; padding: 2rem; }
+    .app-container { max-width: 800px; margin: 0 auto; background: #1e293b; border-radius: 12px; padding: 2rem; box-shadow: 0 4px 6px -1px rgb(0 0 0 / 0.1); }
+    .hero-title { font-size: 2rem; font-weight: bold; margin-bottom: 1rem; color: #38bdf8; }
+    .primary-btn { background: #38bdf8; color: #0f172a; border: none; padding: 0.75rem 1.5rem; border-radius: 8px; font-weight: 600; cursor: pointer; transition: background 0.2s; }
+    .primary-btn:hover { background: #0284c7; }
+  </style>
+</head>
+<body>
+  ${bodyHtml}
+  ${liveReloadScript}
+</body>
+</html>`;
+  }
+
+  private renderNode(node: ElementNode): string {
+    // Tag mapping
+    let htmlTag = "div";
+    if (node.tag === "text") htmlTag = "p";
+    if (node.tag === "button") htmlTag = "button";
+    if (node.tag === "image") htmlTag = "img";
+
+    const attrs: string[] = [];
+    if (node.attributes.class) {
+      attrs.push(`class="${node.attributes.class}"`);
+    }
+    if (node.attributes.id) {
+      attrs.push(`id="${node.attributes.id}"`);
+    }
+
+    const inlineStyles = Object.entries(node.styles)
+      .map(([k, v]) => `${this.camelToKebab(k)}: ${v}`)
+      .join("; ");
+    if (inlineStyles) {
+      attrs.push(`style="${inlineStyles}"`);
+    }
+
+    const attrStr = attrs.length > 0 ? " " + attrs.join(" ") : "";
+    let content = "";
+
+    if (node.attributes.content) {
+      content += String(node.attributes.content);
+    }
+    if (node.attributes.label) {
+      content += String(node.attributes.label);
+    }
+
+    for (const child of node.children) {
+      if (typeof child === "string") {
+        content += child;
+      } else {
+        content += this.renderNode(child);
+      }
+    }
+
+    return `<${htmlTag}${attrStr}>${content}</${htmlTag}>`;
+  }
+
+  private camelToKebab(str: string): string {
+    return str.replace(/([a-z0-9])([A-Z])/g, "$1-$2").toLowerCase();
+  }
+}
+
+export class DevServer {
+  private server?: http.Server;
+  private currentVersion = 1;
+  private compiler = new WebCompiler();
+
+  public start(entryFile: string, port = 3000): Promise<number> {
+    return new Promise((resolve, reject) => {
+      this.server = http.createServer((req, res) => {
+        if (req.url === "/__nova_status") {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ version: this.currentVersion }));
+          return;
+        }
+
+        try {
+          if (!fs.existsSync(entryFile)) {
+            res.writeHead(404, { "Content-Type": "text/plain" });
+            res.end(`Entry file ${entryFile} not found.`);
+            return;
+          }
+
+          const source = fs.readFileSync(entryFile, "utf-8");
+          const tokenizer = new Tokenizer(source);
+          const tokens = tokenizer.tokenize();
+          const parser = new Parser(tokens, entryFile);
+          const result = parser.parse();
+
+          if (!result.root) {
+            res.writeHead(500, { "Content-Type": "text/plain" });
+            res.end("Failed to parse component root.");
+            return;
+          }
+
+          const html = this.compiler.compileToHtml(result.root, {
+            enableLiveReload: true,
+            title: path.basename(entryFile),
+          });
+
+          res.writeHead(200, { "Content-Type": "text/html" });
+          res.end(html);
+        } catch (err) {
+          res.writeHead(500, { "Content-Type": "text/plain" });
+          res.end(`Compilation error: ${String(err)}`);
+        }
+      });
+
+      this.server.listen(port, () => {
+        resolve(port);
+      });
+
+      this.server.on("error", (err) => {
+        reject(err);
+      });
+    });
+  }
+
+  public notifyUpdate(): void {
+    this.currentVersion++;
+  }
+
+  public stop(): Promise<void> {
+    return new Promise((resolve) => {
+      if (this.server) {
+        this.server.close(() => resolve());
+      } else {
+        resolve();
+      }
+    });
+  }
+}
