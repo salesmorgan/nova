@@ -1,0 +1,14 @@
+{
+  "name": "nova-platform",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Nova - Unified Visual Web Development Platform & Technology Stack",
+  "scripts": {
+    "build": "pnpm -r run build",
+    "test": "pnpm -r run test",
+    "typecheck": "pnpm -r run typecheck"
+  },
+  "devDependencies": {
+    "typescript": "^5.8.0"
+  }
+}

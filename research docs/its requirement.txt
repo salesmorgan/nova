@@ -1,0 +1,116 @@
+The key is to separate the lightweight tools everyone needs from the heavy capabilities that should run only when requested.
+1. Set clear hardware targets for Nova
+These are proposed engineering targets, not performance results we've measured yet.
+
+Low-end PC — minimum target
+Priority
+4 GB RAM
+Dual-core CPU · Integrated graphics · SSD recommended
+Run the editor, simple websites, source diagnostics, live preview and ordinary CSS animations. Large projects and heavy media operations may need reduced capabilities.
+
+
+
+
+Comfortable development
+8 GB RAM
+Modern 4-core CPU · Integrated or entry-level graphics
+Better headroom for larger projects, multiple tools, more complex previews and image processing.
+
+
+
+
+Advanced creative workloads
+16 GB+ RAM
+More CPU cores · Dedicated GPU beneficial for some tasks
+Larger projects, more demanding video workflows and optional local AI models.
+
+
+
+A 4 GB machine will have limited headroom because Windows and other applications already consume memory. Nova should work within that constraint, but we should not promise that every large project, video effect or AI model will run smoothly on it.
+2. Set memory budgets before adding more features
+These should become Nova's initial benchmark limits, measured across the entire application process tree—not just the main process.
+Measurement	Initial target
+Idle CPU after startup settles	Near 0%, averaging under 1%
+Idle GPU activity	Near 0%
+Editor idle memory	Target 250–350 MB
+Editor with a small project and live preview	Target 400–600 MB
+Normal editing	No recurring full-project rebuilds
+UI responsiveness	60 FPS target during ordinary interactions
+Memory targets will need adjustment based on actual WebView overhead, the operating system and project complexity. Track peak memory and p95 latency as well as averages.
+3. Build Nova using a lightweight architecture
+Nova Core
+Language · Diagnostics · Project model · Source synchronization
+Always available
+
+
+Lightweight Studio
+Visual editor · Source editor · One live preview · Build controls
+Low-memory mode
+
+
+Lightweight tasks
+Incremental parsing, cached builds, CSS animations and event-driven updates.
+
+
+On-demand workers
+Media processing, full builds, model inference and other costly tasks.
+
+
+
+
+The implementation should follow six rules.
+1. Load only what the user needs. Do not initialize video, AI, plugin discovery or other heavy subsystems when Nova starts. Load those features only when requested.
+2. Use one main application shell. Since we've considered Tauri, benchmark it as a desktop shell using the operating system's WebView. Avoid shipping a second full browser unnecessarily, and don't launch an extra browser for every preview.
+3. Update only what changed. If the user changes one button's color, update that property and its affected dependencies. Don't reparse, rerender and rebuild the entire project for every change.
+4. Avoid duplicate data. Do not retain multiple complete copies of the source, parsed tree, visual component model and generated output when smaller derived representations or shared structures will suffice. Bound caches and release obsolete results.
+5. Keep the application idle when the user is idle. Use file-system events rather than constant polling, debounce rapid typing, cancel obsolete computations and avoid perpetual animation or rendering loops when nothing is changing.
+6. Degrade gracefully. When memory is low, reduce cache sizes, pause background indexing, limit concurrent jobs and disable nonessential previews before sacrificing source editing, diagnostics or file safety.
+4. Make heavy features optional, not expensive by default
+Feature	Behavior on a low-RAM PC
+Code editor and diagnostics	Fully available
+Visual editing	Available, with simpler rendering for very large projects
+Website preview	One active preview by default
+CSS animations	Use browser-native rendering; avoid unnecessary effects
+Production build	Incremental when possible; limit worker concurrency
+Image processing	Process one task at a time; use bounded buffers
+Video encoding	Use FFmpeg when enabled, with configurable resource limits
+AI-assisted editing	Use a remote provider optionally, or a suitably small local model
+AI video generation	Optional cloud processing or supported hardware only
+An important distinction: low-memory compatibility does not mean that every heavy task must execute locally. Nova's essential developer tools should work offline, while optional AI and large media jobs can use cloud services when the user chooses them. Cloud processing must never be required merely to edit a heading, write code or build a basic website.
+5. What to change in your current codebase
+Your current diagnostics package is a good starting point. Before implementing the language parser, add a lightweight engineering policy that every future package must follow.
+Use this task with your coding agent:
+Nova Engineering Task: Low-Memory-First Architecture
+Context
+Nova is an installable developer platform with a declarative language, diagnostics, visual editor, live preview, source synchronization, animations, media processing and optional AI capabilities.
+The monorepo and @nova/diagnostics package have already been scaffolded. Our minimum hardware target is a Windows PC with 4 GB RAM, a dual-core CPU and integrated graphics.
+Objective
+Establish measurable low-resource requirements and build the next core components so they can operate efficiently on low-end devices.
+Requirements
+1. Inspect the existing monorepo and document the current architecture, dependency footprint, expected runtime processes and likely memory costs. Do not assume that development-tool memory usage equals packaged-user memory usage.
+2. Introduce a written performance budget covering startup, idle CPU usage, aggregate process-tree RAM, diagnostic latency, source-edit-to-preview latency, build latency and large-project behavior. Mark unmeasured targets as provisional.
+3. Audit dependencies. Avoid unnecessary runtime dependencies, duplicate frameworks, multiple bundled browser engines, eager imports and modules that are not needed for the current task.
+4. Keep diagnostics synchronous only where operations are trivial. Design future parsing and analysis so that large or incremental operations can be cancelled, limited and scheduled without blocking UI interactions.
+5. Establish the architectural rules for incremental parsing, incremental builds, bounded caches, revision-aware results and cancellation of obsolete work.
+6. Design a resource-budget interface for future background jobs. It must support bounded concurrency, cancellation, progress reporting and sensible low-memory defaults.
+7. Define low-memory behavior. Preserve user source, file safety and diagnostics while reducing nonessential caching, parallelism, background indexing and secondary previews.
+8. Create repeatable performance fixtures for small, medium and large projects. Record latency distributions, peak memory, process-tree memory, CPU time and relevant errors. Do not fabricate benchmark results.
+9. Keep GPU acceleration optional for ordinary editing. Prefer native browser capabilities for standard website rendering and CSS animations. Do not introduce GPU dependencies unless a demonstrated workload requires them.
+10. Keep AI, video generation and other heavyweight media features outside the core startup path. Design them as optional, isolated capabilities with explicit resource requirements.
+11. Preserve existing package naming and workspace architecture. Do not introduce Rust, native modules, background daemons or new framework dependencies until profiling justifies them.
+12. Run the existing build and tests, and report the actual results. Clearly distinguish architectural changes implemented now from policies or capabilities that remain future work.
+Immediate scope
+First audit and document the existing workspace, create the performance policy and benchmark harness, and make only justified changes. Do not build the entire editor or implement media and AI subsystems in this task.
+Deliverables
+- Low-memory architecture document
+- Initial resource budget and assumptions
+- Dependency and process footprint audit
+- Benchmark fixtures and reproducible measurement instructions
+- Tests and build results
+- Prioritized next implementation task
+
+
+
+
+6. The most important rule
+Do not optimize Nova by making every component complicated in pursuit of theoretical performance. Start with TypeScript, your shared project model, proven web rendering and a single lightweight application shell. Measure real memory use. Add Rust, workers, advanced caching or specialized graphics only where data shows they are necessary.

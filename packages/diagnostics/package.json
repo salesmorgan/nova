@@ -1,0 +1,14 @@
+{
+  "name": "@nova/diagnostics",
+  "version": "0.1.0",
+  "description": "Normalized diagnostic model, catalog, and error recovery engine for Nova platform",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "scripts": {
+    "build": "tsc",
+    "typecheck": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "typescript": "^5.8.0"
+  }
+}
