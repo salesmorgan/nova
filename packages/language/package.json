@@ -1,0 +1,19 @@
+{
+  "name": "@nova/language",
+  "version": "0.1.0",
+  "description": "Tokenizer, AST parser, and diagnostics emitter for Nova declarative component language",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "scripts": {
+    "build": "tsc",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@nova/core": "workspace:*",
+    "@nova/diagnostics": "workspace:*",
+    "@nova/project-model": "workspace:*"
+  },
+  "devDependencies": {
+    "typescript": "^5.8.0"
+  }
+}

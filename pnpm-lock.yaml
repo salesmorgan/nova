@@ -24,6 +24,35 @@ importers:
         specifier: ^5.8.0
         version: 5.9.3
 
+  packages/language:
+    dependencies:
+      '@nova/core':
+        specifier: workspace:*
+        version: link:../core
+      '@nova/diagnostics':
+        specifier: workspace:*
+        version: link:../diagnostics
+      '@nova/project-model':
+        specifier: workspace:*
+        version: link:../project-model
+    devDependencies:
+      typescript:
+        specifier: ^5.8.0
+        version: 5.9.3
+
+  packages/project-model:
+    dependencies:
+      '@nova/core':
+        specifier: workspace:*
+        version: link:../core
+      '@nova/diagnostics':
+        specifier: workspace:*
+        version: link:../diagnostics
+    devDependencies:
+      typescript:
+        specifier: ^5.8.0
+        version: 5.9.3
+
 packages:
 
   typescript@5.9.3:
