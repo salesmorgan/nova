@@ -164,6 +164,16 @@ export class ProjectDocument {
         break;
       }
       case "insert-node": {
+        // Validate duplicate node ID
+        if (this.nodeIndex.has(op.node.id)) {
+          return {
+            success: false,
+            revision: this.document.version,
+            error: `Duplicate node ID '${op.node.id}' already exists in document.`,
+            diagnosticCode: DiagnosticCodes.PROJ_DUPLICATE_IDENTITY,
+          };
+        }
+
         const parent = this.nodeIndex.get(op.targetId);
         if (!parent) {
           return {
@@ -197,7 +207,53 @@ export class ProjectDocument {
         break;
       }
       case "move-node": {
-        // Handled via remove & re-insert
+        const newParent = this.nodeIndex.get(op.newParentId);
+        if (!newParent) {
+          return {
+            success: false,
+            revision: this.document.version,
+            error: `Target parent '${op.newParentId}' not found.`,
+            diagnosticCode: DiagnosticCodes.LANG_INVALID_NESTING,
+          };
+        }
+
+        // Prevent cycle: Cannot move a node into itself or any of its descendants
+        if (this.isDescendantOf(newParent, target!)) {
+          return {
+            success: false,
+            revision: this.document.version,
+            error: `Cannot move node '${target!.id}' into itself or its descendant.`,
+            diagnosticCode: DiagnosticCodes.LANG_INVALID_NESTING,
+          };
+        }
+
+        const oldParent = target!.parentId ? this.nodeIndex.get(target!.parentId) : undefined;
+        if (!oldParent) {
+          return {
+            success: false,
+            revision: this.document.version,
+            error: "Cannot move root node.",
+            diagnosticCode: DiagnosticCodes.LANG_INVALID_NESTING,
+          };
+        }
+
+        const oldIdx = oldParent.children.indexOf(target!);
+        if (oldIdx === -1) {
+          return {
+            success: false,
+            revision: this.document.version,
+            error: "Node not found in current parent.",
+            diagnosticCode: DiagnosticCodes.LANG_INVALID_NESTING,
+          };
+        }
+
+        op.previousParentId = oldParent.id;
+        op.previousIndex = oldIdx;
+
+        // Perform move atomically
+        oldParent.children.splice(oldIdx, 1);
+        newParent.children.splice(op.newIndex, 0, target!);
+        target!.parentId = newParent.id;
         break;
       }
     }
@@ -210,6 +266,16 @@ export class ProjectDocument {
       success: true,
       revision: this.document.version,
     };
+  }
+
+  private isDescendantOf(potentialDescendant: ElementNode, ancestor: ElementNode): boolean {
+    if (potentialDescendant.id === ancestor.id) return true;
+    let curr = potentialDescendant.parentId ? this.nodeIndex.get(potentialDescendant.parentId) : undefined;
+    while (curr) {
+      if (curr.id === ancestor.id) return true;
+      curr = curr.parentId ? this.nodeIndex.get(curr.parentId) : undefined;
+    }
+    return false;
   }
 
   public undo(): boolean {
@@ -257,10 +323,79 @@ export class ProjectDocument {
         }
         break;
       }
+      case "move-node": {
+        if (op.previousParentId !== undefined && op.previousIndex !== undefined) {
+          const currentParent = this.nodeIndex.get(op.newParentId);
+          const originalParent = this.nodeIndex.get(op.previousParentId);
+          if (currentParent && originalParent) {
+            const idx = currentParent.children.indexOf(target!);
+            if (idx !== -1) {
+              currentParent.children.splice(idx, 1);
+              originalParent.children.splice(op.previousIndex, 0, target!);
+              target!.parentId = originalParent.id;
+            }
+          }
+        }
+        break;
+      }
     }
 
     this.document.version++;
     this.redoStack.push(op);
+    return true;
+  }
+
+  public redo(): boolean {
+    const op = this.redoStack.pop();
+    if (!op) return false;
+
+    const target = this.nodeIndex.get(op.targetId);
+    if (!target && op.type !== "insert-node") return false;
+
+    switch (op.type) {
+      case "set-property": {
+        target!.attributes[op.key] = op.value;
+        break;
+      }
+      case "set-style": {
+        target!.styles[op.property] = op.value;
+        break;
+      }
+      case "insert-node": {
+        const parent = this.nodeIndex.get(op.targetId);
+        if (parent) {
+          parent.children.splice(op.index, 0, op.node);
+          this.reindex(op.node, parent.id);
+        }
+        break;
+      }
+      case "remove-node": {
+        if (op.removedNode && op.previousIndex !== undefined) {
+          const parent = op.removedNode.parentId ? this.nodeIndex.get(op.removedNode.parentId) : undefined;
+          if (parent) {
+            parent.children.splice(op.previousIndex, 1);
+            this.unindex(op.removedNode);
+          }
+        }
+        break;
+      }
+      case "move-node": {
+        const currentParent = target!.parentId ? this.nodeIndex.get(target!.parentId) : undefined;
+        const targetParent = this.nodeIndex.get(op.newParentId);
+        if (currentParent && targetParent) {
+          const idx = currentParent.children.indexOf(target!);
+          if (idx !== -1) {
+            currentParent.children.splice(idx, 1);
+            targetParent.children.splice(op.newIndex, 0, target!);
+            target!.parentId = targetParent.id;
+          }
+        }
+        break;
+      }
+    }
+
+    this.document.version++;
+    this.undoStack.push(op);
     return true;
   }
 }

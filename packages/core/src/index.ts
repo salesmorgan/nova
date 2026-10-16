@@ -120,43 +120,58 @@ export class BoundedTaskQueue {
 }
 
 /**
- * Bounded LRU Cache enforcing maximum entry counts and memory safety.
+ * Bounded LRU Cache enforcing maximum entry counts and byte estimates.
  */
 export class BoundedLRUCache<K, V> {
   private readonly capacity: number;
-  private readonly map = new Map<K, V>();
+  private readonly maxBytes: number;
+  private currentBytes = 0;
+  private readonly map = new Map<K, { value: V; bytes: number }>();
 
-  constructor(capacity: number) {
+  constructor(capacity: number, maxBytes = 50 * 1024 * 1024) {
     if (capacity <= 0) {
       throw new Error("Capacity must be greater than 0");
     }
     this.capacity = capacity;
+    this.maxBytes = maxBytes;
   }
 
   public get size(): number {
     return this.map.size;
   }
 
-  public get(key: K): V | undefined {
-    if (!this.map.has(key)) return undefined;
-    const value = this.map.get(key)!;
-    // Refresh access order
-    this.map.delete(key);
-    this.map.set(key, value);
-    return value;
+  public get estimatedBytes(): number {
+    return this.currentBytes;
   }
 
-  public set(key: K, value: V): void {
+  public get(key: K): V | undefined {
+    if (!this.map.has(key)) return undefined;
+    const entry = this.map.get(key)!;
+    this.map.delete(key);
+    this.map.set(key, entry);
+    return entry.value;
+  }
+
+  public set(key: K, value: V, estimatedBytes = 256): void {
     if (this.map.has(key)) {
+      const existing = this.map.get(key)!;
+      this.currentBytes -= existing.bytes;
       this.map.delete(key);
-    } else if (this.map.size >= this.capacity) {
-      // Evict oldest item
-      const oldestKey = this.map.keys().next().value;
-      if (oldestKey !== undefined) {
-        this.map.delete(oldestKey);
+    } else {
+      while (
+        (this.map.size >= this.capacity || this.currentBytes + estimatedBytes > this.maxBytes) &&
+        this.map.size > 0
+      ) {
+        const oldestKey = this.map.keys().next().value;
+        if (oldestKey !== undefined) {
+          const removed = this.map.get(oldestKey)!;
+          this.currentBytes -= removed.bytes;
+          this.map.delete(oldestKey);
+        }
       }
     }
-    this.map.set(key, value);
+    this.map.set(key, { value, bytes: estimatedBytes });
+    this.currentBytes += estimatedBytes;
   }
 
   public has(key: K): boolean {
@@ -165,5 +180,60 @@ export class BoundedLRUCache<K, V> {
 
   public clear(): void {
     this.map.clear();
+    this.currentBytes = 0;
+  }
+}
+
+/**
+ * Coalescing Task Queue for editor keystrokes.
+ * Only the newest revision for any given task key is scheduled,
+ * completely avoiding backlogs on low-memory systems.
+ */
+export class CoalescingTaskQueue {
+  private pending = new Map<string, { revision: number; fn: () => Promise<void> }>();
+  private activeJobs = new Map<string, Promise<void>>();
+
+  public submit(key: string, revision: number, task: () => Promise<void>): void {
+    const existing = this.pending.get(key);
+    if (!existing || revision >= existing.revision) {
+      this.pending.set(key, { revision, fn: task });
+      queueMicrotask(() => this.trigger(key));
+    }
+  }
+
+  private trigger(key: string): void {
+    if (this.activeJobs.has(key)) {
+      return;
+    }
+
+    const job = async () => {
+      while (this.pending.has(key)) {
+        const item = this.pending.get(key)!;
+        this.pending.delete(key);
+        try {
+          await item.fn();
+        } catch {
+          // Swallow task error to allow subsequent revisions to proceed
+        }
+      }
+      this.activeJobs.delete(key);
+    };
+
+    const promise = job();
+    this.activeJobs.set(key, promise);
+  }
+
+  public async drain(): Promise<void> {
+    while (this.activeJobs.size > 0 || this.pending.size > 0) {
+      const running = Array.from(this.activeJobs.values());
+      if (running.length > 0) {
+        await Promise.all(running);
+      }
+      if (this.pending.size > 0) {
+        for (const k of Array.from(this.pending.keys())) {
+          this.trigger(k);
+        }
+      }
+    }
   }
 }

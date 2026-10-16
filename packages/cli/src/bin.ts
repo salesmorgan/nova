@@ -29,15 +29,18 @@ Commands:
 switch (command) {
   case "init": {
     const projectName = args[1] || "my-nova-app";
-    initProject(process.cwd(), projectName);
+    const ok = initProject(process.cwd(), projectName);
+    if (!ok) process.exit(1);
     break;
   }
   case "check": {
-    checkProject(process.cwd());
+    const ok = checkProject(process.cwd());
+    if (!ok) process.exit(1);
     break;
   }
   case "build": {
-    buildProject(process.cwd());
+    const ok = buildProject(process.cwd());
+    if (!ok) process.exit(1);
     break;
   }
   case "dev": {

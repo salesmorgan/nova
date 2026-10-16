@@ -13,15 +13,34 @@ export interface CompileOptions {
   title?: string;
   enableLiveReload?: boolean;
   port?: number;
+  allowRawHtml?: boolean;
+}
+
+export function escapeHtml(str: string): string {
+  return str
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+export function sanitizeCssValue(val: string | number): string {
+  const str = String(val);
+  // Neutralize javascript: or expression() injections in CSS styles
+  if (/javascript\s*:/i.test(str) || /expression\s*\(/i.test(str) || /url\s*\(\s*['"]?data:/i.test(str)) {
+    return "inherit";
+  }
+  return escapeHtml(str);
 }
 
 export class WebCompiler {
   /**
-   * Compiles an ElementNode tree into valid semantic HTML5.
+   * Compiles an ElementNode tree into valid semantic HTML5 with strict context escaping.
    */
   public compileToHtml(root: ElementNode, options: CompileOptions = {}): string {
-    const title = options.title || "Nova App";
-    const bodyHtml = this.renderNode(root);
+    const title = escapeHtml(options.title || "Nova App");
+    const bodyHtml = this.renderNode(root, options.allowRawHtml ?? false);
 
     const liveReloadScript = options.enableLiveReload
       ? `
@@ -74,7 +93,7 @@ export class WebCompiler {
 </html>`;
   }
 
-  private renderNode(node: ElementNode): string {
+  private renderNode(node: ElementNode, allowRawHtml: boolean): string {
     // Tag mapping
     let htmlTag = "div";
     if (node.tag === "text") htmlTag = "p";
@@ -83,14 +102,14 @@ export class WebCompiler {
 
     const attrs: string[] = [];
     if (node.attributes.class) {
-      attrs.push(`class="${node.attributes.class}"`);
+      attrs.push(`class="${escapeHtml(String(node.attributes.class))}"`);
     }
     if (node.attributes.id) {
-      attrs.push(`id="${node.attributes.id}"`);
+      attrs.push(`id="${escapeHtml(String(node.attributes.id))}"`);
     }
 
     const inlineStyles = Object.entries(node.styles)
-      .map(([k, v]) => `${this.camelToKebab(k)}: ${v}`)
+      .map(([k, v]) => `${this.camelToKebab(k)}: ${sanitizeCssValue(v)}`)
       .join("; ");
     if (inlineStyles) {
       attrs.push(`style="${inlineStyles}"`);
@@ -99,18 +118,20 @@ export class WebCompiler {
     const attrStr = attrs.length > 0 ? " " + attrs.join(" ") : "";
     let content = "";
 
-    if (node.attributes.content) {
-      content += String(node.attributes.content);
+    if (node.attributes.content !== undefined) {
+      const raw = String(node.attributes.content);
+      content += allowRawHtml ? raw : escapeHtml(raw);
     }
-    if (node.attributes.label) {
-      content += String(node.attributes.label);
+    if (node.attributes.label !== undefined) {
+      const raw = String(node.attributes.label);
+      content += allowRawHtml ? raw : escapeHtml(raw);
     }
 
     for (const child of node.children) {
       if (typeof child === "string") {
-        content += child;
+        content += allowRawHtml ? child : escapeHtml(child);
       } else {
-        content += this.renderNode(child);
+        content += this.renderNode(child, allowRawHtml);
       }
     }
 
@@ -127,8 +148,9 @@ export class DevServer {
   private currentVersion = 1;
   private compiler = new WebCompiler();
   private sseClients: Set<http.ServerResponse> = new Set();
+  public readonly host = "127.0.0.1";
 
-  public start(entryFile: string, port = 3000): Promise<number> {
+  public start(entryFile: string, port = 3000, host = "127.0.0.1"): Promise<number> {
     return new Promise((resolve, reject) => {
       this.server = http.createServer((req, res) => {
         // SSE Event-Stream endpoint for 0-idle-CPU live reload
@@ -179,7 +201,7 @@ export class DevServer {
         }
       });
 
-      this.server.listen(port, () => {
+      this.server.listen(port, host, () => {
         resolve(port);
       });
 

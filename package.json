@@ -5,10 +5,11 @@
   "description": "Nova - Unified Visual Web Development Platform & Technology Stack",
   "scripts": {
     "build": "pnpm -r run build",
-    "test": "pnpm -r run test",
+    "test": "vitest run",
     "typecheck": "pnpm -r run typecheck"
   },
   "devDependencies": {
-    "typescript": "^5.8.0"
+    "typescript": "^5.8.0",
+    "vitest": "^5.0.4"
   }
 }

@@ -19,6 +19,7 @@ export type TokenType =
   | "RPAREN"
   | "COLON"
   | "COMMA"
+  | "ERROR"
   | "EOF";
 
 export interface Token {
@@ -26,6 +27,7 @@ export interface Token {
   value: string;
   start: number;
   end: number;
+  error?: "UNTERMINATED_STRING" | "UNEXPECTED_TOKEN";
 }
 
 export class Tokenizer {
@@ -97,13 +99,17 @@ export class Tokenizer {
         const start = this.pos++;
         const contentStart = this.pos;
         while (this.pos < len && src.charCodeAt(this.pos) !== quoteCode) {
+          if (src.charCodeAt(this.pos) === 10) break; // Unterminated across newline
           this.pos++;
         }
+        const isTerminated = this.pos < len && src.charCodeAt(this.pos) === quoteCode;
         const val = src.substring(contentStart, this.pos);
-        if (this.pos < len) {
+        if (isTerminated) {
           this.pos++; // closing quote
+          tokens.push({ type: "STRING", value: val, start, end: this.pos });
+        } else {
+          tokens.push({ type: "ERROR", value: val, start, end: this.pos, error: "UNTERMINATED_STRING" });
         }
-        tokens.push({ type: "STRING", value: val, start, end: this.pos });
         continue;
       }
 
@@ -159,8 +165,15 @@ export class Tokenizer {
         continue;
       }
 
-      // Unknown token fallback
-      this.pos++;
+      // Unknown character token error
+      const unknownStart = this.pos++;
+      tokens.push({
+        type: "ERROR",
+        value: src.charAt(unknownStart),
+        start: unknownStart,
+        end: this.pos,
+        error: "UNEXPECTED_TOKEN",
+      });
     }
 
     tokens.push({ type: "EOF", value: "", start: this.pos, end: this.pos });
@@ -187,6 +200,51 @@ export class Parser {
 
   public parse(cancellationToken?: CancellationToken): ParseResult {
     const diagnostics: Diagnostic[] = [];
+
+    // Scan for lexical errors first
+    for (const tok of this.tokens) {
+      if (tok.type === "ERROR") {
+        if (tok.error === "UNTERMINATED_STRING") {
+          diagnostics.push({
+            id: `diag-str-${tok.start}`,
+            code: DiagnosticCodes.LANG_UNTERMINATED_STRING,
+            severity: "error",
+            impact: "blocking",
+            recovery: "needs-user-action",
+            origin: "nova-language",
+            title: "Unterminated string literal",
+            message: `String literal starting at offset ${tok.start} was not closed before line break or end of file.`,
+            fingerprint: `fp-unterminated-string-${tok.start}`,
+            projectRevision: 1,
+            documentVersion: this.version,
+            primary: {
+              uri: this.uri,
+              start: tok.start,
+              end: tok.end,
+            },
+          });
+        } else {
+          diagnostics.push({
+            id: `diag-tok-${tok.start}`,
+            code: DiagnosticCodes.LANG_UNEXPECTED_TOKEN,
+            severity: "error",
+            impact: "blocking",
+            recovery: "continue",
+            origin: "nova-language",
+            title: "Unexpected character or token",
+            message: `Unexpected token '${tok.value}' encountered at offset ${tok.start}.`,
+            fingerprint: `fp-unexpected-token-${tok.start}`,
+            projectRevision: 1,
+            documentVersion: this.version,
+            primary: {
+              uri: this.uri,
+              start: tok.start,
+              end: tok.end,
+            },
+          });
+        }
+      }
+    }
 
     let rootNode: ElementNode = {
       id: "root",
