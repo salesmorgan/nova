@@ -5,13 +5,22 @@
   "bin": {
     "nova": "./dist/bin.js"
   },
+  "type": "commonjs",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "files": ["dist"],
   "scripts": {
     "build": "tsc",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
+    "@nova/assets": "workspace:*",
     "@nova/core": "workspace:*",
     "@nova/diagnostics": "workspace:*",
     "@nova/language": "workspace:*",

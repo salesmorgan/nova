@@ -4,32 +4,55 @@
 
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { Tokenizer, Parser } from "@nova/language";
-import { NovaProjectManifest } from "@nova/project-model";
-import { WebCompiler } from "@nova/web-engine";
+import { fileURLToPath } from "node:url";
+import { NovaProjectManifest, validateProjectManifest } from "@nova/project-model";
+import {
+  findDuplicates,
+  findUnusedAssets,
+  importAsset,
+  removeAsset,
+  scanAssets,
+} from "@nova/assets";
+import type { AssetIndex, AssetRecord, RemoveAssetResult } from "@nova/assets";
+import {
+  ProjectPipeline,
+  DevServer,
+  assertPathInside,
+  atomicWriteFileSync,
+  applyFix,
+  generateImageLadder,
+} from "@nova/web-engine";
+import type { PipelineResult, ApplyFixResult } from "@nova/web-engine";
+import {
+  compareDiagnostics,
+  DIAGNOSTIC_DOCS_REF,
+  DiagnosticCodes,
+  getDiagnosticCodeInfo,
+  listDiagnosticCodes,
+  resolveDiagnosticCode,
+  loadSuppressions,
+  applySuppressions,
+} from "@nova/diagnostics";
+import type {
+  CodeAction,
+  Diagnostic,
+  DiagnosticCodeInfo,
+  Impact,
+  NovaDiagnostic,
+  Position,
+  Range,
+  Recovery,
+  Severity,
+  SourceLocation,
+} from "@nova/diagnostics";
 
-function assertPathInside(baseDir: string, targetPath: string, label: string): string {
-  const resolved = path.resolve(baseDir, targetPath);
-  const rel = path.relative(baseDir, resolved);
-  if (rel.startsWith("..") || path.isAbsolute(rel)) {
-    throw new Error(`Security violation: ${label} '${targetPath}' escapes root directory '${baseDir}'`);
-  }
-  return resolved;
-}
-
-function atomicWriteFileSync(filePath: string, content: string): void {
-  const tmpPath = `${filePath}.${Date.now()}.${Math.random().toString(36).slice(2)}.tmp`;
-  fs.writeFileSync(tmpPath, content, "utf-8");
-  fs.renameSync(tmpPath, filePath);
-}
-
-export function initProject(projectDir: string, projectName: string): boolean {
+export function initProjectResult(projectDir: string, projectName: string): CommandResult {
   try {
     const targetPath = assertPathInside(projectDir, projectName, "Project name");
 
     if (fs.existsSync(targetPath)) {
       console.error(`Error: Directory '${projectName}' already exists.`);
-      return false;
+      return { exitCode: 2, ok: false };
     }
 
     fs.mkdirSync(path.join(targetPath, "src"), { recursive: true });
@@ -38,7 +61,7 @@ export function initProject(projectDir: string, projectName: string): boolean {
       name: projectName,
       version: "0.1.0",
       schemaVersion: 1,
-      entry: "src/index.nova",
+      entry: "src/index.nv",
       settings: {
         mediaOptimization: true,
         theme: "system",
@@ -52,130 +75,1839 @@ export function initProject(projectDir: string, projectName: string): boolean {
 
     const sampleComponent = `// Nova Component
 component App {
+  state count = 0
   render {
     view(class: "app-container") {
       text(content: "Hello from Nova Platform!")
-      button(label: "Click Me", onClick: "handleClick()")
+      text(content: "Count: {count}")
+      button(label: "Increment", onClick: "count++")
     }
   }
 }
 `;
 
-    atomicWriteFileSync(path.join(targetPath, "src", "index.nova"), sampleComponent);
+    atomicWriteFileSync(path.join(targetPath, "src", "index.nv"), sampleComponent);
 
     console.log(`\n  Nova project '${projectName}' initialized successfully!`);
     console.log(`  Structure created:`);
     console.log(`    ${projectName}/`);
     console.log(`      nova.project.json`);
-    console.log(`      src/index.nova\n`);
-    return true;
+    console.log(`      src/index.nv\n`);
+    return { exitCode: 0, ok: true };
   } catch (err) {
-    console.error(`Initialization failure: ${String(err)}`);
-    return false;
+    // A path that escapes the project root is an invocation error (2); any
+    // other failure is internal (3).
+    const message = String(err);
+    const isInvocation = /escapes|outside|invalid/i.test(message);
+    console.error(`Initialization failure: ${message}`);
+    return { exitCode: isInvocation ? 2 : 3, ok: false };
   }
 }
 
-export function checkProject(projectDir: string): boolean {
+export function initProject(projectDir: string, projectName: string): boolean {
+  return initProjectResult(projectDir, projectName).exitCode === 0;
+}
+
+export interface CheckOptions {
+  strict?: boolean;
+  maxWarnings?: number;
+  quiet?: boolean;
+}
+
+export interface CheckResult {
+  exitCode: number;
+  output: string;
+  errors: number;
+  warnings: number;
+  findings: number;
+}
+
+/**
+ * Validate a project without writing files, returning the design §10 exit code
+ * (`0` clean, `1` policy violation, `3` internal failure) plus rendered output.
+ */
+export function checkProjectResult(projectDir: string, options: CheckOptions = {}): CheckResult {
+  let result: PipelineResult;
   try {
-    const manifestPath = path.join(projectDir, "nova.project.json");
-    if (!fs.existsSync(manifestPath)) {
-      console.error(`Error: No 'nova.project.json' found in ${projectDir}`);
-      return false;
-    }
-
-    const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf-8")) as NovaProjectManifest;
-    const entryFile = assertPathInside(projectDir, manifest.entry, "Manifest entry");
-
-    if (!fs.existsSync(entryFile)) {
-      console.error(`Diagnostic Error: Entry file '${manifest.entry}' not found.`);
-      return false;
-    }
-
-    const source = fs.readFileSync(entryFile, "utf-8");
-    const tokenizer = new Tokenizer(source);
-    const tokens = tokenizer.tokenize();
-    const parser = new Parser(tokens, entryFile);
-    const result = parser.parse();
-
-    console.log(`\n Checking project '${manifest.name}'...`);
-    console.log(` Entry: ${manifest.entry}`);
-    console.log(` Tokens parsed: ${tokens.length}`);
-    console.log(` Root element tag: <${result.root?.tag || "none"}>`);
-
-    const errors = result.diagnostics.filter((d) => d.severity === "error");
-    if (errors.length === 0) {
-      console.log(` Diagnostics: 0 errors, ${result.diagnostics.length} findings. Project is clean!\n`);
-      return true;
-    } else {
-      console.log(` Diagnostics: ${result.diagnostics.length} findings (${errors.length} blocking errors):`);
-      for (const d of result.diagnostics) {
-        console.log(`   [${d.severity.toUpperCase()}] ${d.code}: ${d.message}`);
-      }
-      console.log("");
-      return false;
-    }
+    result = ProjectPipeline.check(projectDir);
   } catch (err) {
-    console.error(`Check failed: ${String(err)}`);
-    return false;
+    // An unexpected platform failure (SYS-9999).
+    return {
+      exitCode: 3,
+      output: `Check failed: ${String(err)}\n   [ERROR] ${DiagnosticCodes.SYS_UNKNOWN_ERROR}: ${String(err)}\n`,
+      errors: 0,
+      warnings: 0,
+      findings: 0,
+    };
+  }
+
+  const counts = countDiagnostics(result.diagnostics);
+
+  // A missing or invalid project manifest is a *configuration* error, not a
+  // project finding: the documented exit policy says 2 for that (design §10).
+  if (!result.manifest) {
+    const detail = result.diagnostics[0]
+      ? `${result.diagnostics[0].code}: ${result.diagnostics[0].message}`
+      : "nova.project.json is missing or invalid";
+    return {
+      exitCode: 2,
+      output: `\n Configuration error: ${detail}\n`,
+      errors: counts.errors,
+      warnings: counts.warnings,
+      findings: counts.total,
+    };
+  }
+
+  // Apply the project's `nova.toml` suppressions (GAP-DIAG-06).
+  const suppressionConfig = loadSuppressions(projectDir);
+  const suppressionResult = applySuppressions(result.diagnostics, suppressionConfig, {
+    catalogCodes: new Set(listDiagnosticCodes().map((info) => info.code)),
+  });
+  const suppressedDiagnostics = suppressionResult.diagnostics;
+  const effectiveCounts = countDiagnostics(suppressedDiagnostics);
+
+  const exitCode = computeExitCode(effectiveCounts, {
+    strict: options.strict,
+    maxWarnings: options.maxWarnings,
+  });
+  const healthy = exitCode === 0;
+
+  const lines: string[] = ["", ` Checking project '${result.manifest?.name || path.basename(projectDir)}'...`];
+  lines.push(` Entry: ${result.manifest?.entry || "none"}`);
+  lines.push(` Files scanned: ${result.scannedFiles.length}`);
+  lines.push(` Tokens parsed: ${result.totalTokens}`);
+  lines.push(` Root element tag: <${result.entryRoot?.tag || "none"}>`);
+  if (suppressedDiagnostics.length === 0) {
+    lines.push(` Diagnostics: 0 errors, 0 findings. Project is clean!`, "");
+  } else {
+    lines.push(
+      ` Diagnostics: ${effectiveCounts.errors} error(s), ${effectiveCounts.warnings} warning(s), ${suppressedDiagnostics.length} finding(s):`
+    );
+    const shown = options.quiet
+      ? suppressedDiagnostics.filter((d) => d.severity === "error")
+      : suppressedDiagnostics;
+    for (const d of shown) {
+      lines.push(`   [${d.severity.toUpperCase()}] ${d.code}: ${d.message}`);
+    }
+    lines.push("");
+  }
+  if (suppressionResult.silenced.length > 0) {
+    lines.push(` Suppressed by nova.toml: ${[...new Set(suppressionResult.silenced)].join(", ")}`);
+  }
+  if (suppressionResult.expired.length > 0) {
+    lines.push(` Expired suppressions (diagnostic reported again): ${[...new Set(suppressionResult.expired)].join(", ")}`);
+  }
+  if (suppressionResult.rejected.length > 0) {
+    lines.push(` Not suppressible (kept): ${[...new Set(suppressionResult.rejected)].join(", ")}`);
+  }
+  if (suppressionConfig.unknownCodes.length > 0) {
+    lines.push(` Unknown code(s) in nova.toml: ${[...new Set(suppressionConfig.unknownCodes)].join(", ")}`);
+  }
+  if (suppressionConfig.problems.length > 0) {
+    for (const problem of suppressionConfig.problems) {
+      lines.push(` nova.toml: ${problem}`);
+    }
+  }
+
+  return {
+    exitCode,
+    output: lines.join("\n"),
+    errors: effectiveCounts.errors,
+    warnings: effectiveCounts.warnings,
+    findings: effectiveCounts.total,
+  };
+}
+
+export function checkProject(projectDir: string): boolean {
+  const result = checkProjectResult(projectDir);
+  process.stdout.write(result.output);
+  return result.exitCode === 0;
+}
+
+export interface ProjectWatcher {
+  stop: () => void;
+  lastResult: CheckResult;
+}
+
+/**
+ * Re-run `checkProjectResult` whenever a `.nv`/`.json` file changes (debounced).
+ * Runs an initial check immediately and invokes `onResult` for every pass.
+ */
+export function watchProject(
+  projectDir: string,
+  options: CheckOptions = {},
+  onResult?: (result: CheckResult) => void
+): ProjectWatcher {
+  let stopped = false;
+  let timer: NodeJS.Timeout | undefined;
+  let watcher: fs.FSWatcher | undefined;
+  const state: ProjectWatcher = {
+    lastResult: { exitCode: 0, output: "", errors: 0, warnings: 0, findings: 0 },
+    stop: () => {
+      if (stopped) return;
+      stopped = true;
+      if (timer) {
+        clearTimeout(timer);
+        timer = undefined;
+      }
+      if (watcher) {
+        try {
+          watcher.close();
+        } catch {}
+        watcher = undefined;
+      }
+    },
+  };
+
+  const run = () => {
+    if (stopped) return;
+    state.lastResult = checkProjectResult(projectDir, options);
+    if (onResult) onResult(state.lastResult);
+  };
+
+  run();
+
+  if (fs.existsSync(projectDir)) {
+    try {
+      watcher = fs.watch(projectDir, { recursive: true }, (_eventType, filename) => {
+        if (stopped) return;
+        if (filename && (filename.endsWith(".nv") || filename.endsWith(".json"))) {
+          if (timer) clearTimeout(timer);
+          timer = setTimeout(run, 150);
+        }
+      });
+    } catch {
+      // Recursive watching may be unsupported on some platforms; initial result stands.
+    }
+  }
+
+  return state;
+}
+
+export interface DoctorCheck {
+  id: string;
+  label: string;
+  status: "ok" | "warn" | "fail" | "info";
+  detail: string;
+  hint?: string;
+}
+
+export interface DoctorResult {
+  exitCode: number;
+  ok: boolean;
+  checks: DoctorCheck[];
+  output: string;
+}
+
+const MIN_NODE_MAJOR = 18;
+
+function renderDoctorText(checks: DoctorCheck[], ok: boolean, projectDir: string): string {
+  const lines: string[] = ["", "Nova doctor", "", `  Project: ${projectDir}`, ""];
+  for (const check of checks) {
+    lines.push(`  [${check.status.padEnd(4)}] ${check.label}: ${check.detail}`);
+    if (check.hint) lines.push(`           → ${check.hint}`);
+  }
+  lines.push("");
+  const fails = checks.filter((c) => c.status === "fail").length;
+  const warns = checks.filter((c) => c.status === "warn").length;
+  if (ok) {
+    lines.push(`  All environment checks passed${warns > 0 ? ` (${warns} warning(s))` : ""}.`);
+  } else {
+    lines.push(`  ${fails} check(s) failed${warns > 0 ? `, ${warns} warning(s)` : ""}.`);
+  }
+  lines.push("");
+  return lines.join("\n");
+}
+
+function renderDoctorJson(checks: DoctorCheck[], ok: boolean): string {
+  return JSON.stringify({ schemaVersion: 1, ok, checks }, null, 2) + "\n";
+}
+
+/**
+ * Inspect the environment, project manifest, filesystem permissions, cache
+ * directory and diagnostics. Exit `0` when no environment check fails, `1`
+ * when a problem is found (matches the design §10 CI contract).
+ */
+export function doctorProject(projectDir: string, options: { json?: boolean } = {}): DoctorResult {
+  const checks: DoctorCheck[] = [];
+
+  const major = Number(process.version.replace(/^v/, "").split(".")[0]);
+  const nodeOk = Number.isFinite(major) && major >= MIN_NODE_MAJOR;
+  checks.push({
+    id: "node-version",
+    label: "Node.js runtime",
+    status: nodeOk ? "ok" : "fail",
+    detail: `${process.version} (requires >= v${MIN_NODE_MAJOR})`,
+    ...(nodeOk ? {} : { hint: `Upgrade Node.js to v${MIN_NODE_MAJOR} or newer.` }),
+  });
+
+  let cwdOk = true;
+  let cwdDetail = `${projectDir} is readable and writable`;
+  try {
+    fs.accessSync(projectDir, fs.constants.R_OK | fs.constants.W_OK);
+  } catch (err) {
+    cwdOk = false;
+    cwdDetail = `not readable/writable: ${String(err)}`;
+  }
+  checks.push({
+    id: "project-permissions",
+    label: "Project directory",
+    status: cwdOk ? "ok" : "fail",
+    detail: cwdDetail,
+  });
+
+  const manifestPath = path.join(projectDir, "nova.project.json");
+  let manifestEntry: string | undefined;
+  if (!fs.existsSync(manifestPath)) {
+    checks.push({
+      id: "manifest",
+      label: "Project manifest",
+      status: "fail",
+      detail: "nova.project.json not found",
+      hint: "Run 'nova init <name>' to scaffold a project.",
+    });
+  } else {
+    let raw: unknown;
+    let parseError: string | undefined;
+    try {
+      raw = JSON.parse(fs.readFileSync(manifestPath, "utf-8"));
+    } catch (err) {
+      parseError = String(err);
+    }
+    if (parseError !== undefined) {
+      checks.push({
+        id: "manifest",
+        label: "Project manifest",
+        status: "fail",
+        detail: `malformed JSON (${parseError})`,
+      });
+    } else {
+      const validation = validateProjectManifest(raw);
+      if (!validation.valid || !validation.manifest) {
+        const first = validation.diagnostics[0];
+        checks.push({
+          id: "manifest",
+          label: "Project manifest",
+          status: "fail",
+          detail: `invalid (${validation.diagnostics.length} issue(s))${first ? `: ${first.code} ${first.message}` : ""}`,
+        });
+      } else {
+        manifestEntry = validation.manifest.entry;
+        checks.push({
+          id: "manifest",
+          label: "Project manifest",
+          status: "ok",
+          detail: `valid — '${validation.manifest.name}' (entry: ${validation.manifest.entry})`,
+        });
+      }
+    }
+  }
+
+  if (manifestEntry !== undefined) {
+    const entryPath = path.join(projectDir, manifestEntry);
+    if (!fs.existsSync(entryPath)) {
+      checks.push({ id: "entry-file", label: "Entry file", status: "fail", detail: `${manifestEntry} not found` });
+    } else {
+      try {
+        fs.accessSync(entryPath, fs.constants.R_OK);
+        checks.push({ id: "entry-file", label: "Entry file", status: "ok", detail: `${manifestEntry} is readable` });
+      } catch (err) {
+        checks.push({
+          id: "entry-file",
+          label: "Entry file",
+          status: "fail",
+          detail: `${manifestEntry} not readable: ${String(err)}`,
+        });
+      }
+    }
+  }
+
+  const novaDir = path.join(projectDir, ".nova");
+  if (!fs.existsSync(novaDir)) {
+    checks.push({
+      id: "cache-dir",
+      label: "Cache/journal directory",
+      status: "info",
+      detail: ".nova/ not present yet (created on first write)",
+    });
+  } else {
+    try {
+      fs.accessSync(novaDir, fs.constants.R_OK | fs.constants.W_OK);
+      checks.push({
+        id: "cache-dir",
+        label: "Cache/journal directory",
+        status: "ok",
+        detail: ".nova/ is readable and writable",
+      });
+    } catch (err) {
+      checks.push({
+        id: "cache-dir",
+        label: "Cache/journal directory",
+        status: "fail",
+        detail: `.nova/ not writable: ${String(err)}`,
+      });
+    }
+  }
+
+  let projectHasErrors = false;
+  try {
+    const pipeline = ProjectPipeline.check(projectDir);
+    const counts = countDiagnostics(pipeline.diagnostics);
+    projectHasErrors = counts.errors > 0;
+    checks.push({
+      id: "diagnostics",
+      label: "Project diagnostics",
+      // Blocking project errors are a problem, not a warning: `nova check`
+      // exits 1 for the same project.
+      status: counts.errors > 0 ? "fail" : "ok",
+      detail: `${counts.errors} error(s), ${counts.warnings} warning(s), ${counts.total} finding(s)`,
+    });
+  } catch (err) {
+    checks.push({
+      id: "diagnostics",
+      label: "Project diagnostics",
+      status: "warn",
+      detail: `could not run diagnostics: ${String(err)}`,
+    });
+  }
+
+  const ok = !checks.some((c) => c.status === "fail");
+  const output = options.json === true ? renderDoctorJson(checks, ok) : renderDoctorText(checks, ok, projectDir);
+  return { exitCode: ok ? 0 : 1, ok, checks, output };
+}
+
+export interface CommandResult {
+  /** Documented exit code: 0 ok, 1 project findings, 2 configuration error, 3 internal failure. */
+  exitCode: number;
+  ok: boolean;
+}
+
+/**
+ * Build the project. `exitCode` follows the documented policy: 1 when the
+ * project has blocking diagnostics, 3 for an internal failure (e.g. the output
+ * directory cannot be written).
+ */
+export function buildProjectResult(projectDir: string, outDir = "dist"): CommandResult {
+  try {
+    const result = ProjectPipeline.build(projectDir, outDir);
+    if (!result.success) {
+      console.error(`Build aborted: Project has blocking syntax/diagnostic errors.`);
+      // The build could not start because the sources have errors (BUILD-5001).
+      console.error(`   [ERROR] ${DiagnosticCodes.BUILD_SOURCE_ERROR}: the sources have blocking errors.`);
+      for (const diagnostic of result.diagnostics.filter((d) => d.severity === "error")) {
+        console.error(`   [ERROR] ${diagnostic.code}: ${diagnostic.message}`);
+      }
+      return { exitCode: 1, ok: false };
+    }
+
+    console.log(`\n  Build complete! Output emitted to '${outDir}/index.html'\n`);
+    return { exitCode: 0, ok: true };
+  } catch (err) {
+    // The build failed for a platform reason (BUILD-5003), not a source problem.
+    console.error(`Build failed: ${String(err)}`);
+    console.error(`   [ERROR] ${DiagnosticCodes.BUILD_OUTPUT_FAILED}: ${String(err)}`);
+    return { exitCode: 3, ok: false };
   }
 }
 
 export function buildProject(projectDir: string, outDir = "dist"): boolean {
+  return buildProjectResult(projectDir, outDir).exitCode === 0;
+}
+
+/**
+ * Export the project. `exitCode` follows the documented policy: 1 when the
+ * project has blocking diagnostics, 3 for an internal failure.
+ */
+export function exportProjectResult(
+  projectDir: string,
+  outDir = "dist",
+  options: { minify?: boolean; optimizeAssets?: boolean } = {}
+): CommandResult {
   try {
-    const manifestPath = path.join(projectDir, "nova.project.json");
-    if (!fs.existsSync(manifestPath)) {
-      console.error(`Error: No 'nova.project.json' found in ${projectDir}`);
-      return false;
+    const result = ProjectPipeline.export(projectDir, outDir, options);
+    if (!result.success) {
+      console.error(`Export aborted: Project has blocking syntax/diagnostic errors.`);
+      return { exitCode: 1, ok: false };
     }
 
-    const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf-8")) as NovaProjectManifest;
-    const entryFile = assertPathInside(projectDir, manifest.entry, "Manifest entry");
+    const flags: string[] = [];
+    if (options.minify) flags.push("minified");
+    if (options.optimizeAssets) flags.push("optimized assets");
+    const flagStr = flags.length > 0 ? ` (${flags.join(", ")})` : "";
 
-    if (!fs.existsSync(entryFile)) {
-      console.error(`Error: Entry file '${manifest.entry}' not found.`);
-      return false;
-    }
-
-    const source = fs.readFileSync(entryFile, "utf-8");
-    const tokenizer = new Tokenizer(source);
-    const parser = new Parser(tokenizer.tokenize(), entryFile);
-    const result = parser.parse();
-
-    const hasErrors = result.diagnostics.some((d) => d.severity === "error");
-    if (hasErrors || !result.root) {
-      console.error(`Build aborted: Project has blocking syntax/diagnostic errors.`);
-      return false;
-    }
-
-    const compiler = new WebCompiler();
-    const html = compiler.compileToHtml(result.root, { title: manifest.name });
-
-    const targetOut = assertPathInside(projectDir, outDir, "Output directory");
-    fs.mkdirSync(targetOut, { recursive: true });
-    atomicWriteFileSync(path.join(targetOut, "index.html"), html);
-
-    console.log(`\n  Build complete! Output emitted to '${outDir}/index.html'\n`);
-    return true;
+    console.log(`\n  Export complete! Production build emitted to '${outDir}/index.html'${flagStr}\n`);
+    return { exitCode: 0, ok: true };
   } catch (err) {
-    console.error(`Build failed: ${String(err)}`);
-    return false;
+    console.error(`Export failed: ${String(err)}`);
+    // The export failed for a platform reason (BUILD-5003).
+    console.error(`   [ERROR] ${DiagnosticCodes.BUILD_OUTPUT_FAILED}: ${String(err)}`);
+    return { exitCode: 3, ok: false };
   }
 }
 
-export async function devProject(projectDir: string, port = 3000): Promise<void> {
+/**
+ * Export the project. `exitCode` follows the documented policy: 1 when the
+ * project has blocking diagnostics, 3 for an internal failure.
+ *
+ * The async variant is used by the CLI so `--optimize-assets` can generate the
+ * responsive image ladder (the image engine is a worker, so it is async).
+ */
+export async function exportProjectResultAsync(
+  projectDir: string,
+  outDir = "dist",
+  options: { minify?: boolean; optimizeAssets?: boolean } = {}
+): Promise<CommandResult> {
+  try {
+    const result = await ProjectPipeline.exportAsync(projectDir, outDir, options);
+    if (!result.success) {
+      console.error(`Export aborted: Project has blocking syntax/diagnostic errors.`);
+      return { exitCode: 1, ok: false };
+    }
+
+    const flags: string[] = [];
+    if (options.minify) flags.push("minified");
+    if (options.optimizeAssets) flags.push("optimized assets");
+    const flagStr = flags.length > 0 ? ` (${flags.join(", ")})` : "";
+
+    console.log(`\n  Export complete! Production build emitted to '${outDir}/index.html'${flagStr}\n`);
+    return { exitCode: 0, ok: true };
+  } catch (err) {
+    console.error(`Export failed: ${String(err)}`);
+    // The export failed for a platform reason (BUILD-5003).
+    console.error(`   [ERROR] ${DiagnosticCodes.BUILD_OUTPUT_FAILED}: ${String(err)}`);
+    return { exitCode: 3, ok: false };
+  }
+}
+
+export function exportProject(
+  projectDir: string,
+  outDir = "dist",
+  options: { minify?: boolean; optimizeAssets?: boolean } = {}
+): boolean {
+  return exportProjectResult(projectDir, outDir, options).exitCode === 0;
+}
+
+export interface AssetsCommandOptions {
+  /** `list` (default), `import`, or `remove`. */
+  subcommand?: "list" | "import" | "remove";
+  /** list: only show unused assets. */
+  unused?: boolean;
+  /** list: group/report duplicate assets. */
+  duplicates?: boolean;
+  /** Emit machine-readable JSON. */
+  json?: boolean;
+  /** import: source file paths (absolute or relative to cwd). */
+  files?: string[];
+  /** import: override the stored file name (single file only). */
+  name?: string;
+  /** import: subdirectory under the assets directory. */
+  subdir?: string;
+  /** remove: project-relative asset path. */
+  path?: string;
+  /** remove: delete even when referenced. */
+  force?: boolean;
+}
+
+export interface AssetsCommandResult {
+  exitCode: number;
+  output: string;
+  configError?: string;
+}
+
+function assetSizeLabel(bytes: number): string {
+  if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  if (bytes >= 1024) return `${Math.max(1, Math.round(bytes / 1024))} KB`;
+  return `${bytes} B`;
+}
+
+function renderAssetsText(index: AssetIndex, unused: AssetRecord[], duplicates: AssetRecord[][], only: boolean): string {
+  const rows = only ? unused : index.assets;
+  const lines: string[] = [
+    "",
+    "Nova assets",
+    "",
+    `  Project: ${index.root}`,
+    `  Assets:  ${index.assets.length} (${unused.length} unused)`,
+    "",
+  ];
+  if (rows.length === 0) {
+    lines.push(only ? "  No unused assets." : "  No assets found.");
+    lines.push("");
+    return lines.join("\n");
+  }
+  const dupPaths = new Set(duplicates.flat().map((a) => a.path));
+  for (const asset of rows) {
+    const flags = [asset.used ? "used" : "unused"];
+    if (dupPaths.has(asset.path)) flags.push("duplicate");
+    lines.push(
+      `  ${asset.kind.padEnd(5)} ${asset.path}  (${assetSizeLabel(asset.size)}, ${flags.join(", ")})`
+    );
+  }
+  if (duplicates.length > 0) {
+    lines.push("");
+    lines.push(`  ${duplicates.length} duplicate group(s):`);
+    for (const group of duplicates) {
+      lines.push(`    • ${group.map((a) => a.path).join("  =  ")}`);
+    }
+  }
+  lines.push("");
+  return lines.join("\n");
+}
+
+function renderAssetsJson(
+  index: AssetIndex,
+  unused: AssetRecord[],
+  duplicates: AssetRecord[][],
+  only: boolean
+): string {
+  const rows = only ? unused : index.assets;
+  return (
+    JSON.stringify(
+      {
+        schemaVersion: 1,
+        assetsDir: index.assetsDir,
+        // The count must describe the rows that are actually returned.
+        count: rows.length,
+        total: index.assets.length,
+        unused: unused.map((a) => a.path),
+        duplicates: duplicates.map((group) => group.map((a) => a.path)),
+        assets: rows.map((asset) => ({
+          path: asset.path,
+          kind: asset.kind,
+          size: asset.size,
+          hash: asset.hash,
+          used: asset.used,
+          referencedBy: asset.referencedBy,
+        })),
+      },
+      null,
+      2
+    ) + "\n"
+  );
+}
+
+/**
+ * Asset manager CLI (`nova assets`): list the project asset index (with unused /
+ * duplicate detection), import local files into `assets/`, or remove an asset
+ * (refused when still referenced unless `--force`).
+ */
+export function assetsProject(projectDir: string, options: AssetsCommandOptions = {}): AssetsCommandResult {
+  if (!fs.existsSync(projectDir)) {
+    return { exitCode: 2, output: "", configError: `Error: Project directory not found: ${projectDir}` };
+  }
+  const subcommand = options.subcommand ?? "list";
+
+  if (subcommand === "import") {
+    const files = options.files ?? [];
+    if (files.length === 0) {
+      return { exitCode: 2, output: "", configError: "Error: 'nova assets import' requires at least one file." };
+    }
+    if (options.name !== undefined && files.length > 1) {
+      return { exitCode: 2, output: "", configError: "Error: --name can only be used with a single file." };
+    }
+    const lines: string[] = ["", "Nova assets — import", ""];
+    let failures = 0;
+    for (const file of files) {
+      const abs = path.resolve(process.cwd(), file);
+      if (!fs.existsSync(abs) || !fs.statSync(abs).isFile()) {
+        lines.push(`  [failed] ${file}: not found`);
+        failures += 1;
+        continue;
+      }
+      try {
+        const bytes = new Uint8Array(fs.readFileSync(abs));
+        const stored = importAsset(projectDir, options.name ?? path.basename(abs), bytes, {
+          ...(options.subdir !== undefined ? { subdir: options.subdir } : {}),
+        });
+        lines.push(`  [${stored.created ? "added" : "reused"}] ${stored.path}`);
+      } catch (err) {
+        lines.push(`  [failed] ${file}: ${String(err)}`);
+        failures += 1;
+      }
+    }
+    lines.push("");
+    const output = options.json
+      ? JSON.stringify({ schemaVersion: 1, imported: files.length - failures, failed: failures }, null, 2) + "\n"
+      : lines.join("\n");
+    // A missing/unreadable source file is an invocation error (2), not a
+    // project finding.
+    return { exitCode: failures > 0 ? 2 : 0, output };
+  }
+
+  if (subcommand === "remove") {
+    if (options.path === undefined || options.path.length === 0) {
+      return { exitCode: 2, output: "", configError: "Error: 'nova assets remove' requires an asset path." };
+    }
+    let result: RemoveAssetResult;
+    try {
+      result = removeAsset(projectDir, options.path, { force: options.force === true });
+    } catch (err) {
+      // A path outside the project is a configuration/invocation error.
+      const message = `Error: ${err instanceof Error ? err.message : String(err)}`;
+      return { exitCode: 2, output: "", configError: message };
+    }
+    if (!result.removed) {
+      if (result.referencedBy.length > 0) {
+        const message = `  Asset '${options.path}' is referenced by: ${result.referencedBy.join(", ")}. Use --force to delete anyway.`;
+        return {
+          exitCode: 1,
+          output: options.json
+            ? JSON.stringify({ schemaVersion: 1, removed: false, referencedBy: result.referencedBy }, null, 2) + "\n"
+            : message + "\n",
+        };
+      }
+      return {
+        exitCode: 1,
+        output: options.json
+          ? JSON.stringify({ schemaVersion: 1, removed: false, error: "not found" }, null, 2) + "\n"
+          : `  Asset not found: ${options.path}\n`,
+      };
+    }
+    return {
+      exitCode: 0,
+      output: options.json
+        ? JSON.stringify({ schemaVersion: 1, removed: true, path: options.path }, null, 2) + "\n"
+        : `\n  Removed ${options.path}\n\n`,
+    };
+  }
+
+  // list
+  const index = scanAssets(projectDir);
+  const unused = findUnusedAssets(index);
+  const duplicates = [...findDuplicates(index).values()];
+  const only = options.unused === true && options.duplicates !== true;
+  const output = options.json
+    ? renderAssetsJson(index, unused, duplicates, only)
+    : renderAssetsText(index, unused, duplicates, only);
+  return { exitCode: 0, output };
+}
+
+export interface MediaCommandOptions {
+  /** Source image path (project-relative or absolute). */
+  source?: string;
+  /** Base name for the generated files. */
+  name?: string;
+  /** Target widths in CSS pixels (comma separated). */
+  widths?: string;
+  /** Output formats (comma separated). */
+  formats?: string;
+  /** Encoder quality. */
+  quality?: number;
+  /** Also emit 2x variants. */
+  retina?: boolean;
+  /** Subdirectory under assets/. */
+  subdir?: string;
+  /** Emit JSON. */
+  json?: boolean;
+}
+
+export interface MediaCommandResult {
+  exitCode: number;
+  output: string;
+  configError?: string;
+}
+
+/**
+ * `nova media ladder <image>` — generate a responsive image ladder for a
+ * project image and store the hash-addressed variants under `assets/`.
+ */
+export async function mediaProject(
+  projectDir: string,
+  options: MediaCommandOptions = {}
+): Promise<MediaCommandResult> {
+  if (!fs.existsSync(projectDir)) {
+    return { exitCode: 2, output: "", configError: `Error: Project directory not found: ${projectDir}` };
+  }
+  if (options.source === undefined || options.source === "") {
+    return { exitCode: 2, output: "", configError: "Error: 'nova media ladder' requires a source image." };
+  }
+
+  const widths = options.widths
+    ? options.widths
+        .split(",")
+        .map((w) => Number(w.trim()))
+        .filter((w) => Number.isInteger(w) && w > 0)
+    : undefined;
+  if (options.widths !== undefined && (widths === undefined || widths.length === 0)) {
+    return { exitCode: 2, output: "", configError: "Error: --widths expects a comma-separated list of positive integers." };
+  }
+
+  const formats = options.formats
+    ? (options.formats
+        .split(",")
+        .map((f) => f.trim().toLowerCase())
+        .filter((f) => f === "avif" || f === "webp" || f === "jpeg" || f === "png") as Array<
+        "avif" | "webp" | "jpeg" | "png"
+      >)
+    : undefined;
+  if (options.formats !== undefined && (formats === undefined || formats.length === 0)) {
+    return {
+      exitCode: 2,
+      output: "",
+      configError: "Error: --formats expects a comma-separated list of avif, webp, jpeg or png.",
+    };
+  }
+
+  let ladder: Awaited<ReturnType<typeof generateImageLadder>>;
+  try {
+    ladder = await generateImageLadder({
+      projectDir,
+      sourcePath: options.source,
+      name: options.name,
+      widths,
+      formats,
+      quality: options.quality,
+      retina: options.retina === true,
+      subdir: options.subdir,
+    });
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    // Missing codecs are a configuration problem (2); a missing source file is
+    // an invocation error (2); anything else is internal (3).
+    const isConfig =
+      /not found/i.test(message) ||
+      (err instanceof Error && err.name === "MediaCodecsUnavailableError");
+    return {
+      exitCode: isConfig ? 2 : 3,
+      output: "",
+      configError: `Error: ${message}`,
+    };
+  }
+
+  if (options.json === true) {
+    return {
+      exitCode: 0,
+      output:
+        JSON.stringify(
+          {
+            schemaVersion: 1,
+            source: ladder.sourcePath,
+            width: ladder.width,
+            height: ladder.height,
+            lqip: ladder.lqip,
+            dominantColor: ladder.dominantColor,
+            srcset: ladder.srcset,
+            pictureHtml: ladder.pictureHtml,
+            variants: ladder.variants,
+          },
+          null,
+          2
+        ) + "\n",
+    };
+  }
+
+  const lines: string[] = ["", "Nova image ladder", ""];
+  lines.push(`  Source: ${ladder.sourcePath} (${ladder.width}x${ladder.height})`);
+  lines.push(`  Variants: ${ladder.variants.length}`);
+  for (const variant of ladder.variants) {
+    lines.push(`    ${variant.format.padEnd(5)} ${String(variant.width).padStart(5)}w  ${variant.path}`);
+  }
+  if (ladder.dominantColor) lines.push(`  Dominant colour: ${ladder.dominantColor}`);
+  lines.push("");
+  lines.push("  <picture> markup:");
+  for (const line of ladder.pictureHtml.split("\n")) {
+    lines.push(`    ${line}`);
+  }
+  lines.push("");
+  return { exitCode: 0, output: lines.join("\n") };
+}
+
+export interface DevServerHandle {  server: DevServer;
+  port: number;
+  stop: () => Promise<void>;
+}
+
+export async function devProject(projectDir: string, port = 3000): Promise<DevServerHandle> {
   const manifestPath = path.join(projectDir, "nova.project.json");
   if (!fs.existsSync(manifestPath)) {
-    console.error(`Error: No 'nova.project.json' found in ${projectDir}`);
-    process.exit(1);
+    const msg = `Error: No 'nova.project.json' found in ${projectDir}`;
+    console.error(msg);
+    throw new Error(msg);
   }
 
-  const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf-8")) as NovaProjectManifest;
-  const entryFile = path.resolve(projectDir, manifest.entry);
+  let rawJson: unknown;
+  try {
+    rawJson = JSON.parse(fs.readFileSync(manifestPath, "utf-8"));
+  } catch {
+    const msg = `Error: Malformed 'nova.project.json' in ${projectDir}`;
+    console.error(msg);
+    throw new Error(msg);
+  }
 
-  const { DevServer } = await import("@nova/web-engine");
+  const manifestVal = validateProjectManifest(rawJson);
+  if (!manifestVal.valid || !manifestVal.manifest) {
+    console.error(`Error: Invalid project manifest in ${manifestPath}`);
+    for (const d of manifestVal.diagnostics) {
+      console.error(`  [${d.severity.toUpperCase()}] ${d.code}: ${d.message}`);
+    }
+    throw new Error(`Invalid project manifest in ${manifestPath}`);
+  }
+
   const server = new DevServer();
-  await server.start(entryFile, port);
+  const actualPort = await server.start(projectDir, port);
 
-  console.log(`\n  Nova dev server running at: http://localhost:${port}`);
-  console.log(`  Live preview watching: ${manifest.entry}\n`);
+  const recovery = server.getRecoveryReport();
+  if (recovery.recovered.length > 0 || recovery.failed.length > 0) {
+    console.log(`\n  Recovered ${recovery.recovered.length} interrupted write(s) from the previous session.`);
+    for (const item of recovery.recovered) {
+      if (item.action !== "cleaned" || item.target) {
+        console.log(`    [${item.action}] ${item.target || item.transactionId} — ${item.detail}`);
+      }
+    }
+    for (const item of recovery.failed) {
+      console.warn(`    [failed] ${item.target || item.transactionId} — ${item.detail}`);
+    }
+  }
+
+  console.log(`\n  Nova dev server running at: http://127.0.0.1:${actualPort}`);
+  console.log(`  Visual Studio available at: http://127.0.0.1:${actualPort}/__nova_studio`);
+  console.log(`  Live preview watching project: ${manifestVal.manifest.name} (${manifestVal.manifest.entry})\n`);
+
+  // Debounced file watcher for live-reload updates
+  let debounceTimer: NodeJS.Timeout | undefined;
+  let watcher: fs.FSWatcher | undefined;
+  let stopped = false;
+
+  let sigintHandler: (() => void) | undefined;
+  let sigtermHandler: (() => void) | undefined;
+
+  const stop = async () => {
+    if (stopped) return;
+    stopped = true;
+    if (sigintHandler) {
+      process.removeListener("SIGINT", sigintHandler);
+      sigintHandler = undefined;
+    }
+    if (sigtermHandler) {
+      process.removeListener("SIGTERM", sigtermHandler);
+      sigtermHandler = undefined;
+    }
+    if (debounceTimer) {
+      clearTimeout(debounceTimer);
+      debounceTimer = undefined;
+    }
+    if (watcher) {
+      try {
+        watcher.close();
+      } catch {}
+      watcher = undefined;
+    }
+    await server.stop();
+  };
+
+  sigintHandler = () => {
+    stop().finally(() => process.exit(0));
+  };
+  sigtermHandler = () => {
+    stop().finally(() => process.exit(0));
+  };
+
+  process.once("SIGINT", sigintHandler);
+  process.once("SIGTERM", sigtermHandler);
+
+  if (fs.existsSync(projectDir)) {
+    try {
+      watcher = fs.watch(projectDir, { recursive: true }, (_eventType, filename) => {
+        if (stopped) return;
+        if (filename && (filename.endsWith(".nv") || filename.endsWith(".json"))) {
+          if (debounceTimer) clearTimeout(debounceTimer);
+          debounceTimer = setTimeout(() => {
+            if (!stopped) {
+              server.notifyUpdate(filename);
+            }
+          }, 100);
+        }
+      });
+    } catch {
+      // Ignore if recursive file watching is unsupported
+    }
+  }
+
+  return { server, port: actualPort, stop };
 }
+
+// ---------------------------------------------------------------------------
+// Diagnostics presentation (`nova diagnostics`) and code help (`nova explain`)
+// Reference: research docs/nova_diagnostics_design.md, Section 6 & 10.
+// ---------------------------------------------------------------------------
+
+export const NOVA_VERSION = "0.1.0";
+
+function compareDiagnosticsAdapter(a: Diagnostic, b: Diagnostic): number {
+  return compareDiagnostics(a as unknown as NovaDiagnostic, b as unknown as NovaDiagnostic);
+}
+
+export type DiagnosticsFormat = "text" | "json" | "sarif";
+
+export interface DiagnosticsCommandOptions {
+  format?: string;
+  out?: string;
+  quiet?: boolean;
+  verbose?: boolean;
+  strict?: boolean;
+  maxWarnings?: number;
+}
+
+export interface DiagnosticsCounts {
+  errors: number;
+  warnings: number;
+  info: number;
+  hints: number;
+  total: number;
+}
+
+export interface ExplainResult {
+  exitCode: number;
+  output: string;
+  info?: DiagnosticCodeInfo;
+}
+
+export interface DiagnosticsCommandResult {
+  exitCode: number;
+  diagnostics: Diagnostic[];
+  counts: DiagnosticsCounts;
+  output: string;
+  outputPath?: string;
+  configError?: string;
+}
+
+export interface NormalizedFixEdit {
+  uri: string;
+  range: Range;
+  newText: string;
+}
+
+export interface NormalizedFix {
+  id: string;
+  title: string;
+  kind: CodeAction["kind"];
+  risk: CodeAction["risk"];
+  preferred: boolean;
+  applicability: CodeAction["applicability"];
+  edits: NormalizedFixEdit[];
+  previewSummary?: string;
+}
+
+export interface NormalizedRelated {
+  message: string;
+  uri?: string;
+  range?: Range;
+}
+
+export interface NormalizedDiagnostic {
+  id: string;
+  code: string;
+  severity: Severity;
+  impact: Impact;
+  recovery: Recovery;
+  title: string;
+  message: string;
+  origin: string;
+  phase?: string;
+  fingerprint: string;
+  uri?: string;
+  range?: Range;
+  related: NormalizedRelated[];
+  fixes: NormalizedFix[];
+  help?: Diagnostic["help"];
+  details?: Diagnostic["details"];
+  tags?: Diagnostic["tags"];
+  projectRevision: number;
+  documentVersion?: number;
+}
+
+function emptyCounts(): DiagnosticsCounts {
+  return { errors: 0, warnings: 0, info: 0, hints: 0, total: 0 };
+}
+
+export function countDiagnostics(diagnostics: readonly Diagnostic[]): DiagnosticsCounts {
+  const counts = emptyCounts();
+  for (const diag of diagnostics) {
+    switch (diag.severity) {
+      case "error":
+        counts.errors++;
+        break;
+      case "warning":
+        counts.warnings++;
+        break;
+      case "info":
+        counts.info++;
+        break;
+      case "hint":
+        counts.hints++;
+        break;
+    }
+    counts.total++;
+  }
+  return counts;
+}
+
+export function computeExitCode(counts: DiagnosticsCounts, options: DiagnosticsCommandOptions): number {
+  if (counts.errors > 0) return 1;
+  if (options.strict === true && counts.warnings > 0) return 1;
+  if (options.maxWarnings !== undefined && counts.warnings > options.maxWarnings) return 1;
+  return 0;
+}
+
+function getLineStarts(source: string): number[] {
+  const starts = [0];
+  for (let i = 0; i < source.length; i++) {
+    if (source.charCodeAt(i) === 10 /* \n */) {
+      starts.push(i + 1);
+    }
+  }
+  return starts;
+}
+
+function offsetToPosition(lineStarts: number[], length: number, offset: number): Position {
+  const clamped = Math.max(0, Math.min(offset, length));
+  let low = 0;
+  let high = lineStarts.length - 1;
+  let line = 0;
+  while (low <= high) {
+    const mid = (low + high) >> 1;
+    if (lineStarts[mid] <= clamped) {
+      line = mid;
+      low = mid + 1;
+    } else {
+      high = mid - 1;
+    }
+  }
+  return { line: line + 1, character: clamped - lineStarts[line] + 1 };
+}
+
+/**
+ * Reads project-confined source files and converts absolute character offsets
+ * into 1-based line/column ranges, caching both lookups. Paths outside the
+ * project root are never read (full filesystem paths are not leaked).
+ */
+class DiagnosticsSourceResolver {
+  private readonly sources = new Map<string, string | undefined>();
+  private readonly lineStarts = new Map<string, number[]>();
+
+  public constructor(private readonly projectDir: string) {}
+
+  private resolveFile(uri: string): string | undefined {
+    if (uri === "") return undefined;
+    let candidate = uri;
+    if (candidate.startsWith("file://")) {
+      try {
+        candidate = fileURLToPath(candidate);
+      } catch {
+        return undefined;
+      }
+    }
+    const base = path.resolve(this.projectDir);
+    const absolute = path.isAbsolute(candidate) ? path.resolve(candidate) : path.resolve(base, candidate);
+    const relative = path.relative(base, absolute);
+    if (relative === "" || path.isAbsolute(relative)) {
+      return undefined;
+    }
+    if (relative === ".." || relative.startsWith(`..${path.sep}`)) {
+      return undefined;
+    }
+    return absolute;
+  }
+
+  public getSource(uri: string): string | undefined {
+    if (this.sources.has(uri)) return this.sources.get(uri);
+    let value: string | undefined;
+    const file = this.resolveFile(uri);
+    if (file !== undefined) {
+      try {
+        value = fs.readFileSync(file, "utf-8");
+      } catch {
+        value = undefined;
+      }
+    }
+    this.sources.set(uri, value);
+    return value;
+  }
+
+  public getRange(uri: string, start: number, end: number): Range | undefined {
+    const source = this.getSource(uri);
+    if (source === undefined) return undefined;
+    let starts = this.lineStarts.get(uri);
+    if (starts === undefined) {
+      starts = getLineStarts(source);
+      this.lineStarts.set(uri, starts);
+    }
+    const safeEnd = end < start ? start : end;
+    return {
+      start: offsetToPosition(starts, source.length, start),
+      end: offsetToPosition(starts, source.length, safeEnd),
+    };
+  }
+}
+
+function normalizeRelated(
+  location: SourceLocation,
+  message: string,
+  resolver: DiagnosticsSourceResolver
+): NormalizedRelated {
+  const range = resolver.getRange(location.uri, location.start, location.end);
+  return {
+    message,
+    ...(location.uri !== "" ? { uri: location.uri } : {}),
+    ...(range !== undefined ? { range } : {}),
+  };
+}
+
+function normalizeFix(action: CodeAction, resolver: DiagnosticsSourceResolver): NormalizedFix {
+  const edits: NormalizedFixEdit[] = [];
+  for (const edit of action.edits ?? []) {
+    const range = resolver.getRange(edit.uri, edit.start, edit.end);
+    if (range !== undefined) {
+      edits.push({ uri: edit.uri, range, newText: edit.newText });
+    }
+  }
+  return {
+    id: action.id,
+    title: action.title,
+    kind: action.kind,
+    risk: action.risk,
+    preferred: action.preferred === true,
+    applicability: action.applicability,
+    edits,
+    ...(action.previewSummary !== undefined ? { previewSummary: action.previewSummary } : {}),
+  };
+}
+
+function normalizeDiagnostic(diag: Diagnostic, resolver: DiagnosticsSourceResolver): NormalizedDiagnostic {
+  const uri = diag.primary?.uri;
+  let range: Range | undefined = diag.range;
+  if (range === undefined && diag.primary !== undefined && uri !== undefined) {
+    range = resolver.getRange(uri, diag.primary.start, diag.primary.end);
+  }
+  const related = (diag.related ?? []).map((rel) =>
+    normalizeRelated(rel.location, rel.message, resolver)
+  );
+  const fixes = (diag.fixes ?? []).map((action) => normalizeFix(action, resolver));
+  return {
+    id: diag.id,
+    code: diag.code,
+    severity: diag.severity,
+    impact: diag.impact,
+    recovery: diag.recovery,
+    title: diag.title,
+    message: diag.message,
+    origin: diag.origin,
+    ...(diag.phase !== undefined ? { phase: diag.phase } : {}),
+    fingerprint: diag.fingerprint,
+    ...(uri !== undefined ? { uri } : {}),
+    ...(range !== undefined ? { range } : {}),
+    related,
+    fixes,
+    ...(diag.help !== undefined ? { help: diag.help } : {}),
+    ...(diag.details !== undefined ? { details: diag.details } : {}),
+    ...(diag.tags !== undefined ? { tags: diag.tags } : {}),
+    projectRevision: diag.projectRevision,
+    ...(diag.documentVersion !== undefined ? { documentVersion: diag.documentVersion } : {}),
+  };
+}
+
+function severityLabel(severity: Severity, color: boolean): string {
+  const label = severity.toUpperCase().padEnd(7);
+  if (!color) return label;
+  const ansi: Record<Severity, string> = {
+    error: "\u001b[31m",
+    warning: "\u001b[33m",
+    info: "\u001b[36m",
+    hint: "\u001b[90m",
+  };
+  return `${ansi[severity]}${label}\u001b[0m`;
+}
+
+function formatLocation(diag: NormalizedDiagnostic): string {
+  if (diag.uri === undefined || diag.uri === "") return "<project>";
+  if (diag.range === undefined) return diag.uri;
+  return `${diag.uri}:${diag.range.start.line}:${diag.range.start.character}`;
+}
+
+export function renderTextDiagnostics(
+  diagnostics: readonly NormalizedDiagnostic[],
+  counts: DiagnosticsCounts,
+  options: { quiet?: boolean; verbose?: boolean; color?: boolean } = {}
+): string {
+  const color = options.color === true;
+  const visible =
+    options.quiet === true ? diagnostics.filter((diag) => diag.severity === "error") : diagnostics;
+  const lines: string[] = [];
+
+  for (const diag of visible) {
+    lines.push(`${formatLocation(diag)}  ${severityLabel(diag.severity, color)}  ${diag.code}  ${diag.title}`);
+    if (options.verbose === true || diag.severity === "error") {
+      lines.push(`    ${diag.message}`);
+    }
+    if (options.verbose === true) {
+      for (const rel of diag.related) {
+        lines.push(`    related: ${rel.message}`);
+      }
+      for (const fix of diag.fixes) {
+        lines.push(`    fix [${fix.risk}] ${fix.title}`);
+      }
+    }
+  }
+
+  if (visible.length > 0) lines.push("");
+  lines.push(
+    `Summary: ${counts.errors} error(s), ${counts.warnings} warning(s), ${counts.info} info, ${counts.hints} hint(s) — ${counts.total} total`
+  );
+  return lines.join("\n") + "\n";
+}
+
+export function renderJsonDiagnostics(
+  diagnostics: readonly NormalizedDiagnostic[],
+  counts: DiagnosticsCounts
+): string {
+  const report = {
+    schemaVersion: 1,
+    tool: "nova",
+    toolVersion: NOVA_VERSION,
+    summary: {
+      errors: counts.errors,
+      warnings: counts.warnings,
+      info: counts.info,
+      hints: counts.hints,
+      total: counts.total,
+    },
+    diagnostics,
+  };
+  return JSON.stringify(report, null, 2) + "\n";
+}
+
+function sarifLevel(severity: Severity): "error" | "warning" | "note" {
+  switch (severity) {
+    case "error":
+      return "error";
+    case "warning":
+      return "warning";
+    case "info":
+    case "hint":
+      return "note";
+  }
+}
+
+function sarifRegion(range: Range): Record<string, number> {
+  return {
+    startLine: range.start.line,
+    startColumn: range.start.character,
+    endLine: range.end.line,
+    endColumn: range.end.character,
+  };
+}
+
+function sarifFix(action: NormalizedFix): Record<string, unknown> | undefined {
+  if (action.edits.length === 0) return undefined;
+  const byUri = new Map<string, NormalizedFixEdit[]>();
+  for (const edit of action.edits) {
+    const list = byUri.get(edit.uri);
+    if (list === undefined) {
+      byUri.set(edit.uri, [edit]);
+    } else {
+      list.push(edit);
+    }
+  }
+  const artifactChanges: Array<Record<string, unknown>> = [];
+  for (const [uri, edits] of byUri) {
+    artifactChanges.push({
+      artifactLocation: { uri },
+      replacements: edits.map((edit) => ({
+        deletedRegion: sarifRegion(edit.range),
+        insertedContent: { text: edit.newText },
+      })),
+    });
+  }
+  return {
+    description: { text: action.title },
+    artifactChanges,
+  };
+}
+
+export function renderSarifDiagnostics(
+  diagnostics: readonly NormalizedDiagnostic[],
+  counts: DiagnosticsCounts
+): string {
+  const ruleIndexByCode = new Map<string, number>();
+  const rules: Array<Record<string, unknown>> = [];
+
+  for (const diag of diagnostics) {
+    if (ruleIndexByCode.has(diag.code)) continue;
+    const info = getDiagnosticCodeInfo(diag.code);
+    ruleIndexByCode.set(diag.code, rules.length);
+    rules.push({
+      id: diag.code,
+      name: diag.code,
+      shortDescription: { text: info?.title ?? diag.title },
+      fullDescription: { text: info?.summary ?? diag.message },
+      help: { text: info?.remedy ?? "See the diagnostic message for details." },
+      defaultConfiguration: { level: sarifLevel(info?.defaultSeverity ?? diag.severity) },
+      properties: { category: info?.area ?? "UNKNOWN" },
+    });
+  }
+
+  const results = diagnostics.map((diag) => {
+    const locations: Array<Record<string, unknown>> = [];
+    if (diag.uri !== undefined && diag.uri !== "") {
+      locations.push({
+        physicalLocation: {
+          artifactLocation: { uri: diag.uri },
+          ...(diag.range !== undefined ? { region: sarifRegion(diag.range) } : {}),
+        },
+      });
+    }
+
+    let relatedId = 0;
+    const relatedLocations = diag.related.map((rel) => {
+      const entry: Record<string, unknown> = {
+        id: relatedId++,
+        message: { text: rel.message },
+      };
+      if (rel.uri !== undefined && rel.uri !== "") {
+        entry.physicalLocation = {
+          artifactLocation: { uri: rel.uri },
+          ...(rel.range !== undefined ? { region: sarifRegion(rel.range) } : {}),
+        };
+      }
+      return entry;
+    });
+
+    const fixes: Array<Record<string, unknown>> = [];
+    for (const action of diag.fixes) {
+      const mapped = sarifFix(action);
+      if (mapped !== undefined) fixes.push(mapped);
+    }
+
+    const properties: Record<string, unknown> = {
+      id: diag.id,
+      code: diag.code,
+      severity: diag.severity,
+      impact: diag.impact,
+      recovery: diag.recovery,
+      origin: diag.origin,
+      fingerprint: diag.fingerprint,
+      projectRevision: diag.projectRevision,
+    };
+    if (diag.phase !== undefined) properties.phase = diag.phase;
+    if (diag.documentVersion !== undefined) properties.documentVersion = diag.documentVersion;
+
+    return {
+      ruleId: diag.code,
+      ruleIndex: ruleIndexByCode.get(diag.code) ?? 0,
+      level: sarifLevel(diag.severity),
+      message: { text: diag.message },
+      locations,
+      ...(relatedLocations.length > 0 ? { relatedLocations } : {}),
+      ...(fixes.length > 0 ? { fixes } : {}),
+      properties: { nova: properties },
+    };
+  });
+
+  const sarif = {
+    $schema: "https://docs.oasis-open.org/sarif/sarif/v2.1.0/os/schemas/sarif-schema-2.1.0.json",
+    version: "2.1.0",
+    runs: [
+      {
+        tool: {
+          driver: {
+            name: "Nova",
+            version: NOVA_VERSION,
+            rules,
+          },
+        },
+        invocations: [{ executionSuccessful: counts.errors === 0 }],
+        results,
+      },
+    ],
+  };
+  return JSON.stringify(sarif, null, 2) + "\n";
+}
+
+function failedResult(exitCode: number, configError: string): DiagnosticsCommandResult {
+  return { exitCode, diagnostics: [], counts: emptyCounts(), output: "", configError };
+}
+
+export function diagnosticsProject(
+  projectDir: string,
+  options: DiagnosticsCommandOptions = {}
+): DiagnosticsCommandResult {
+  const format = options.format ?? "text";
+  if (format !== "text" && format !== "json" && format !== "sarif") {
+    return failedResult(2, `Error: Unknown format '${format}'. Expected 'text', 'json' or 'sarif'.`);
+  }
+  if (
+    options.maxWarnings !== undefined &&
+    (!Number.isInteger(options.maxWarnings) || options.maxWarnings < 0)
+  ) {
+    return failedResult(2, "Error: Invalid --max-warnings value. Expected a non-negative integer.");
+  }
+
+  let result: PipelineResult;
+  try {
+    result = ProjectPipeline.check(projectDir);
+  } catch (err) {
+    return failedResult(3, `Internal failure while checking '${projectDir}': ${String(err)}`);
+  }
+
+  // A missing or invalid manifest is a configuration error (2), not a finding.
+  if (!result.manifest) {
+    const detail = result.diagnostics[0]
+      ? `${result.diagnostics[0].code}: ${result.diagnostics[0].message}`
+      : "nova.project.json is missing or invalid";
+    return failedResult(2, `Error: ${detail}`);
+  }
+
+  const diagnostics = [...result.diagnostics].sort(compareDiagnosticsAdapter);
+  // Apply the project's `nova.toml` suppressions (GAP-DIAG-06).
+  const suppressionConfig = loadSuppressions(projectDir);
+  const suppressionResult = applySuppressions(diagnostics, suppressionConfig, {
+    catalogCodes: new Set(listDiagnosticCodes().map((info) => info.code)),
+  });
+  const effective = [...suppressionResult.diagnostics].sort(compareDiagnosticsAdapter);
+  const counts = countDiagnostics(effective);
+  const resolver = new DiagnosticsSourceResolver(projectDir);
+  const items = effective.map((diag) => normalizeDiagnostic(diag, resolver));
+
+  let output: string;
+  if (format === "json") {
+    output = renderJsonDiagnostics(items, counts);
+  } else if (format === "sarif") {
+    output = renderSarifDiagnostics(items, counts);
+  } else {
+    output = renderTextDiagnostics(items, counts, {
+      quiet: options.quiet,
+      verbose: options.verbose,
+    });
+  }
+
+  let outputPath: string | undefined;
+  if (options.out !== undefined && options.out !== "") {
+    try {
+      atomicWriteFileSync(options.out, output);
+      outputPath = options.out;
+    } catch (err) {
+      return failedResult(3, `Failed to write diagnostics to '${options.out}': ${String(err)}`);
+    }
+  }
+
+  return {
+    exitCode: computeExitCode(counts, options),
+    diagnostics,
+    counts,
+    output,
+    ...(outputPath !== undefined ? { outputPath } : {}),
+  };
+}
+
+export interface FixCommandOptions {
+  code?: string;
+  apply?: boolean;
+  json?: boolean;
+  includeReview?: boolean;
+  maxFixes?: number;
+}
+
+export interface AvailableFix {
+  uri: string;
+  code: string;
+  fixId: string;
+  title: string;
+  risk: string;
+  preferred: boolean;
+  applicability: string;
+  previewSummary?: string;
+  line?: number;
+  character?: number;
+}
+
+export interface AppliedFix {
+  uri: string;
+  code: string;
+  fixId: string;
+  title: string;
+  risk: string;
+  transactionId: string;
+}
+
+export interface FixCommandResult {
+  exitCode: number;
+  applied: AppliedFix[];
+  available: AvailableFix[];
+  output: string;
+  configError?: string;
+}
+
+function isApplicableFix(action: CodeAction): boolean {
+  return (
+    action.applicability !== "manual" &&
+    action.kind !== "open-help" &&
+    Array.isArray(action.edits) &&
+    action.edits.length > 0
+  );
+}
+
+function collectAvailableFixes(
+  diagnostics: readonly Diagnostic[],
+  codeFilter: string | undefined,
+  allowedRisk: (risk: string) => boolean,
+  resolver: DiagnosticsSourceResolver
+): { diag: Diagnostic; fix: CodeAction }[] {
+  const out: { diag: Diagnostic; fix: CodeAction }[] = [];
+  for (const diag of diagnostics) {
+    if (codeFilter !== undefined && diag.code !== codeFilter) continue;
+    for (const fix of diag.fixes ?? []) {
+      if (!isApplicableFix(fix)) continue;
+      if (!allowedRisk(fix.risk)) continue;
+      out.push({ diag, fix });
+    }
+  }
+  return out;
+}
+
+function describeAvailable(
+  candidates: { diag: Diagnostic; fix: CodeAction }[],
+  resolver: DiagnosticsSourceResolver
+): AvailableFix[] {
+  return candidates.map(({ diag, fix }) => {
+    const uri = diag.primary?.uri ?? "";
+    const range =
+      diag.primary !== undefined ? resolver.getRange(uri, diag.primary.start, diag.primary.end) : undefined;
+    return {
+      uri,
+      code: diag.code,
+      fixId: fix.id,
+      title: fix.title,
+      risk: fix.risk,
+      preferred: fix.preferred === true,
+      applicability: fix.applicability,
+      ...(fix.previewSummary !== undefined ? { previewSummary: fix.previewSummary } : {}),
+      ...(range !== undefined ? { line: range.start.line, character: range.start.character } : {}),
+    };
+  });
+}
+
+function renderFixReport(
+  available: AvailableFix[],
+  applied: AppliedFix[],
+  applyRequested: boolean,
+  includeReview: boolean
+): string {
+  const lines = ["Nova quick fixes", ""];
+
+  if (applied.length > 0) {
+    lines.push(`Applied ${applied.length} fix${applied.length === 1 ? "" : "es"}:`);
+    for (const fix of applied) {
+      lines.push(`  <${fix.uri}> ${fix.code}  ${fix.title}  [${fix.risk}] (tx ${fix.transactionId})`);
+    }
+    lines.push("");
+  }
+
+  if (available.length > 0) {
+    lines.push(`Available fixes (${available.length}):`);
+    for (const fix of available) {
+      const loc = fix.line !== undefined ? `${fix.uri}:${fix.line}:${fix.character ?? 1}` : fix.uri;
+      lines.push(`  <${loc}> ${fix.code}  ${fix.title}  [${fix.risk}]`);
+      if (fix.previewSummary) lines.push(`      ${fix.previewSummary}`);
+    }
+    lines.push("");
+    if (!applyRequested) {
+      const safeCount = available.filter((f) => f.risk === "safe").length;
+      lines.push(`Run 'nova fix --apply' to apply ${safeCount} safe fix${safeCount === 1 ? "" : "es"}.`);
+      if (!includeReview && available.some((f) => f.risk === "review")) {
+        lines.push("Review-risk fixes require '--include-review'.");
+      }
+    }
+  } else if (applied.length === 0) {
+    lines.push("No applicable quick fixes found.");
+  } else {
+    lines.push("No remaining applicable quick fixes.");
+  }
+
+  return lines.join("\n") + "\n";
+}
+
+/**
+ * Discover and (optionally) apply quick fixes for a project. Each pass
+ * re-runs the pipeline so edits always target fresh offsets; one fix is
+ * applied per pass until no applicable fixes remain (or maxFixes is hit).
+ */
+export function fixProject(projectDir: string, options: FixCommandOptions = {}): FixCommandResult {
+  let codeFilter: string | undefined;
+  if (options.code !== undefined && options.code.trim() !== "") {
+    const resolved = resolveDiagnosticCode(options.code);
+    if (resolved === undefined) {
+      return {
+        exitCode: 2,
+        applied: [],
+        available: [],
+        output: "",
+        configError: `Error: Unknown diagnostic code '${options.code}'. Run 'nova explain --list' to see all codes.`,
+      };
+    }
+    codeFilter = resolved;
+  }
+
+  const includeReview = options.includeReview === true;
+  const allowedRisk = (risk: string): boolean => risk === "safe" || (includeReview && risk === "review");
+  const maxFixes = options.maxFixes !== undefined && options.maxFixes > 0 ? options.maxFixes : 100;
+
+  const resolver = new DiagnosticsSourceResolver(projectDir);
+  const applied: AppliedFix[] = [];
+  let available: AvailableFix[] = [];
+
+  for (let pass = 0; pass < maxFixes; pass++) {
+    let result: PipelineResult;
+    try {
+      result = ProjectPipeline.check(projectDir);
+    } catch (err) {
+      return {
+        exitCode: 3,
+        applied,
+        available,
+        output: "",
+        configError: `Internal failure while checking '${projectDir}': ${String(err)}`,
+      };
+    }
+
+    const candidates = collectAvailableFixes(result.diagnostics, codeFilter, allowedRisk, resolver);
+    available = describeAvailable(candidates, resolver);
+
+    if (!options.apply || candidates.length === 0) break;
+
+    candidates.sort((a, b) => (b.fix.preferred === true ? 1 : 0) - (a.fix.preferred === true ? 1 : 0));
+    const chosen = candidates[0];
+    const uri = chosen.diag.primary?.uri;
+    if (uri === undefined || uri === "") break;
+
+    let applyResult: ApplyFixResult;
+    try {
+      applyResult = applyFix({
+        projectDir,
+        uri,
+        action: chosen.fix,
+        documentVersion: chosen.diag.documentVersion,
+      });
+    } catch (err) {
+      return {
+        exitCode: 3,
+        applied,
+        available,
+        output: "",
+        configError: `Internal failure while applying a fix to '${uri}': ${String(err)}`,
+      };
+    }
+
+    if (!applyResult.ok) {
+      // The chosen fix could not be applied (stale version, no change, ...);
+      // stop rather than loop on the same candidate.
+      available = available.filter((f) => f.fixId !== chosen.fix.id);
+      break;
+    }
+
+    applied.push({
+      uri,
+      code: chosen.diag.code,
+      fixId: chosen.fix.id,
+      title: chosen.fix.title,
+      risk: chosen.fix.risk,
+      transactionId: applyResult.transactionId,
+    });
+  }
+
+  // The available list must reflect the state *after* the applied fixes —
+  // otherwise an already-applied fix is still reported as available.
+  if (options.apply === true && applied.length > 0) {
+    try {
+      const finalResult = ProjectPipeline.check(projectDir);
+      const finalCandidates = collectAvailableFixes(
+        finalResult.diagnostics,
+        codeFilter,
+        allowedRisk,
+        resolver
+      );
+      available = describeAvailable(finalCandidates, resolver);
+    } catch {
+      // Keep the last known list if the final check fails.
+    }
+  }
+
+  const output = options.json === true
+    ? JSON.stringify({ applied, available }, null, 2) + "\n"
+    : renderFixReport(available, applied, options.apply === true, includeReview);
+
+  return { exitCode: 0, applied, available, output };
+}
+
+export function renderCatalogListing(): string {
+  const lines: string[] = ["Nova diagnostic catalog", ""];
+  const areas = new Map<string, DiagnosticCodeInfo[]>();
+  for (const info of listDiagnosticCodes()) {
+    const list = areas.get(info.areaName);
+    if (list === undefined) {
+      areas.set(info.areaName, [info]);
+    } else {
+      list.push(info);
+    }
+  }
+  for (const [areaName, infos] of areas) {
+    lines.push(areaName);
+    for (const info of infos) {
+      lines.push(`  ${info.code.padEnd(16)} ${info.defaultSeverity.padEnd(8)} ${info.title}`);
+    }
+    lines.push("");
+  }
+  lines.push(`Docs: ${DIAGNOSTIC_DOCS_REF}`);
+  return lines.join("\n") + "\n";
+}
+
+export function renderCodeExplanation(info: DiagnosticCodeInfo): string {
+  return [
+    `${info.code} — ${info.title}`,
+    "",
+    `  Area:             ${info.areaName}`,
+    `  Default severity: ${info.defaultSeverity}`,
+    `  Recovery:         ${info.recovery}`,
+    "",
+    "What it means",
+    `  ${info.summary}`,
+    "",
+    "Recommended response",
+    `  ${info.remedy}`,
+    "",
+    `Docs: ${DIAGNOSTIC_DOCS_REF}`,
+    "",
+  ].join("\n");
+}
+
+export function explainDiagnosticCode(input: string | undefined): ExplainResult {
+  const trimmed = (input ?? "").trim();
+
+  if (trimmed === "--list" || trimmed === "-l" || trimmed === "list") {
+    return { exitCode: 0, output: renderCatalogListing() };
+  }
+  if (trimmed === "") {
+    return {
+      exitCode: 2,
+      output:
+        "Error: 'nova explain' requires a diagnostic code, for example: nova explain NOVA-LANG-2001\n" +
+        "Run 'nova explain --list' to see all codes.",
+    };
+  }
+
+  const code = resolveDiagnosticCode(trimmed);
+  if (code === undefined) {
+    return {
+      exitCode: 2,
+      output: `Error: Unknown diagnostic code '${trimmed}'. Run 'nova explain --list' to see all codes.`,
+    };
+  }
+
+  const info = getDiagnosticCodeInfo(code);
+  if (info === undefined) {
+    return { exitCode: 2, output: `Error: Code '${code}' is not present in the diagnostic catalog.` };
+  }
+
+  return { exitCode: 0, output: renderCodeExplanation(info), info };
+}
+
+export * from "./lsp.js";
