@@ -13,6 +13,12 @@ blocks the build, what may be accepted, and what is never written to a log.
 | Secret scan (`nova security`) | every push and pull request | yes (exit 1 on a finding) |
 | Dependency audit (`nova security deps --audit`) | every push and pull request | yes (exit 1 on an advisory) |
 
+**The order matters.** The CI runs the **build first**: the packages
+resolve each other through their published types (`dist/*.d.ts`), so a fresh
+checkout has nothing to typecheck against until the workspace is built. The
+source-level typecheck (`pnpm typecheck`) needs no build - it maps the
+package names to the sources.
+
 The scan is **not** part of the editor loop. It runs in the development
 workflow and in CI, exactly as DEP-1 requires: a scanner that runs
 continuously inside the editor is a scanner nobody keeps enabled.
@@ -92,7 +98,18 @@ outcomes:
 
 3. **Block** - leave the finding alone. The build fails.
 
-### What is rejected
+### The accepted findings of this repository
+
+`nova.toml` at the repository root records what this repository accepts, with
+the reason and an expiry:
+
+| Finding | Why it is accepted |
+|---|---|
+| `NOVA-DEP-1001` (version ranges) | the lockfile pins the installed versions and is committed |
+| `NOVA-DEP-1002` (sharp's install script) | sharp verifies the prebuilt binaries it ships as platform-specific optional dependencies |
+| `NOVA-DEP-1004` (`braces` advisory) | no patched release exists yet (3.0.4 is not published); the vulnerable path needs a deeply nested brace glob, and the globs come from Nova's own code, never from a file name |
+
+Every acceptance expires, so it is reviewed again.
 
 | Attempt | Result |
 |---|---|

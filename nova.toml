@@ -63,3 +63,10 @@ code = "NOVA-DEP-1002"
 path = "packages/media/package.json"
 reason = "sharp 0.33 uses its install script to verify the prebuilt binaries it ships as platform-specific optional dependencies. It is a direct, version-pinned dependency of @nova/media and its script only checks the installation."
 expires = "2027-01-31"
+
+# --- The dependency audit ------------------------------------------------------
+
+[[suppressions]]
+code = "NOVA-DEP-1004"
+reason = "braces <= 3.0.3 (GHSA-vfj7-8cjw-p6xm, stack exhaustion through deeply nested brace patterns) has no patched release yet - 3.0.4 is not published. The vulnerable path needs a deeply nested brace pattern in a glob; the patterns come from Nova's own code (chokidar watching the project), never from a file name or from user input, so a project cannot trigger it. Reviewed on 2026-10-20; re-check when 3.0.4 ships."
+expires = "2026-12-31"

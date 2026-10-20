@@ -40,17 +40,30 @@ jobs:
       - name: Install
         run: pnpm install --frozen-lockfile
 
-      - name: Typecheck
+      - name: Build
+        # The build comes first: the packages resolve each other through their
+        # published types (dist/*.d.ts), so a fresh checkout has nothing to
+        # typecheck against until the workspace is built.
+        run: pnpm -r run build
+
+      - name: Typecheck (sources)
+        # The root project typechecks the sources: the tests import the
+        # packages through their source paths, so this checks every package
+        # and the tests - and it needs no build.
+        run: pnpm typecheck
+
+      - name: Typecheck (packages)
+        # Every package against the *built* types of its dependencies - the
+        # contract a consumer sees.
         run: pnpm -r run typecheck
 
       - name: Test
         run: pnpm test
 
-      - name: Build
-        run: pnpm -r run build
-
       - name: Benchmark (memory budget)
-        run: node benchmarks/run.js
+        # The script runs the harness with --expose-gc: the budget is measured
+        # after a forced collection, otherwise the number is just noise.
+        run: pnpm benchmark
 
       - name: Security scan (secrets and dependencies)
         # Exits 1 when a finding is reported. An accepted finding needs a

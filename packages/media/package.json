@@ -22,7 +22,7 @@
   "dependencies": {
     "@neplex/vectorizer": "^0.1.0",
     "@nova/core": "workspace:*",
-    "sharp": "^0.33.5",
+    "sharp": "^0.35.5",
     "svgo": "^3.3.2"
   },
   "devDependencies": {

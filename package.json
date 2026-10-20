@@ -9,7 +9,7 @@
     "test": "vitest run",
     "benchmark": "node --expose-gc --max-old-space-size=128 benchmarks/run.js",
     "security": "node packages/cli/dist/bin.js security",
-    "typecheck": "pnpm -r run typecheck && tsc --noEmit -p tsconfig.json"
+    "typecheck": "tsc --noEmit -p tsconfig.json"
   },
   "devDependencies": {
     "@types/node": "^22.0.0",

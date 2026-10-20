@@ -656,6 +656,34 @@ function scanNpmLockfile(root: string, content: string): Diagnostic[] {
 }
 
 /**
+ * How to run the package manager.
+ *
+ * On Windows `pnpm` is a `.cmd` shim, and Node refuses to run a `.cmd`
+ * without a shell (the fix for the Windows argument injection) - so pnpm's
+ * own entry script is run with node instead. That keeps the command line free
+ * of a shell, which is the whole point of the audit.
+ */
+function pnpmCommand(): { command: string; prefixArgs: string[] } {
+  const candidates: string[] = [];
+  const execPath = process.env.npm_execpath;
+  if (execPath && /pnpm/i.test(execPath)) candidates.push(execPath);
+  if (process.platform === "win32") {
+    const appData = process.env.APPDATA;
+    if (appData) {
+      const bin = path.join(appData, "npm", "node_modules", "pnpm", "bin");
+      candidates.push(path.join(bin, "pnpm.cjs"), path.join(bin, "pnpm.mjs"));
+    }
+  }
+  for (const candidate of candidates) {
+    if (fs.existsSync(candidate)) {
+      return { command: process.execPath, prefixArgs: [candidate] };
+    }
+  }
+  // On POSIX `pnpm` is an executable script, so it can be run directly.
+  return { command: "pnpm", prefixArgs: [] };
+}
+
+/**
  * Run the dependency audit of the package manager (needs the network).
  *
  * The audit is advisory: when it cannot run, the scan reports that it was
@@ -668,8 +696,9 @@ export function scanDependencyAudit(projectDir: string): {
   const findings: Diagnostic[] = [];
 
   let raw: string;
+  const pnpm = pnpmCommand();
   try {
-    raw = execFileSync("pnpm", ["audit", "--json"], {
+    raw = execFileSync(pnpm.command, [...pnpm.prefixArgs, "audit", "--json"], {
       cwd: root,
       encoding: "utf-8",
       stdio: ["ignore", "pipe", "ignore"],
