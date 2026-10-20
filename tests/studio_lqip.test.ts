@@ -3,7 +3,8 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { DevServer, generateImagePlaceholder, renderStudioHtml } from "@nova/web-engine";
 
-const PORT = 3479;
+/** The port of the running server (0: the OS picks a free one). */
+let PORT = 0;
 
 const PNG_64x64_BASE64 =
   "iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAIAAAAlC+aJAAAACXBIWXMAAAPoAAAD6AG1e1JrAAAAjklEQVR4nO3PAQkAAADCMOO8fx7DGEMEYQF+GaapXuAPME31An+AaaoX+ANMU73AH2Ca6gX+ANNUL/AHmKZ6gT/ANNUL/AGmqV7gDzBN9QJ/gGmqF/gDTFO9wB9gmuoF/gDTVC/wB5imeoE/wDTVC/wBpqle4A8wTfUCf4Bpqhf4A0xTvcAfYJrqBf4A0wLzk8EPy5cjEQAAAABJRU5ErkJggg==";
@@ -42,7 +43,7 @@ function post(payload: unknown): Promise<Response> {
 beforeEach(async () => {
   dir = makeProject();
   server = new DevServer();
-  await server.start(path.join(dir, "src", "index.nv"), PORT);
+  PORT = await server.start(path.join(dir, "src", "index.nv"), 0);
 });
 
 afterEach(async () => {

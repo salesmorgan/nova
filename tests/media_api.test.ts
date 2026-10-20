@@ -4,7 +4,11 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { DevServer } from "@nova/web-engine";
 
-const PORT = 3477;
+/**
+ * The port of the running server. It is 0 (the OS picks a free one) so a test
+ * can never inherit a socket that is still in TIME_WAIT from the previous one.
+ */
+let PORT = 0;
 
 function hasFfmpeg(): boolean {
   try {
@@ -41,7 +45,7 @@ function makeProject(): string {
 beforeEach(async () => {
   dir = makeProject();
   server = new DevServer();
-  await server.start(path.join(dir, "src", "index.nv"), PORT);
+  PORT = await server.start(path.join(dir, "src", "index.nv"), 0);
 });
 
 afterEach(async () => {

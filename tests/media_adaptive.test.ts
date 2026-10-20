@@ -30,22 +30,12 @@ const describeMedia = hasMedia ? describe : describe.skip;
 
 let dir = "";
 
-function tmpProject(): string {
-  const root = path.join(
-    process.cwd(),
-    `tmp-adaptive-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`
-  );
-  fs.mkdirSync(path.join(root, "src"), { recursive: true });
-  fs.mkdirSync(path.join(root, "assets"), { recursive: true });
-  fs.writeFileSync(
-    path.join(root, "nova.project.json"),
-    JSON.stringify({ name: "Adaptive", version: "0.1.0", schemaVersion: 1, entry: "src/index.nv" })
-  );
-  fs.writeFileSync(
-    path.join(root, "src", "index.nv"),
-    'component App { render { view { text(content: "hi") } } }'
-  );
-  // A small, real video: the testsrc pattern with a tone.
+/**
+ * The project with a real video. It needs FFmpeg, so it is only created for
+ * the tests that actually run a media job.
+ */
+function tmpProjectWithVideo(): string {
+  const root = tmpProject();
   execFileSync(
     "ffmpeg",
     [
@@ -77,9 +67,23 @@ function tmpProject(): string {
   return root;
 }
 
-beforeEach(() => {
-  dir = tmpProject();
-});
+function tmpProject(): string {
+  const root = path.join(
+    process.cwd(),
+    `tmp-adaptive-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`
+  );
+  fs.mkdirSync(path.join(root, "src"), { recursive: true });
+  fs.mkdirSync(path.join(root, "assets"), { recursive: true });
+  fs.writeFileSync(
+    path.join(root, "nova.project.json"),
+    JSON.stringify({ name: "Adaptive", version: "0.1.0", schemaVersion: 1, entry: "src/index.nv" })
+  );
+  fs.writeFileSync(
+    path.join(root, "src", "index.nv"),
+    'component App { render { view { text(content: "hi") } } }'
+  );
+  return root;
+}
 
 afterEach(() => {
   if (dir && fs.existsSync(dir)) fs.rmSync(dir, { recursive: true, force: true });
@@ -87,6 +91,10 @@ afterEach(() => {
 
 describe("MED-02: the adaptive stream planner", () => {
   const planner = createFfmpegPlanner();
+
+  beforeEach(() => {
+    dir = tmpProject();
+  });
 
   function plan(params: Record<string, unknown>) {
     return planner(
@@ -172,6 +180,10 @@ describe("MED-02: the adaptive stream planner", () => {
 });
 
 describeMedia("MED-02: the adaptive stream, end to end", () => {
+  beforeEach(() => {
+    dir = tmpProjectWithVideo();
+  });
+
   it("packages HLS into the project and every reference resolves", async () => {
     const result = await mediaStreamProject(dir, { source: "assets/hero.mp4", format: "hls" });
     expect(result.exitCode).toBe(0);
@@ -263,6 +275,10 @@ describeMedia("MED-02: the adaptive stream, end to end", () => {
 });
 
 describeMedia("MED-02: the hover-preview sprite sheet", () => {
+  beforeEach(() => {
+    dir = tmpProjectWithVideo();
+  });
+
   it("stores a grid of frames and returns the CSS for it", async () => {
     const result = await mediaSpriteProject(dir, {
       source: "assets/hero.mp4",
@@ -292,6 +308,10 @@ describeMedia("MED-02: the hover-preview sprite sheet", () => {
 });
 
 describe("MED-02: storing an asset set", () => {
+  beforeEach(() => {
+    dir = tmpProject();
+  });
+
   it("stores the files with their structure", () => {
     const stored = importAssetSet(
       dir,

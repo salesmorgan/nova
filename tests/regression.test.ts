@@ -1167,6 +1167,11 @@ component Dashboard {
         const projectData = await projectRes.json();
         const rootId = projectData.document.id;
 
+        // The memory before the burst, so the growth can be measured.
+        const beforeRes = await fetch(`http://127.0.0.1:${port}/__nova_api/status`);
+        const beforeData = await beforeRes.json();
+        const rssBefore = Number(beforeData.memory.rss);
+
         // Perform 15 sequential operations
         for (let i = 1; i <= 15; i++) {
           const res = await fetch(`http://127.0.0.1:${port}/__nova_api/operation`, {
@@ -1188,8 +1193,13 @@ component Dashboard {
         const statusData = await statusRes.json();
         expect(statusData.version).toBeGreaterThanOrEqual(15);
         expect(statusData.memory.rss).toBeGreaterThan(0);
-        // Process memory reported by status
-        expect(statusData.memory.underBudget).toBe(true);
+        // The memory must not grow without bound during the burst. The
+        // *absolute* budget is the benchmark's job: the Node baseline RSS
+        // differs per platform, so a fixed number is not portable - what
+        // matters here is that the burst does not leak.
+        const growth = Number(statusData.memory.rss) - rssBefore;
+        expect(growth).toBeLessThan(64 * 1024 * 1024);
+        expect(Number(statusData.memory.rss)).toBeLessThan(250 * 1024 * 1024);
       } finally {
         await server.stop();
         cleanTempDir(tmpDir);

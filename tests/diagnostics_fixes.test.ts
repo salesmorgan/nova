@@ -57,6 +57,22 @@ describe("diagnostics fixes: applyCodeAction scopes edits to the target document
   });
 });
 
+/**
+ * Make the commit of a journaled write fail, and return the undo.
+ *
+ * The commit is a rename into the target's directory. On Windows a read-only
+ * *file* cannot be replaced by a rename; on POSIX it can - there the
+ * *directory* has to be read-only, otherwise the write simply succeeds.
+ */
+function blockTheCommit(dir: string, target: string): () => void {
+  if (process.platform === "win32") {
+    fs.chmodSync(target, 0o444);
+    return () => fs.chmodSync(target, 0o644);
+  }
+  fs.chmodSync(path.dirname(target), 0o555);
+  return () => fs.chmodSync(path.dirname(target), 0o755);
+}
+
 describe("web-engine fixes: a failed journaled write is not rolled forward", () => {
   let dir = "";
   beforeEach(() => {
@@ -73,14 +89,13 @@ describe("web-engine fixes: a failed journaled write is not rolled forward", () 
   it("leaves no journal entry when the commit fails", () => {
     const target = path.join(dir, "src", "index.nv");
     fs.writeFileSync(target, "original\n", "utf-8");
-    // A read-only file makes the final rename fail.
-    fs.chmodSync(target, 0o444);
+    const undo = blockTheCommit(dir, target);
     try {
       expect(() => writeFileTransactional(dir, target, "changed\n")).toThrow();
     } catch {
       // expected
     } finally {
-      fs.chmodSync(target, 0o644);
+      undo();
     }
     const jdir = path.join(dir, ".nova", "journal");
     const leftovers = fs.existsSync(jdir) ? fs.readdirSync(jdir) : [];
@@ -92,13 +107,13 @@ describe("web-engine fixes: a failed journaled write is not rolled forward", () 
   it("does not complete a failed fix during recovery", () => {
     const target = path.join(dir, "src", "index.nv");
     fs.writeFileSync(target, "original\n", "utf-8");
-    fs.chmodSync(target, 0o444);
+    const undo = blockTheCommit(dir, target);
     try {
       expect(() => writeFileTransactional(dir, target, "changed\n")).toThrow();
     } catch {
       // expected
     } finally {
-      fs.chmodSync(target, 0o644);
+      undo();
     }
     const report = recoverTransactions(dir);
     expect(report.recovered.some((r) => r.action === "rolled-forward")).toBe(false);
