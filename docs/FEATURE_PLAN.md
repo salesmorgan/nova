@@ -55,11 +55,29 @@ not direction**.
 
 ## 2. Partial — started, not finished
 
-### 2.1 Desktop shell — `GAP-PKG-01`
+### 2.1 Desktop shell — `GAP-PKG-01` — **Phase 1 done (the shell, the sidecar, the origin tightening)**
 - **Build:** Wrap the existing DevServer + Studio in **Tauri** (Rust, uses the OS **WebView2** — honours the "no second browser" rule). Run the Node DevServer as a managed **sidecar**; the Rust shell owns lifecycle, native file dialogs, auto-update (`tauri-updater`), and code-signing (MSI/MSIX on Windows).
 - **Use:** install one `.msi`, launch "Nova"; the Studio window opens and the dev server starts automatically — no terminal, no browser.
 - **Plugs in:** Tauri / WebView2, the current `/__nova_api/*` REST API, OS file watchers (`ReadDirectoryChangesW`), signing certificates.
 - **Unblocks:** A1 ("one installer + one CLI") and is a dependency of `GAP-EXT-01` and `GAP-SEC-04`.
+- **Phase 1 (done):** `apps/desktop/` - a Tauri v2 shell that starts the
+  **sidecar** (`sidecar/nova-sidecar.mjs`: it starts the DevServer and
+  reports the port as one line of JSON), opens the Studio in a window, and
+  stops the sidecar when the app exits. The shell compiles (`cargo build` ✓).
+  The API now trusts **only its own origins** (its own host and port, `http:`
+  only), so another local server - or a page of the desktop shell, whose
+  origin is `tauri://localhost` - can no longer use Nova's API. The desktop
+  app is deliberately **not** a pnpm workspace member: its Tauri CLI would
+  otherwise be installed by every `pnpm install` (in CI too).
+- **Phase 2 (the rest):** the installer is not self-contained yet (the
+  sidecar is `node` plus the workspace's `node_modules`; bundling Node
+  dominates the installer's size), code signing needs a certificate the
+  project owns, and auto-update needs a server for the manifests. The
+  **preview in its own webview** is also still open: it would give the
+  preview its own JavaScript realm - and with it a capability token that a
+  compromised renderer cannot read - but the visual editor reads the
+  preview's DOM, and that only works in the same realm, so it needs the DOM
+  bridge first.
 
 ### 2.2 LSP adapter — `GAP-LSP-01` (**DONE**, shipped as `GAP-DIAG-03` in earlier mapping)
 - **Built:** `nova lsp [--stdio]` speaks LSP 3.17 over stdio with **no external deps** (hand-rolled JSON-RPC framing, not `vscode-languageserver`); reuses `@nova/language` (parse/diagnostics) and `@nova/diagnostics` (codes/quick-fix → LSP `WorkspaceEdit`); `editors/vscode/` is now a real Node extension (`src/protocol.ts` client + `src/extension.ts` wiring: diagnostics, quick fixes, hover, completion, go-to-definition) packaged in `nova-tools-1.0.0.vsix`. Verified by unit + real-stdio tests; the in-host extension run is compile-verified only.

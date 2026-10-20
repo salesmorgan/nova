@@ -108,6 +108,31 @@ describe("SEC-04: the preview may not use Nova's API", () => {
     const res = await fetch(`${base()}/__nova_api/source`);
     expect(res.status).toBe(200);
   });
+
+  it("refuses an origin that is not the server's own", async () => {
+    // Another local server on another port is loopback, but it is not Nova:
+    // it must not be able to use the API.
+    const res = await fetch(`${base()}/__nova_api/source`, {
+      headers: { Origin: "http://127.0.0.1:3999" },
+    });
+    expect(res.status).toBe(403);
+  });
+
+  it("refuses the desktop shell's own protocol", async () => {
+    // The shell's pages have the origin `tauri://localhost` - it is loopback
+    // by name, but it is not the dev server.
+    const res = await fetch(`${base()}/__nova_api/source`, {
+      headers: { Origin: "tauri://localhost" },
+    });
+    expect(res.status).toBe(403);
+  });
+
+  it("accepts the server's own origin", async () => {
+    const res = await fetch(`${base()}/__nova_api/source`, {
+      headers: { Origin: base() },
+    });
+    expect(res.status).toBe(200);
+  });
 });
 
 describe("SEC-04: the pages are locked down", () => {

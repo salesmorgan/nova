@@ -9817,10 +9817,17 @@ export class DevServer {
         if (originHeader) {
           try {
             const originUrl = new URL(originHeader);
+            // Only the server's **own** origins are trusted. "Some loopback
+            // host" is not enough: another local dev server (or a page in the
+            // desktop shell, whose origin is `tauri://localhost`) must not be
+            // able to use Nova's API.
+            const actualPort = this.boundPort || port;
             const trustedOrigin =
-              originUrl.hostname === "127.0.0.1" ||
-              originUrl.hostname === "localhost" ||
-              originUrl.hostname === "::1";
+              originUrl.protocol === "http:" &&
+              (originUrl.host === `127.0.0.1:${actualPort}` ||
+                originUrl.host === `localhost:${actualPort}` ||
+                originUrl.host === `[::1]:${actualPort}` ||
+                originUrl.host === `${host}:${actualPort}`);
             if (!trustedOrigin) {
               res.writeHead(403, { "Content-Type": "text/plain; charset=utf-8" });
               res.end("Forbidden: Untrusted Origin.");

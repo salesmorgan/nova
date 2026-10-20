@@ -1,5 +1,8 @@
 packages:
   - 'packages/*'
-  - 'apps/*'
+  # `apps/*` is deliberately not a workspace member: the desktop shell is a
+  # Rust app, and its Tauri CLI would be installed by every `pnpm install`
+  # (in CI too) for something only the shell developers need. It has its own
+  # package.json - see apps/desktop/README.md.
 allowBuilds:
   sharp: true

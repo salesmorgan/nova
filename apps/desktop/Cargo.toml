@@ -1,0 +1,20 @@
+[package]
+name = "nova-desktop"
+version = "0.1.0"
+description = "The Nova desktop shell: the Studio in an OS window, the DevServer as a sidecar"
+edition = "2021"
+rust-version = "1.77"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+serde_json = "1"
+
+[profile.release]
+# The shell is a thin window around the Node sidecar; the size of the
+# *installer* is dominated by the sidecar, not by this binary.
+opt-level = "s"
+lto = true
+strip = true

@@ -1,0 +1,14 @@
+{
+  "name": "@nova/desktop",
+  "version": "0.1.0",
+  "private": true,
+  "description": "The Nova desktop shell: the Studio in an OS window, the DevServer as a sidecar",
+  "scripts": {
+    "shell:dev": "tauri dev",
+    "shell:build": "tauri build",
+    "sidecar": "node sidecar/nova-sidecar.mjs"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2.0.0"
+  }
+}
