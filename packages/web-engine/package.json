@@ -2,16 +2,27 @@
   "name": "@nova/web-engine",
   "version": "0.1.0",
   "description": "Compiler and local dev preview server translating Nova AST to clean HTML/CSS/JS",
+  "type": "commonjs",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "files": ["dist"],
   "scripts": {
     "build": "tsc",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
+    "@nova/assets": "workspace:*",
     "@nova/core": "workspace:*",
     "@nova/diagnostics": "workspace:*",
     "@nova/language": "workspace:*",
+    "@nova/media": "workspace:*",
+    "@nova/motion": "workspace:*",
     "@nova/project-model": "workspace:*"
   },
   "devDependencies": {
