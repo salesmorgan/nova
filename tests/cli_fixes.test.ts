@@ -205,4 +205,21 @@ describeCli("cli fixes: the built CLI honours the exit policy", () => {
     expect(res.status).toBe(2);
     expect(res.stderr).not.toContain("at Object");
   });
+
+  it("prints the usage for help, --help and -h instead of reporting an unknown command", () => {
+    for (const flag of ["help", "--help", "-h"]) {
+      const res = runCli([flag], dir);
+      expect(res.status, `'nova ${flag}' must exit 0`).toBe(0);
+      expect(res.stdout, `'nova ${flag}' must print the usage`).toContain("Nova CLI");
+      expect(res.stderr, `'nova ${flag}' must not report an unknown command`).not.toContain(
+        "Unknown command"
+      );
+    }
+  });
+
+  it("prints the usage when no command is given", () => {
+    const res = runCli([], dir);
+    expect(res.status).toBe(0);
+    expect(res.stdout).toContain("Nova CLI");
+  });
 });

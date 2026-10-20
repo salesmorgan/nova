@@ -2879,6 +2879,18 @@ export interface PipelineOptions {
   entryFile?: string;
 }
 
+/**
+ * Options for a production build. `minify` strips the emitted HTML down and
+ * `optimizeAssets` generates the responsive image ladder and content-hashes
+ * the assets.
+ */
+export interface BuildOptions extends PipelineOptions {
+  /** Minify the emitted HTML. */
+  minify?: boolean;
+  /** Generate the responsive image ladder and content-hash the assets. */
+  optimizeAssets?: boolean;
+}
+
 export interface PipelineResult {
   success: boolean;
   html?: string;
@@ -2890,6 +2902,13 @@ export interface PipelineResult {
   entryRoot?: ElementNode;
   /** Initial state of the entry component (used for reactivity bootstrapping). */
   entryState?: Record<string, string | number | boolean>;
+  /**
+   * Non-fatal problems that occurred while producing the output (e.g. an image
+   * ladder that could not be generated because a codec is unavailable). The
+   * build still succeeded, but the caller should surface these to the user
+   * instead of silently dropping the affected asset.
+   */
+  warnings?: string[];
 }
 
 interface PendingResolver {
@@ -4130,11 +4149,22 @@ export class ProjectPipeline {
     return ProjectPipeline.runAsync(projectDir, options);
   }
 
+  /**
+   * Compile the project into `outDir/index.html`.
+   *
+   * Without options this is the plain build. With `minify` and/or
+   * `optimizeAssets` it becomes a production build and is handed to the export
+   * path, which owns the asset ladder and the minifier.
+   */
   public static build(
     projectDir: string,
     outDir = "dist",
-    options: PipelineOptions = {}
+    options: BuildOptions = {}
   ): PipelineResult {
+    if (options.minify || options.optimizeAssets) {
+      return ProjectPipeline.export(projectDir, outDir, options);
+    }
+
     const result = ProjectPipeline.runSync(projectDir, options);
     if (!result.success || !result.html) {
       return result;
@@ -4163,11 +4193,20 @@ export class ProjectPipeline {
     return result;
   }
 
+  /**
+   * The asynchronous counterpart of {@link ProjectPipeline.build}. The asset
+   * ladder runs in the image worker, so an optimized build is only available
+   * here.
+   */
   public static async buildAsync(
     projectDir: string,
     outDir = "dist",
-    options: PipelineOptions = {}
+    options: BuildOptions = {}
   ): Promise<PipelineResult> {
+    if (options.minify || options.optimizeAssets) {
+      return ProjectPipeline.exportAsync(projectDir, outDir, options);
+    }
+
     const result = await ProjectPipeline.runAsync(projectDir, options);
     if (!result.success || !result.html) {
       return result;
@@ -4196,6 +4235,13 @@ export class ProjectPipeline {
     return result;
   }
 
+  /**
+   * Export the project as a production build.
+   *
+   * The synchronous variant content-hashes the assets but cannot generate the
+   * responsive image ladder, because the image engine runs in a worker. Use
+   * {@link ProjectPipeline.exportAsync} for the full optimized output.
+   */
   public static export(
     projectDir: string,
     outDir = "dist",
@@ -4291,6 +4337,9 @@ export class ProjectPipeline {
     }
 
     let finalHtml = result.html;
+    // Non-fatal problems, reported to the caller so a silently skipped asset
+    // ladder never looks like a successful optimization.
+    const buildWarnings: string[] = [];
 
     if (options.optimizeAssets) {
       const assetsOut = path.join(targetOut, "assets");
@@ -4335,8 +4384,12 @@ export class ProjectPipeline {
               )
             : picture;
           finalHtml = finalHtml.split(m[0]).join(withPlaceholder);
-        } catch {
-          // Fall through: the plain copy below handles the asset.
+        } catch (err) {
+          // Fall through: the plain copy below handles the asset. The reason is
+          // reported so the caller can tell the user the ladder was skipped.
+          buildWarnings.push(
+            `Image ladder skipped for '${srcUrl}': ${err instanceof Error ? err.message : String(err)}`
+          );
         }
       }
       const srcMatches = Array.from(finalHtml.matchAll(/\ssrc="([^"]+)"/g));
@@ -4394,6 +4447,7 @@ export class ProjectPipeline {
     return {
       ...result,
       html: finalHtml,
+      warnings: [...(result.warnings ?? []), ...buildWarnings],
     };
   }
 }

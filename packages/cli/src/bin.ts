@@ -12,6 +12,7 @@ import {
   doctorProject,
   buildProject,
   buildProjectResult,
+  buildProjectResultAsync,
   exportProject,
   exportProjectResult,
   exportProjectResultAsync,
@@ -44,7 +45,7 @@ Commands:
   fix               List/apply quick fixes (--apply, --include-review)
   assets            List/import/remove project assets (see Assets options)
   lsp               Start the Nova language server on stdio (JSON-RPC for editors)
-  build             Compile .nv component into HTML/CSS
+  build             Compile .nv component into HTML/CSS (--minify, --optimize-assets)
   export            Export production single-page build (--minify, --optimize-assets)
   dev               Start lightweight local preview server
   version           Print Nova version
@@ -271,8 +272,23 @@ switch (command) {
     break;
   }
   case "build": {
-    const result = buildProjectResult(process.cwd());
-    if (!result.ok) process.exit(result.exitCode);
+    const minify = args.includes("--minify");
+    const optimizeAssets = args.includes("--optimize-assets");
+    if (minify || optimizeAssets) {
+      // The image ladder is generated in the image worker, so an optimized
+      // build is asynchronous.
+      buildProjectResultAsync(process.cwd(), "dist", { minify, optimizeAssets })
+        .then((result) => {
+          if (!result.ok) process.exit(result.exitCode);
+        })
+        .catch((err: unknown) => {
+          process.stderr.write(`Error: ${err instanceof Error ? err.message : String(err)}\n`);
+          process.exit(3);
+        });
+    } else {
+      const result = buildProjectResult(process.cwd());
+      if (!result.ok) process.exit(result.exitCode);
+    }
     break;
   }
   case "export": {
@@ -521,7 +537,10 @@ switch (command) {
   }
   case "help":
   case "--help":
-  case "-h":
+  case "-h": {
+    printHelp();
+    break;
+  }
   default: {
     if (command === undefined) {
       printHelp();
