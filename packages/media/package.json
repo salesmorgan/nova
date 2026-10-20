@@ -1,0 +1,31 @@
+{
+  "name": "@nova/media",
+  "version": "0.1.0",
+  "description": "Nova media engine: bounded, cached, cancellable runner for image/video jobs (worker + process backends)",
+  "type": "commonjs",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "worker-code"
+  ],
+  "scripts": {
+    "build": "tsc",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@neplex/vectorizer": "^0.1.0",
+    "@nova/core": "workspace:*",
+    "sharp": "^0.33.5",
+    "svgo": "^3.3.2"
+  },
+  "devDependencies": {
+    "typescript": "^5.8.0"
+  }
+}
