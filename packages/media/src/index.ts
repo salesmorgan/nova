@@ -54,6 +54,89 @@ export interface MediaOutput {
   width?: number;
   height?: number;
   meta?: Record<string, unknown>;
+  /**
+   * The files of a multi-file output (an adaptive stream), keyed by their
+   * path relative to the output root. Empty for a single-file job.
+   */
+  files?: Record<string, Uint8Array>;
+}
+
+/**
+ * One rendition of an adaptive stream: a width and the bitrate it is encoded
+ * at. The player picks the rendition that fits the connection.
+ */
+export interface VideoRendition {
+  /** The width of the rendition in pixels. */
+  width: number;
+  /** The target video bitrate in kbps. */
+  bitrateKbps?: number;
+}
+
+/** The adaptive-stream formats Nova can package. */
+export type AdaptiveStreamFormat = "hls" | "dash";
+
+/** The default rendition ladder (1080p → 360p). */
+export const DEFAULT_VIDEO_RENDITIONS: readonly VideoRendition[] = Object.freeze([
+  { width: 1920, bitrateKbps: 5000 },
+  { width: 1280, bitrateKbps: 2800 },
+  { width: 854, bitrateKbps: 1400 },
+  { width: 640, bitrateKbps: 800 },
+]);
+
+/**
+ * The target bitrate of a rendition.
+ *
+ * Without an explicit bitrate the value is interpolated from the default
+ * ladder, so a rendition that is not on the ladder still gets a sensible
+ * bitrate (and the ladder's own values stay the reference).
+ */
+export function renditionBitrateKbps(rendition: VideoRendition): number {
+  if (typeof rendition.bitrateKbps === "number" && rendition.bitrateKbps > 0) {
+    return Math.round(rendition.bitrateKbps);
+  }
+  const ladder = [...DEFAULT_VIDEO_RENDITIONS].sort((a, b) => a.width - b.width);
+  const width = rendition.width;
+  if (width <= 0) return 300;
+
+  const smallest = ladder[0];
+  const largest = ladder[ladder.length - 1];
+  if (width <= smallest.width) {
+    // Below the ladder: scale the smallest entry down linearly.
+    return Math.max(150, Math.round(((smallest.bitrateKbps ?? 800) * width) / smallest.width));
+  }
+  if (width >= largest.width) {
+    // Above the ladder: the number of pixels grows with the square, so the
+    // bitrate does too.
+    const factor = (width * width) / (largest.width * largest.width);
+    return Math.round((largest.bitrateKbps ?? 5000) * factor);
+  }
+  for (let index = 0; index < ladder.length - 1; index++) {
+    const low = ladder[index];
+    const high = ladder[index + 1];
+    if (width >= low.width && width <= high.width) {
+      const ratio = (width - low.width) / (high.width - low.width);
+      const lowBitrate = low.bitrateKbps ?? 800;
+      const highBitrate = high.bitrateKbps ?? 5000;
+      return Math.round(lowBitrate + ratio * (highBitrate - lowBitrate));
+    }
+  }
+  return 1000;
+}
+
+/**
+ * The renditions that can actually be produced from a source of the given
+ * width: a rendition wider than the source would only upscale it.
+ */
+export function renditionsForWidth(
+  renditions: readonly VideoRendition[],
+  sourceWidth: number
+): VideoRendition[] {
+  if (!Number.isFinite(sourceWidth) || sourceWidth <= 0) return [...renditions];
+  const usable = renditions.filter((rendition) => rendition.width <= sourceWidth);
+  // A source narrower than every rendition still gets the largest one below
+  // its own width - or, when it is narrower than all of them, the smallest.
+  if (usable.length > 0) return usable;
+  return [renditions[renditions.length - 1]];
 }
 
 /** A pluggable execution backend. */

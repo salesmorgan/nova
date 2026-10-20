@@ -406,6 +406,80 @@ export function findDuplicates(index: AssetIndex): Map<string, AssetRecord[]> {
  * if a file with the same name and identical contents exists it is reused,
  * otherwise a numeric suffix is appended.
  */
+export interface ImportAssetSetOptions {
+  /** Assets directory, relative to the project root. Default `assets`. */
+  assetsDir?: string;
+  /** Optional subdirectory under the assets directory, e.g. `video`. */
+  subdir?: string;
+}
+
+export interface ImportAssetSetResult {
+  /** Project-relative POSIX path of the directory the files were stored in. */
+  path: string;
+  /** Absolute path of that directory. */
+  absolutePath: string;
+  /** The stored files, keyed by their path relative to the directory. */
+  files: Record<string, string>;
+  /** The total number of bytes stored. */
+  bytes: number;
+}
+
+/**
+ * Store a **set** of files as one asset directory.
+ *
+ * Adaptive streaming (HLS/DASH) produces a tree - a master playlist, one
+ * playlist per rendition, the init segments and the media segments - and the
+ * playlists refer to the other files **by name**. The structure therefore has
+ * to be preserved exactly, which is why these files are stored together
+ * instead of as individual assets.
+ *
+ * Every path is validated: it must stay inside the target directory, so a
+ * malicious or broken file name cannot write outside the project.
+ */
+export function importAssetSet(
+  projectDir: string,
+  directoryName: string,
+  files: Record<string, Uint8Array>,
+  options: ImportAssetSetOptions = {}
+): ImportAssetSetResult {
+  const root = path.resolve(projectDir);
+  const assetsDir = toPosix(options.assetsDir ?? DEFAULT_ASSETS_DIR).replace(/^\/+|\/+$/g, "");
+  const subdir = options.subdir ? toPosix(options.subdir).replace(/^\/+|\/+$/g, "") : "";
+  const assetsRoot = assertInsideRoot(root, path.join(root, assetsDir));
+  const dirAbs = assertInsideRoot(assetsRoot, path.join(assetsRoot, subdir));
+  const safeName = sanitizeFileName(directoryName);
+  const targetDir = assertInsideRoot(dirAbs, path.join(dirAbs, safeName));
+
+  const stored: Record<string, string> = {};
+  let total = 0;
+
+  for (const [relative, bytes] of Object.entries(files)) {
+    // The relative path must stay inside the directory: no "..", no absolute
+    // paths, no drive letters.
+    const normalized = toPosix(relative);
+    if (normalized.length === 0) continue;
+    if (normalized.startsWith("/") || /^[A-Za-z]:/.test(normalized)) {
+      throw new Error(`Refusing to store '${relative}': the path must be relative.`);
+    }
+    if (normalized.split("/").some((part) => part === "" || part === "." || part === "..")) {
+      throw new Error(`Refusing to store '${relative}': the path escapes the asset directory.`);
+    }
+    const segments = normalized.split("/").map((part) => sanitizeFileName(part));
+    const abs = assertInsideRoot(targetDir, path.join(targetDir, ...segments));
+    atomicWriteFileSync(abs, bytes);
+    stored[normalized] = toPosix(path.relative(targetDir, abs));
+    total += bytes.byteLength;
+  }
+
+  fs.mkdirSync(targetDir, { recursive: true });
+  return {
+    path: toPosix(path.relative(root, targetDir)),
+    absolutePath: targetDir,
+    files: stored,
+    bytes: total,
+  };
+}
+
 export function importAsset(
   projectDir: string,
   fileName: string,

@@ -13,12 +13,45 @@
 
 import { spawn } from "node:child_process";
 import type { ChildProcess } from "node:child_process";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdirSync } from "node:fs";
+import { mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { CancellationError } from "@nova/core";
 import type { JobProgressUpdate } from "@nova/core";
-import type { JobBackend, MediaJob, MediaOutput } from "./index.js";
+import { renditionBitrateKbps } from "./index.js";
+import type { JobBackend, MediaJob, MediaOutput, VideoRendition } from "./index.js";
+
+/**
+ * Collect every file below a directory, keyed by its path relative to that
+ * directory (POSIX separators). Used by the adaptive-streaming jobs, which
+ * produce a tree of playlists and segments instead of one file.
+ */
+async function collectDirectoryFiles(dir: string): Promise<Record<string, Uint8Array>> {
+  const files: Record<string, Uint8Array> = {};
+
+  const walk = async (current: string, prefix: string): Promise<void> => {
+    let entries;
+    try {
+      entries = await readdir(current, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      const full = path.join(current, entry.name);
+      const relative = prefix ? `${prefix}/${entry.name}` : entry.name;
+      if (entry.isDirectory()) {
+        await walk(full, relative);
+        continue;
+      }
+      if (!entry.isFile()) continue;
+      files[relative] = new Uint8Array(await readFile(full));
+    }
+  };
+
+  await walk(dir, "");
+  return files;
+}
 
 /** Filesystem context handed to a planner for one job. */
 export interface ProcessPlanContext {
@@ -35,6 +68,21 @@ export interface ProcessJobPlan {
   args: string[];
   /** If set, this file is read into `MediaOutput.bytes` after success. */
   outputPath?: string;
+  /**
+   * If set, every file below this directory is collected after success and
+   * returned in `MediaOutput.files`, keyed by its path relative to the
+   * directory. Adaptive streaming (HLS/DASH) produces a whole tree of
+   * playlists and segments, not a single file.
+   */
+  outputDir?: string;
+  /**
+   * The working directory of the process. FFmpeg writes some files (e.g. the
+   * fMP4 init segment of an HLS stream) relative to its working directory
+   * rather than to the playlist, so the process has to run *inside* the output
+   * directory - otherwise the init file ends up in the directory the CLI was
+   * started from, and the playlist points at a file that is not there.
+   */
+  cwd?: string;
   /** Output format tag (defaults to `"bin"`). */
   format?: string;
   width?: number;
@@ -93,8 +141,13 @@ export class ProcessJobBackend implements JobBackend {
       if (plan.outputPath) {
         bytes = new Uint8Array(await readFile(plan.outputPath));
       }
+      let files: Record<string, Uint8Array> | undefined;
+      if (plan.outputDir) {
+        files = await collectDirectoryFiles(plan.outputDir);
+      }
       return {
         bytes,
+        files,
         format: plan.format ?? "bin",
         width: plan.width,
         height: plan.height,
@@ -129,6 +182,7 @@ export class ProcessJobBackend implements JobBackend {
       const child = spawn(plan.command, plan.args, {
         shell: false,
         windowsHide: true,
+        cwd: plan.cwd,
         env: plan.env ? { ...process.env, ...plan.env } : undefined,
       });
       this.children.add(child);
@@ -185,6 +239,81 @@ export class ProcessJobBackend implements JobBackend {
           );
         }
       });
+    });
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Probing (ffprobe)
+// ---------------------------------------------------------------------------
+
+/** What a probe of a media file found. */
+export interface MediaProbe {
+  /** The source has an audio stream. */
+  hasAudio: boolean;
+  /** The width of the video stream in pixels (0 when there is none). */
+  width: number;
+  /** The height of the video stream in pixels (0 when there is none). */
+  height: number;
+  /** The duration in seconds (0 when unknown). */
+  durationSec: number;
+}
+
+/**
+ * Probe a media file with `ffprobe`.
+ *
+ * The adaptive-stream planner needs to know whether the source has an audio
+ * track: the variant map refers to the audio streams by index, and a map that
+ * points at a stream that does not exist makes FFmpeg fail.
+ */
+export async function probeMedia(
+  input: Uint8Array,
+  options: { ffprobePath?: string } = {}
+): Promise<MediaProbe> {
+  const ffprobe = options.ffprobePath ?? "ffprobe";
+  const workDir = await mkdtemp(path.join(os.tmpdir(), "nova-probe-"));
+  const inputPath = path.join(workDir, "input.bin");
+  try {
+    await writeFile(inputPath, input);
+    const raw = await new Promise<string>((resolve, reject) => {
+      const child = spawn(
+        ffprobe,
+        ["-v", "error", "-show_streams", "-show_format", "-of", "json", inputPath],
+        { shell: false, windowsHide: true }
+      );
+      let stdout = "";
+      let stderr = "";
+      child.stdout?.on("data", (chunk: Buffer) => {
+        stdout += chunk.toString();
+      });
+      child.stderr?.on("data", (chunk: Buffer) => {
+        stderr += chunk.toString();
+      });
+      child.on("error", (error: Error) => reject(error));
+      child.on("close", (code: number | null) => {
+        if (code === 0) resolve(stdout);
+        else reject(new Error(`ffprobe exited with code ${code}. ${stderr.trim()}`));
+      });
+    });
+
+    const parsed = JSON.parse(raw) as {
+      streams?: Array<{ codec_type?: string; width?: number; height?: number }>;
+      format?: { duration?: string };
+    };
+    const streams = Array.isArray(parsed.streams) ? parsed.streams : [];
+    const video = streams.find((stream) => stream.codec_type === "video");
+    const hasAudio = streams.some((stream) => stream.codec_type === "audio");
+    const duration = Number(parsed.format?.duration);
+
+    return {
+      hasAudio,
+      width: video?.width ?? 0,
+      height: video?.height ?? 0,
+      durationSec: Number.isFinite(duration) && duration > 0 ? duration : 0,
+    };
+  } finally {
+    await rm(workDir, { recursive: true, force: true }).catch(() => {
+      // Best-effort temp cleanup.
     });
   }
 }
@@ -335,6 +464,176 @@ export function createFfmpegPlanner(options: FfmpegPlannerOptions = {}): Process
           format: "mp4",
           onStderr: (line) => ffmpegTimeProgress(line, durationSec),
         };
+      }
+      case "video.adaptive": {
+        // Adaptive streaming (HLS / DASH): one FFmpeg run produces a whole
+        // tree - a master playlist, one media playlist per rendition and the
+        // media segments - so the plan collects a directory, not a file.
+        const format = params.format === "dash" ? "dash" : "hls";
+        const rawRenditions = Array.isArray(params.renditions)
+          ? (params.renditions as unknown[])
+          : [];
+        const renditions: VideoRendition[] = [];
+        for (const entry of rawRenditions) {
+          const value = entry as { width?: unknown; bitrateKbps?: unknown } | undefined;
+          const width = Number(value?.width);
+          if (!Number.isFinite(width) || width <= 0) continue;
+          const bitrate = Number(value?.bitrateKbps);
+          const rendition: VideoRendition = { width: Math.round(width) };
+          if (Number.isFinite(bitrate) && bitrate > 0) rendition.bitrateKbps = Math.round(bitrate);
+          renditions.push(rendition);
+        }
+        if (renditions.length === 0) {
+          throw new Error("video.adaptive: at least one rendition with a width is required.");
+        }
+
+        const hasAudio = params.hasAudio !== false;
+        const segmentSeconds = numberParam(params, "segmentSeconds", 6);
+        const speed = typeof params.speed === "string" ? params.speed : "veryfast";
+        const audioBitrate = typeof params.audioBitrate === "string" ? params.audioBitrate : "128k";
+
+        // Split the source into one scaled stream per rendition.
+        const splitLabels = renditions.map((_, index) => `[v${index}]`).join("");
+        const filterParts = [`[0:v]split=${renditions.length}${splitLabels}`];
+        const scaleLabels: string[] = [];
+        renditions.forEach((rendition, index) => {
+          // force_divisible_by=2: h264 with yuv420p needs even dimensions.
+          scaleLabels.push(
+            `[v${index}]scale=w=${rendition.width}:h=-2:force_original_aspect_ratio=decrease:force_divisible_by=2[v${index}o]`
+          );
+        });
+        const filterComplex = [...filterParts, ...scaleLabels].join(";");
+
+        const args: string[] = [
+          "-y",
+          "-hide_banner",
+          "-loglevel",
+          "error",
+          "-stats",
+          "-i",
+          ctx.inputPath,
+          "-filter_complex",
+          filterComplex,
+        ];
+
+        // Map every rendition, and the audio once per rendition (each variant
+        // needs its own audio stream in the playlist).
+        renditions.forEach((_, index) => {
+          args.push("-map", `[v${index}o]`);
+          if (hasAudio) args.push("-map", "0:a:0");
+        });
+
+        renditions.forEach((rendition, index) => {
+          args.push(
+            `-b:v:${index}`,
+            `${renditionBitrateKbps(rendition)}k`,
+            `-maxrate:v:${index}`,
+            `${Math.round(renditionBitrateKbps(rendition) * 1.07)}k`,
+            `-bufsize:v:${index}`,
+            `${renditionBitrateKbps(rendition) * 2}k`
+          );
+        });
+        args.push("-c:v", "libx264", "-preset", speed, "-pix_fmt", "yuv420p");
+        if (hasAudio) args.push("-c:a", "aac", "-b:a", audioBitrate);
+
+        // The variant map ties the encoded streams to the playlists. The name
+        // becomes part of the file names, so it has to be unique.
+        const variantMap = renditions
+          .map((rendition, index) => {
+            const name = `${rendition.width}p`;
+            return hasAudio ? `v:${index},a:${index},name:${name}` : `v:${index},name:${name}`;
+          })
+          .join(" ");
+
+        // Everything lands flat in one directory: a playlist refers to its
+        // init segment and its segments by name, relative to itself.
+        const outputDir = path.join(ctx.workDir, format);
+        // The process runs inside it, so it has to exist before it starts.
+        mkdirSync(outputDir, { recursive: true });
+        const durationSec = numberParam(params, "duration", 0);
+
+        if (format === "dash") {
+          args.push(
+            "-f",
+            "dash",
+            "-use_template",
+            "1",
+            "-use_timeline",
+            "1",
+            "-seg_duration",
+            String(segmentSeconds),
+            "-var_stream_map",
+            variantMap,
+            "manifest.mpd"
+          );
+        } else {
+          args.push(
+            "-f",
+            "hls",
+            "-hls_time",
+            String(segmentSeconds),
+            "-hls_playlist_type",
+            "vod",
+            "-hls_segment_type",
+            "fmp4",
+            "-hls_fmp4_init_filename",
+            "init.mp4",
+            "-hls_segment_filename",
+            "seg%v_%d.m4s",
+            "-master_pl_name",
+            "master.m3u8",
+            "-var_stream_map",
+            variantMap,
+            "index%v.m3u8"
+          );
+        }
+
+        return {
+          command: ffmpeg,
+          args,
+          outputDir,
+          // FFmpeg writes the fMP4 init segment relative to its working
+          // directory, so the process runs inside the output directory.
+          cwd: outputDir,
+          format,
+          meta: {
+            renditions: renditions.map((rendition) => ({
+              width: rendition.width,
+              bitrateKbps: renditionBitrateKbps(rendition),
+            })),
+            hasAudio,
+            segmentSeconds,
+            manifest: format === "dash" ? "manifest.mpd" : "master.m3u8",
+          },
+          onStderr: (line) => ffmpegTimeProgress(line, durationSec),
+        };
+      }
+      case "video.sprite": {
+        // A hover-preview sprite sheet: a grid of frames of the video in one
+        // image, so a hover can step through the video by moving the
+        // background position.
+        const frameWidth = Math.max(1, Math.round(numberParam(params, "frameWidth", 160)));
+        const frameHeight = Math.max(1, Math.round(numberParam(params, "frameHeight", 90)));
+        const columns = Math.max(1, Math.round(numberParam(params, "columns", 6)));
+        const rows = Math.max(1, Math.round(numberParam(params, "rows", 5)));
+        const framesPerSecond = numberParam(params, "fps", 1);
+        const format = params.format === "jpg" ? "jpg" : "png";
+
+        const out = path.join(ctx.workDir, `sprite.${format}`);
+        const args = [
+          "-y",
+          "-hide_banner",
+          "-loglevel",
+          "error",
+          "-i",
+          ctx.inputPath,
+          "-vf",
+          `fps=${framesPerSecond},scale=${frameWidth}:${frameHeight},tile=${columns}x${rows}`,
+          "-frames:v",
+          "1",
+          out,
+        ];
+        return { command: ffmpeg, args, outputPath: out, format, width: frameWidth * columns, height: frameHeight * rows };
       }
       default:
         throw new Error(`Unsupported media kind: ${job.kind}`);

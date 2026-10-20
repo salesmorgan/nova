@@ -21,6 +21,8 @@ import {
   atomicWriteFileSync,
   applyFix,
   generateImageLadder,
+  generateVideoRenditions,
+  generateVideoSprite,
 } from "@nova/web-engine";
 import type { PipelineResult, ApplyFixResult } from "@nova/web-engine";
 import {
@@ -1185,6 +1187,209 @@ export async function mediaProject(
   for (const line of ladder.pictureHtml.split("\n")) {
     lines.push(`    ${line}`);
   }
+  lines.push("");
+  return { exitCode: 0, output: lines.join("\n") };
+}
+
+export interface MediaStreamCommandOptions {
+  /** The source video, project-relative or absolute. */
+  source?: string;
+  /** `"hls"` (default) or `"dash"`. */
+  format?: "hls" | "dash";
+  /** The rendition widths, comma separated (e.g. "1920,1280,854"). */
+  widths?: string;
+  /** The segment length in seconds. */
+  segmentSeconds?: number;
+  /** The directory name under `assets/video/`. */
+  name?: string;
+  /** Subdirectory under assets/. */
+  subdir?: string;
+  /** Emit JSON. */
+  json?: boolean;
+}
+
+/**
+ * `nova media hls|dash <video>` - package a project video as an adaptive
+ * stream: several renditions behind one manifest, so the player can adapt to
+ * the connection.
+ */
+export async function mediaStreamProject(
+  projectDir: string,
+  options: MediaStreamCommandOptions = {}
+): Promise<MediaCommandResult> {
+  if (!fs.existsSync(projectDir)) {
+    return { exitCode: 2, output: "", configError: `Error: Project directory not found: ${projectDir}` };
+  }
+  if (options.source === undefined || options.source === "") {
+    const format = options.format ?? "hls";
+    return {
+      exitCode: 2,
+      output: "",
+      configError: `Error: 'nova media ${format}' requires a source video.`,
+    };
+  }
+
+  let widths: number[] | undefined;
+  if (options.widths !== undefined) {
+    const parsed = options.widths
+      .split(",")
+      .map((w) => Number(w.trim()))
+      .filter((w) => Number.isInteger(w) && w > 0);
+    if (parsed.length === 0) {
+      return {
+        exitCode: 2,
+        output: "",
+        configError: "Error: --widths expects a comma-separated list of positive integers.",
+      };
+    }
+    widths = parsed;
+  }
+
+  if (
+    options.segmentSeconds !== undefined &&
+    (!Number.isFinite(options.segmentSeconds) || options.segmentSeconds <= 0)
+  ) {
+    return {
+      exitCode: 2,
+      output: "",
+      configError: "Error: --segment-seconds expects a positive number.",
+    };
+  }
+
+  let stream: Awaited<ReturnType<typeof generateVideoRenditions>>;
+  try {
+    stream = await generateVideoRenditions({
+      projectDir,
+      sourcePath: options.source,
+      format: options.format ?? "hls",
+      renditions: widths?.map((width) => ({ width })),
+      segmentSeconds: options.segmentSeconds,
+      name: options.name,
+      subdir: options.subdir,
+    });
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    // A missing source file is an invocation error (2); a missing FFmpeg is a
+    // configuration problem (2); anything else is internal (3).
+    const isConfig =
+      /not found/i.test(message) ||
+      /ffmpeg|ffprobe/i.test(message) ||
+      (err instanceof Error && err.name === "MediaCodecsUnavailableError");
+    return { exitCode: isConfig ? 2 : 3, output: "", configError: `Error: ${message}` };
+  }
+
+  if (options.json === true) {
+    return {
+      exitCode: 0,
+      output:
+        JSON.stringify(
+          {
+            schemaVersion: 1,
+            source: stream.sourcePath,
+            format: stream.format,
+            path: stream.path,
+            manifest: stream.manifestPath,
+            renditions: stream.renditions,
+            files: stream.files,
+            bytes: stream.bytes,
+            videoHtml: stream.videoHtml,
+          },
+          null,
+          2
+        ) + "\n",
+    };
+  }
+
+  const lines: string[] = ["", `Nova adaptive stream (${stream.format.toUpperCase()})`, ""];
+  lines.push(`  Source: ${stream.sourcePath}`);
+  lines.push(`  Stored in: ${stream.path}`);
+  lines.push(`  Manifest: ${stream.manifestPath}`);
+  lines.push(`  Renditions: ${stream.renditions.length}`);
+  for (const rendition of stream.renditions) {
+    lines.push(`    ${String(rendition.width).padStart(5)}w  ${rendition.bitrateKbps} kbps`);
+  }
+  lines.push(`  Files: ${Object.keys(stream.files).length} (${stream.bytes} bytes)`);
+  lines.push("");
+  lines.push("  <video> markup:");
+  lines.push(`    ${stream.videoHtml}`);
+  lines.push("");
+  return { exitCode: 0, output: lines.join("\n") };
+}
+
+export interface MediaSpriteCommandOptions {
+  /** The source video, project-relative or absolute. */
+  source?: string;
+  /** The width of one frame in the sheet. */
+  frameWidth?: number;
+  /** The height of one frame in the sheet. */
+  frameHeight?: number;
+  /** The number of columns. */
+  columns?: number;
+  /** The number of rows. */
+  rows?: number;
+  /** How many frames are sampled per second. */
+  framesPerSecond?: number;
+  /** The file name of the stored sheet. */
+  name?: string;
+  /** Subdirectory under assets/. */
+  subdir?: string;
+  /** Emit JSON. */
+  json?: boolean;
+}
+
+/**
+ * `nova media sprite <video>` - build a hover-preview sprite sheet (a grid of
+ * frames in one image) and store it in the project.
+ */
+export async function mediaSpriteProject(
+  projectDir: string,
+  options: MediaSpriteCommandOptions = {}
+): Promise<MediaCommandResult> {
+  if (!fs.existsSync(projectDir)) {
+    return { exitCode: 2, output: "", configError: `Error: Project directory not found: ${projectDir}` };
+  }
+  if (options.source === undefined || options.source === "") {
+    return {
+      exitCode: 2,
+      output: "",
+      configError: "Error: 'nova media sprite' requires a source video.",
+    };
+  }
+
+  let sprite: Awaited<ReturnType<typeof generateVideoSprite>>;
+  try {
+    sprite = await generateVideoSprite({
+      projectDir,
+      sourcePath: options.source,
+      frameWidth: options.frameWidth,
+      frameHeight: options.frameHeight,
+      columns: options.columns,
+      rows: options.rows,
+      framesPerSecond: options.framesPerSecond,
+      name: options.name,
+      subdir: options.subdir,
+    });
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    const isConfig =
+      /not found/i.test(message) || /ffmpeg|ffprobe/i.test(message);
+    return { exitCode: isConfig ? 2 : 3, output: "", configError: `Error: ${message}` };
+  }
+
+  if (options.json === true) {
+    return {
+      exitCode: 0,
+      output: JSON.stringify({ schemaVersion: 1, ...sprite }, null, 2) + "\n",
+    };
+  }
+
+  const lines: string[] = ["", "Nova video sprite sheet", ""];
+  lines.push(`  Source: ${sprite.sourcePath}`);
+  lines.push(`  Stored in: ${sprite.path}`);
+  lines.push(`  Sheet: ${sprite.width}x${sprite.height} (${sprite.columns}x${sprite.rows} frames of ${sprite.frameWidth}x${sprite.frameHeight})`);
+  lines.push("");
+  lines.push("  CSS:");
+  lines.push(`    ${sprite.css}`);
   lines.push("");
   return { exitCode: 0, output: lines.join("\n") };
 }

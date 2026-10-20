@@ -50,7 +50,7 @@ import {
   validateMotion,
 } from "@nova/motion";
 import { classifyEdit, threeWayMerge } from "./merge.js";
-import { generateImageLadder, generateImagePlaceholder } from "./media.js";
+import { generateImageLadder, generateImagePlaceholder, generateVideoRenditions } from "./media.js";
 import { PipelineScheduler } from "./pipeline.scheduler.js";
 import { AssetIndexScheduler } from "./assets.scheduler.js";
 import { extractFrameToAsset, processMediaToAsset } from "./media.js";
@@ -10858,6 +10858,72 @@ export class DevServer {
           } catch (err: any) {
             res.writeHead(400, { "Content-Type": "application/json; charset=utf-8", ...API_CORS_HEADERS });
             res.end(JSON.stringify({ success: false, error: err?.message || String(err) }));
+          }
+          return;
+        }
+
+        // Studio API: package a video as an adaptive stream (MED-02)
+        if (parsedUrl === "/__nova_api/media/adaptive" && req.method === "POST") {
+          let mediaBody: any = undefined;
+          try {
+            mediaBody = (await readJsonBody(req)) as any;
+            const body = mediaBody;
+            if (!this.projectDir) {
+              res.writeHead(400, { "Content-Type": "application/json; charset=utf-8", ...API_CORS_HEADERS });
+              res.end(JSON.stringify({ success: false, error: "No project directory available" }));
+              return;
+            }
+            if (!body || typeof body.sourcePath !== "string" || body.sourcePath.length === 0) {
+              res.writeHead(400, { "Content-Type": "application/json; charset=utf-8", ...API_CORS_HEADERS });
+              res.end(JSON.stringify({ success: false, error: "sourcePath is required" }));
+              return;
+            }
+            const format = body.format === "dash" ? "dash" : "hls";
+            let renditions: number[] | undefined;
+            if (body.widths !== undefined) {
+              if (!Array.isArray(body.widths)) {
+                res.writeHead(400, { "Content-Type": "application/json; charset=utf-8", ...API_CORS_HEADERS });
+                res.end(JSON.stringify({ success: false, error: "widths must be an array of numbers" }));
+                return;
+              }
+              const widths = body.widths.map((w: unknown) => Number(w));
+              if (!widths.every((w: number) => Number.isInteger(w) && w > 0)) {
+                res.writeHead(400, { "Content-Type": "application/json; charset=utf-8", ...API_CORS_HEADERS });
+                res.end(
+                  JSON.stringify({ success: false, error: "widths must be an array of positive integers" })
+                );
+                return;
+              }
+              renditions = widths;
+            }
+            const segmentSeconds = body.segmentSeconds === undefined ? undefined : Number(body.segmentSeconds);
+            if (segmentSeconds !== undefined && (!Number.isFinite(segmentSeconds) || segmentSeconds <= 0)) {
+              res.writeHead(400, { "Content-Type": "application/json; charset=utf-8", ...API_CORS_HEADERS });
+              res.end(
+                JSON.stringify({ success: false, error: "segmentSeconds must be a positive number" })
+              );
+              return;
+            }
+
+            const stream = await generateVideoRenditions({
+              projectDir: this.projectDir,
+              sourcePath: body.sourcePath,
+              format,
+              renditions: renditions?.map((width) => ({ width })),
+              segmentSeconds,
+              name: typeof body.name === "string" && body.name.length > 0 ? body.name : undefined,
+            });
+            res.writeHead(200, { "Content-Type": "application/json; charset=utf-8", ...API_CORS_HEADERS });
+            res.end(JSON.stringify({ success: true, stream }));
+          } catch (err: any) {
+            res.writeHead(400, { "Content-Type": "application/json; charset=utf-8", ...API_CORS_HEADERS });
+            res.end(
+              JSON.stringify({
+                success: false,
+                error: err?.message || String(err),
+                diagnostics: [this.makeMediaDiagnostic(err, mediaBody?.sourcePath)],
+              })
+            );
           }
           return;
         }

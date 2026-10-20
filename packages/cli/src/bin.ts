@@ -23,6 +23,8 @@ import {
   fixProject,
   assetsProject,
   mediaProject,
+  mediaStreamProject,
+  mediaSpriteProject,
   runLspServer,
   NOVA_VERSION,
 } from "./index.js";
@@ -97,6 +99,23 @@ Media options:
   --retina          Also emit 2x variants
   --name <name>     Base name for the generated files
   --subdir <dir>    Subdirectory under assets/ (default images)
+  --json            Emit the result as JSON
+  hls <video>       Package a video as an adaptive stream (HLS: master playlist
+                    + renditions + segments under assets/video)
+  dash <video>      The same as HLS, packaged as MPEG-DASH (manifest.mpd)
+  --widths <list>   The rendition widths in CSS pixels (comma separated)
+  --segment-seconds <n>  The segment length (default 6)
+  --name <name>     The directory name under assets/video/
+  --subdir <dir>    Subdirectory under assets/ (default video)
+  --json            Emit the result as JSON
+  sprite <video>    Build a hover-preview sprite sheet (a grid of frames in one
+                    image) and store it under assets/video/
+  --frame-width <n> The width of one frame (default 160)
+  --frame-height <n>  The height of one frame (default 90)
+  --columns <n>     The number of columns (default 6)
+  --rows <n>        The number of rows (default 5)
+  --fps <n>         How many frames are sampled per second (default 1)
+  --name <name>     The file name of the stored sheet
   --json            Emit the result as JSON
 
 Security options:
@@ -189,9 +208,190 @@ switch (command) {
   case "media": {
     const rest = args.slice(1);
     const sub = rest[0];
+
+    if (sub === "hls" || sub === "dash") {
+      rest.shift();
+      const format = sub === "dash" ? "dash" : "hls";
+      let source: string | undefined;
+      let name: string | undefined;
+      let widths: string | undefined;
+      let segmentSeconds: number | undefined;
+      let subdir: string | undefined;
+      let json = false;
+
+      for (let i = 0; i < rest.length; i++) {
+        const arg = rest[i];
+        if (arg === "--json") {
+          json = true;
+        } else if (arg === "--name" || arg.startsWith("--name=")) {
+          const value = arg.includes("=") ? arg.slice("--name=".length) : rest[++i];
+          if (value === undefined || value === "") {
+            process.stderr.write("Error: --name requires a value.\n");
+            process.exit(2);
+          }
+          name = value;
+        } else if (arg === "--widths" || arg.startsWith("--widths=")) {
+          const value = arg.includes("=") ? arg.slice("--widths=".length) : rest[++i];
+          if (value === undefined || value === "") {
+            process.stderr.write("Error: --widths requires a value.\n");
+            process.exit(2);
+          }
+          widths = value;
+        } else if (arg === "--segment-seconds" || arg.startsWith("--segment-seconds=")) {
+          const value = arg.includes("=") ? arg.slice("--segment-seconds=".length) : rest[++i];
+          const parsed = Number(value);
+          if (value === undefined || value === "" || !Number.isFinite(parsed) || parsed <= 0) {
+            process.stderr.write("Error: --segment-seconds expects a positive number.\n");
+            process.exit(2);
+          }
+          segmentSeconds = parsed;
+        } else if (arg === "--subdir" || arg.startsWith("--subdir=")) {
+          const value = arg.includes("=") ? arg.slice("--subdir=".length) : rest[++i];
+          if (value === undefined || value === "") {
+            process.stderr.write("Error: --subdir requires a value.\n");
+            process.exit(2);
+          }
+          subdir = value;
+        } else if (arg.startsWith("-")) {
+          process.stderr.write(`Error: Unknown option '${arg}' for 'nova media ${format}'.\n`);
+          process.exit(2);
+        } else if (source === undefined) {
+          source = arg;
+        } else {
+          process.stderr.write(`Error: Unexpected argument '${arg}' for 'nova media ${format}'.\n`);
+          process.exit(2);
+        }
+      }
+
+      mediaStreamProject(process.cwd(), {
+        source,
+        format,
+        widths,
+        segmentSeconds,
+        name,
+        subdir,
+        json,
+      })
+        .then((res) => {
+          if (res.configError !== undefined) {
+            process.stderr.write(
+              res.configError.endsWith("\n") ? res.configError : `${res.configError}\n`
+            );
+            process.exit(2);
+          }
+          process.stdout.write(res.output);
+          process.exit(res.exitCode);
+        })
+        .catch((err: unknown) => {
+          process.stderr.write(`Error: ${err instanceof Error ? err.message : String(err)}\n`);
+          process.exit(3);
+        });
+      break;
+    }
+
+    if (sub === "sprite") {
+      rest.shift();
+      let source: string | undefined;
+      let name: string | undefined;
+      let subdir: string | undefined;
+      let json = false;
+      let frameWidth: number | undefined;
+      let frameHeight: number | undefined;
+      let columns: number | undefined;
+      let rows: number | undefined;
+      let framesPerSecond: number | undefined;
+
+      const readNumber = (value: string | undefined, flag: string): number | undefined => {
+        const parsed = Number(value);
+        if (value === undefined || value === "" || !Number.isFinite(parsed) || parsed <= 0) {
+          process.stderr.write(`Error: ${flag} expects a positive number.\n`);
+          process.exit(2);
+        }
+        return parsed;
+      };
+
+      for (let i = 0; i < rest.length; i++) {
+        const arg = rest[i];
+        if (arg === "--json") {
+          json = true;
+        } else if (arg === "--name" || arg.startsWith("--name=")) {
+          const value = arg.includes("=") ? arg.slice("--name=".length) : rest[++i];
+          if (value === undefined || value === "") {
+            process.stderr.write("Error: --name requires a value.\n");
+            process.exit(2);
+          }
+          name = value;
+        } else if (arg === "--subdir" || arg.startsWith("--subdir=")) {
+          const value = arg.includes("=") ? arg.slice("--subdir=".length) : rest[++i];
+          if (value === undefined || value === "") {
+            process.stderr.write("Error: --subdir requires a value.\n");
+            process.exit(2);
+          }
+          subdir = value;
+        } else if (arg === "--frame-width" || arg.startsWith("--frame-width=")) {
+          frameWidth = readNumber(
+            arg.includes("=") ? arg.slice("--frame-width=".length) : rest[++i],
+            "--frame-width"
+          );
+        } else if (arg === "--frame-height" || arg.startsWith("--frame-height=")) {
+          frameHeight = readNumber(
+            arg.includes("=") ? arg.slice("--frame-height=".length) : rest[++i],
+            "--frame-height"
+          );
+        } else if (arg === "--columns" || arg.startsWith("--columns=")) {
+          columns = readNumber(
+            arg.includes("=") ? arg.slice("--columns=".length) : rest[++i],
+            "--columns"
+          );
+        } else if (arg === "--rows" || arg.startsWith("--rows=")) {
+          rows = readNumber(arg.includes("=") ? arg.slice("--rows=".length) : rest[++i], "--rows");
+        } else if (arg === "--fps" || arg.startsWith("--fps=")) {
+          framesPerSecond = readNumber(
+            arg.includes("=") ? arg.slice("--fps=".length) : rest[++i],
+            "--fps"
+          );
+        } else if (arg.startsWith("-")) {
+          process.stderr.write(`Error: Unknown option '${arg}' for 'nova media sprite'.\n`);
+          process.exit(2);
+        } else if (source === undefined) {
+          source = arg;
+        } else {
+          process.stderr.write(`Error: Unexpected argument '${arg}' for 'nova media sprite'.\n`);
+          process.exit(2);
+        }
+      }
+
+      mediaSpriteProject(process.cwd(), {
+        source,
+        frameWidth,
+        frameHeight,
+        columns,
+        rows,
+        framesPerSecond,
+        name,
+        subdir,
+        json,
+      })
+        .then((res) => {
+          if (res.configError !== undefined) {
+            process.stderr.write(
+              res.configError.endsWith("\n") ? res.configError : `${res.configError}\n`
+            );
+            process.exit(2);
+          }
+          process.stdout.write(res.output);
+          process.exit(res.exitCode);
+        })
+        .catch((err: unknown) => {
+          process.stderr.write(`Error: ${err instanceof Error ? err.message : String(err)}\n`);
+          process.exit(3);
+        });
+      break;
+    }
+
     if (sub !== "ladder") {
       process.stderr.write(
-        `Error: Unknown 'nova media' subcommand '${sub ?? ""}'. Use ladder.\n`
+        `Error: Unknown 'nova media' subcommand '${sub ?? ""}'. Use ladder, hls, dash or sprite.\n`
       );
       process.exit(2);
     }

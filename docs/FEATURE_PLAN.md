@@ -193,9 +193,31 @@ Rules (non-negotiable):
 - **Phase A (done):** `ProcessJobBackend` + `createFfmpegPlanner`
   with poster/transcode/crop/convert/`-c copy`, wired to REST
   (`/__nova_api/media/extract-frame|trim|crop|convert`) and the Studio
-  right-click menu. HLS/DASH packaging and sprite sheets are still TODO.
+  right-click menu.
+- **Phase B (done — adaptive streaming + sprite sheets):** the planner can
+  now emit **many** files instead of one (`ProcessJobPlan.outputDir`, the
+  `MediaOutput.files` map), which is what an adaptive stream is. A new
+  `video.adaptive` job packages a video as **HLS** (`master.m3u8` + one
+  playlist per rendition + fMP4 segments) or **DASH** (`manifest.mpd` +
+  CMAF chunks); `probeMedia()` (ffprobe) reports whether the source has an
+  audio track, because the variant map refers to the audio streams by index,
+  and how wide it is, because a rendition wider than the source would only
+  upscale it. The renditions are encoded in one FFmpeg run (`filter_complex`
+  split + scale) and the whole tree is stored as **one asset directory**
+  (`importAssetSet`), because the playlists refer to the init segments and
+  the media segments by name. CLI: `nova media hls|dash <video>` (and
+  `POST /__nova_api/media/adaptive`). A new `video.sprite` job builds a
+  **hover-preview sprite sheet** (`nova media sprite <video>`): a grid of
+  frames in one image, so a hover steps through the video by moving the
+  background position.
 - **FFmpeg via process backend:** spawn with an argument array
   (never shell strings), progress parsed from stderr, cancellable, timeout-bounded.
+- **One trap worth remembering:** FFmpeg writes the fMP4 init segment
+  relative to its **working directory**, not to the playlist, and the
+  playlist refers to it by name. Without running the process *inside* the
+  output directory, the init file lands in the directory the CLI was
+  started from - in the user's project - and the playlist points at a file
+  that is not there.
 - **Task → best pick:**
 
   | Task | Best pick | Encoder | Notes |
@@ -301,12 +323,26 @@ Rules (non-negotiable):
 
 ## 4. Proposed build order (least risk → most value)
 
-1. ~~**SDK slots/defaults**~~ (done) and ~~**LSP**~~ (**done** — `nova lsp` + VS Code extension, `GAP-LSP-01`) — small, high daily value, pure extensions of what exists.
-2. **`SEC-04` preview isolation** + **`RT-01` workers** (Phase A `WorkerPool` done; Phase B = the MediaEngine's JS/native backends + analysis wiring) — the safety/responsiveness base everything heavier needs.
-3. **`PKG-01` desktop shell** — turns it into a shippable product.
-4. **`AST-01` + the shared MediaEngine** (**done** Phase A: `@nova/assets` index + `MediaEngine` + worker/FFmpeg backends) → **`MED-01`** (image ladder: AVIF/WebP/JPEG, SVG trace, LQIP) → **`MED-02/03`** (MED-02 Phase A done: poster/extract-frame + trim/crop/convert via REST + Studio menu/dialog, including lossless `-c copy`; remaining HLS/DASH) + background removal.
-5. **`EXT-01`** (monetizes the built SDK) and **`DIAG-06/07`, `SEC-03`** polish.
-6. **`DEP-01`**, then **`AI-01/02`** on top of media + operations.
+**The current order (agreed 2026-10-20).** Everything that finishes the
+foundation comes first; the platform bets come last; the proof comes after
+that.
+
+1. ~~**SDK slots/defaults**~~ (done), ~~**LSP**~~ (done — `nova lsp` + the VS
+   Code extension, `GAP-LSP-01`), ~~**DIAG-06/07**~~ (done), ~~**SEC-03**~~
+   (done — `nova security` + CI), ~~**AST-01**~~ (done), ~~**MED-01**~~ (done).
+2. **`MED-02` remainder** — HLS/DASH packaging and sprite sheets. The last
+   media gap; it needs the planner to emit many outputs instead of one.
+3. **`RT-01` remainder** — the media jobs run through the same scheduler and
+   governor as the rest of the pipeline.
+4. **`SEC-04`** — the preview isolation model: documented and enforced now,
+   with the parts that need an OS webview landing with `PKG-01`.
+5. **`DEP-01`** — deployment and publish workflows: static export, host
+   targets, environment-specific config, versioned releases, rollback.
+6. **The platform bets (last):** **`PKG-01`** (desktop shell) → **`EXT-01`**
+   (package manager and plugin permissions, which needs the shell) →
+   **`AI-01`** → **`AI-02`**, and **`MED-03`** (background removal).
+7. **Then build a real piece of software with Nova** — the foundation is only
+   proven by what it can produce.
 
 Two invariants apply to all of the above:
 - **Heavy work runs off-process and on demand** so the core memory budget
