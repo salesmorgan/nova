@@ -22,6 +22,9 @@ import {
   explainDiagnosticCode,
   fixProject,
   assetsProject,
+  deployProjectResult,
+  deployListResult,
+  deployRollbackResult,
   mediaProject,
   mediaStreamProject,
   mediaSpriteProject,
@@ -48,6 +51,7 @@ Commands:
   fix               List/apply quick fixes (--apply, --include-review)
   assets            List/import/remove project assets (see Assets options)
   security          Scan for secrets and dependency risks (see Security options)
+  deploy            Publish the project (see Deploy options)
   lsp               Start the Nova language server on stdio (JSON-RPC for editors)
   build             Compile .nv component into HTML/CSS (--minify, --optimize-assets)
   export            Export production single-page build (--minify, --optimize-assets)
@@ -126,6 +130,20 @@ Security options:
   --json            Emit the result as JSON
   --strict, --ci    Fail (exit 1) when any warning is present
   --max-warnings <n>  Fail (exit 1) when warnings exceed n
+
+Deploy options:
+  --target <id>     The target: vercel, netlify, cloudflare, github, s3, rsync
+  --env <name>      The environment (default "production")
+  --prod            Publish to production
+  --minify          Minify the exported site
+  --optimize-assets Generate the responsive image variants
+  --json            Emit the result as JSON
+  list              Show the recorded releases
+  rollback <id>     Publish a previous release again
+
+  The environments live in nova.deploy.toml:
+    [environments.production.vars]
+    API_URL = "https://api.example.com"
 
   A finding can be accepted in nova.toml, but only with a documented reason:
     [[suppressions]]
@@ -551,6 +569,104 @@ switch (command) {
     });
     process.stdout.write(result.output.endsWith("\n") ? result.output : `${result.output}\n`);
     if (!result.ok) process.exit(result.exitCode);
+    break;
+  }
+  case "deploy": {
+    // `nova deploy --target <id>` publishes the project; `nova deploy list`
+    // shows the releases; `nova deploy rollback <id>` republishes one.
+    const rest = args.slice(1);
+    const sub = rest[0];
+
+    if (sub === "list") {
+      const result = deployListResult(process.cwd(), { json: rest.includes("--json") });
+      process.stdout.write(result.output.endsWith("\n") ? result.output : `${result.output}\n`);
+      if (!result.ok) process.exit(result.exitCode);
+      break;
+    }
+
+    if (sub === "rollback") {
+      const releaseId = rest[1];
+      if (!releaseId) {
+        process.stderr.write("Error: 'nova deploy rollback' requires a release id.\n");
+        process.exit(2);
+      }
+      deployRollbackResult(process.cwd(), releaseId, { json: rest.includes("--json") })
+        .then((result) => {
+          if (result.configError !== undefined) {
+            process.stderr.write(
+              result.configError.endsWith("\n") ? result.configError : `${result.configError}\n`
+            );
+            process.exit(2);
+          }
+          process.stdout.write(result.output);
+          process.exit(result.exitCode);
+        })
+        .catch((err: unknown) => {
+          process.stderr.write(`Error: ${err instanceof Error ? err.message : String(err)}\n`);
+          process.exit(3);
+        });
+      break;
+    }
+
+    let target: string | undefined;
+    let environment: string | undefined;
+    let production = false;
+    let minify = false;
+    let optimizeAssets = false;
+    let json = false;
+
+    for (let i = 1; i < args.length; i++) {
+      const arg = args[i];
+      if (arg === "--target" || arg.startsWith("--target=")) {
+        const value = arg.includes("=") ? arg.slice("--target=".length) : args[++i];
+        if (value === undefined || value === "") {
+          process.stderr.write("Error: --target requires a value.\n");
+          process.exit(2);
+        }
+        target = value;
+      } else if (arg === "--env" || arg.startsWith("--env=")) {
+        const value = arg.includes("=") ? arg.slice("--env=".length) : args[++i];
+        if (value === undefined || value === "") {
+          process.stderr.write("Error: --env requires a value.\n");
+          process.exit(2);
+        }
+        environment = value;
+      } else if (arg === "--prod" || arg === "--production") {
+        production = true;
+      } else if (arg === "--minify") {
+        minify = true;
+      } else if (arg === "--optimize-assets") {
+        optimizeAssets = true;
+      } else if (arg === "--json") {
+        json = true;
+      } else {
+        process.stderr.write(`Error: Unknown option '${arg}' for 'nova deploy'.\n`);
+        process.exit(2);
+      }
+    }
+
+    deployProjectResult(process.cwd(), {
+      target,
+      environment,
+      production,
+      minify,
+      optimizeAssets,
+      json,
+    })
+      .then((result) => {
+        if (result.configError !== undefined) {
+          process.stderr.write(
+            result.configError.endsWith("\n") ? result.configError : `${result.configError}\n`
+          );
+          process.exit(2);
+        }
+        process.stdout.write(result.output.endsWith("\n") ? result.output : `${result.output}\n`);
+        if (!result.ok) process.exit(result.exitCode);
+      })
+      .catch((err: unknown) => {
+        process.stderr.write(`Error: ${err instanceof Error ? err.message : String(err)}\n`);
+        process.exit(3);
+      });
     break;
   }
   case "build": {

@@ -26,7 +26,8 @@
     "@nova/language": "workspace:*",
     "@nova/project-model": "workspace:*",
     "@nova/web-engine": "workspace:*",
-    "chokidar": "^3.6.0"
+    "chokidar": "^3.6.0",
+    "smol-toml": "^1.4.2"
   },
   "devDependencies": {
     "@types/node": "^22.0.0",

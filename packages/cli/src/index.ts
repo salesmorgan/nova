@@ -49,6 +49,19 @@ import type {
 } from "@nova/diagnostics";
 import { runSecurityScan } from "./security.js";
 import type { SecurityScanResult } from "./security.js";
+import {
+  DEPLOY_TARGETS,
+  applyEnvironmentConfig,
+  findDeployTarget,
+  loadDeployConfig,
+  loadDeployLedger,
+  missingDeployTools,
+  newReleaseId,
+  recordRelease,
+  releaseArtifactDir,
+  runDeployPlan,
+} from "./deploy.js";
+import type { DeployCommand, DeployRelease, DeployTargetContext } from "./deploy.js";
 
 export function initProjectResult(projectDir: string, projectName: string): CommandResult {
   try {
@@ -1394,6 +1407,322 @@ export async function mediaSpriteProject(
   return { exitCode: 0, output: lines.join("\n") };
 }
 
+export interface DeployCommandOptions {
+  /** The target id ("vercel", "netlify", "cloudflare", "github", "s3", "rsync"). */
+  target?: string;
+  /** The environment name (default "production"). */
+  environment?: string;
+  /** Publish to production (the default for the "production" environment). */
+  production?: boolean;
+  /** Minify the exported site. */
+  minify?: boolean;
+  /** Generate the responsive image variants. */
+  optimizeAssets?: boolean;
+  /** Emit JSON. */
+  json?: boolean;
+}
+
+export interface DeployCommandResult {
+  exitCode: number;
+  /** Whether the command succeeded. */
+  ok: boolean;
+  output: string;
+  configError?: string;
+  /** The release that was published. */
+  release?: DeployRelease;
+}
+
+/**
+ * `nova deploy --target <id>` - export the project, apply the environment's
+ * configuration and publish it (GAP-DEP-01).
+ */
+export async function deployProjectResult(
+  projectDir: string,
+  options: DeployCommandOptions = {}
+): Promise<DeployCommandResult> {
+  if (!fs.existsSync(projectDir)) {
+    return {
+      exitCode: 2,
+      ok: true,
+      output: "",
+      configError: `Error: Project directory not found: ${projectDir}`,
+    };
+  }
+
+  const targetId = options.target ?? "";
+  const target = findDeployTarget(targetId);
+  if (!target) {
+    const known = DEPLOY_TARGETS.map((entry) => entry.id).join(", ");
+    return {
+      exitCode: 2,
+      ok: true,
+      output: "",
+      configError: `Error: Unknown deploy target '${targetId}'. Known targets: ${known}.`,
+    };
+  }
+
+  const config = loadDeployConfig(projectDir);
+  if (config.problems.length > 0) {
+    return {
+      exitCode: 2,
+      ok: true,
+      output: "",
+      configError: `Error: ${config.problems.join("; ")}`,
+    };
+  }
+
+  const environmentName = options.environment ?? "production";
+  const environment = config.environments[environmentName];
+  if (!environment) {
+    const known = Object.keys(config.environments).join(", ") || "(none)";
+    return {
+      exitCode: 2,
+      ok: true,
+      output: "",
+      configError: `Error: Unknown environment '${environmentName}'. Known environments: ${known}.`,
+    };
+  }
+
+  const production = options.production ?? environmentName === "production";
+  const releaseId = newReleaseId();
+  const artifactDir = releaseArtifactDir(projectDir, releaseId);
+
+  // 1. Export the static site into the release artifact.
+  const exported = await exportProjectResultAsync(projectDir, path.relative(projectDir, artifactDir), {
+    minify: options.minify === true,
+    optimizeAssets: options.optimizeAssets === true,
+  });
+  if (!exported.ok) {
+    return {
+      exitCode: exported.exitCode === 0 ? 3 : exported.exitCode,
+      ok: false,
+      output: "",
+      configError: `Error: The export failed (exit code ${exported.exitCode}).`,
+    };
+  }
+
+  // 2. Apply the environment's configuration to the exported site.
+  const replaced = applyEnvironmentConfig(artifactDir, { ...environment, name: environmentName }, environment.publicPath);
+
+  // 3. Plan the publication.
+  const context: DeployTargetContext = {
+    projectDir: path.resolve(projectDir),
+    siteDir: artifactDir,
+    environment: environmentName,
+    production,
+    vars: { ...(environment.vars ?? {}), ...(environment.target ?? {}) },
+    releaseId,
+    target: target.id,
+  };
+  const commands = target.plan(context);
+
+  const missing = missingDeployTools(target);
+  if (missing.length > 0) {
+    return {
+      exitCode: 2,
+      ok: true,
+      output: "",
+      configError:
+        `Error: ${target.name} needs ${missing.join(", ")} on the PATH. ` +
+        (target.missingHint ?? ""),
+    };
+  }
+
+  // 4. Publish.
+  let output = "";
+  try {
+    const execution = runDeployPlan(commands);
+    output = execution.output;
+    // A target that needs no external tool publishes itself.
+    if (target.publish) target.publish(context);
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    recordRelease(projectDir, {
+      id: releaseId,
+      target: target.id,
+      environment: environmentName,
+      production,
+      createdAt: new Date().toISOString(),
+      artifact: path.relative(path.resolve(projectDir), artifactDir).split(path.sep).join("/"),
+      result: { status: "failed" },
+    });
+    return {
+      exitCode: 3,
+      ok: true,
+      output: "",
+      configError: `Error: The deployment failed: ${message}`,
+    };
+  }
+
+  // 5. Record the release, so it can be listed and rolled back.
+  const release: DeployRelease = {
+    id: releaseId,
+    target: target.id,
+    environment: environmentName,
+    production,
+    createdAt: new Date().toISOString(),
+    artifact: path.relative(path.resolve(projectDir), artifactDir).split(path.sep).join("/"),
+    result: { status: "published" },
+  };
+  recordRelease(projectDir, release);
+
+  if (options.json === true) {
+    return {
+      exitCode: 0,
+      ok: true,
+      output: JSON.stringify({ schemaVersion: 1, release, commands, replaced }, null, 2) + "\n",
+      release,
+    };
+  }
+
+  const lines: string[] = ["", `Deployed to ${target.name}`, ""];
+  lines.push(`  Release: ${releaseId}`);
+  lines.push(`  Environment: ${environmentName}${production ? " (production)" : ""}`);
+  lines.push(`  Artifact: ${release.artifact}`);
+  lines.push(`  Variables replaced: ${replaced}`);
+  lines.push("");
+  lines.push("  Commands:");
+  for (const command of commands) {
+    lines.push(`    ${command.command} ${command.args.join(" ")}`);
+  }
+  lines.push("");
+  return { exitCode: 0, ok: true, output: lines.join("\n"), release };
+}
+
+/** `nova deploy list` - the recorded releases of the project. */
+export function deployListResult(projectDir: string, options: { json?: boolean } = {}): DeployCommandResult {
+  if (!fs.existsSync(projectDir)) {
+    return { exitCode: 2, ok: false, output: "", configError: `Error: Project directory not found: ${projectDir}` };
+  }
+  const releases = loadDeployLedger(projectDir);
+  if (options.json === true) {
+    return {
+      exitCode: 0,
+      ok: true,
+      output: JSON.stringify({ schemaVersion: 1, count: releases.length, releases }, null, 2) + "\n",
+    };
+  }
+  const lines: string[] = ["", "Nova deployments", ""];
+  if (releases.length === 0) {
+    lines.push("  (none yet)");
+  }
+  for (const release of releases) {
+    lines.push(
+      `  ${release.id}  ${release.target}  ${release.environment}` +
+        `${release.production ? " (production)" : ""}  ${release.createdAt}  ${release.result?.status ?? ""}`
+    );
+  }
+  lines.push("");
+  return { exitCode: 0, ok: true, output: lines.join("\n") };
+}
+
+/**
+ * `nova deploy rollback <release>` - publish a previous release again.
+ *
+ * The artifact of the release is kept, so the rollback re-publishes exactly
+ * what was published before - it does not rebuild the project.
+ */
+export async function deployRollbackResult(
+  projectDir: string,
+  releaseId: string,
+  options: DeployCommandOptions = {}
+): Promise<DeployCommandResult> {
+  if (!fs.existsSync(projectDir)) {
+    return { exitCode: 2, ok: false, output: "", configError: `Error: Project directory not found: ${projectDir}` };
+  }
+  const releases = loadDeployLedger(projectDir);
+  const release = releases.find((entry) => entry.id === releaseId);
+  if (!release) {
+    return {
+      exitCode: 2,
+      ok: true,
+      output: "",
+      configError: `Error: Unknown release '${releaseId}'. Run 'nova deploy list' to see the releases.`,
+    };
+  }
+
+  const target = findDeployTarget(release.target);
+  if (!target) {
+    return {
+      exitCode: 2,
+      ok: true,
+      output: "",
+      configError: `Error: The target '${release.target}' of that release is unknown.`,
+    };
+  }
+
+  const artifactDir = path.join(path.resolve(projectDir), release.artifact);
+  if (!fs.existsSync(artifactDir)) {
+    return {
+      exitCode: 2,
+      ok: true,
+      output: "",
+      configError: `Error: The artifact of release '${releaseId}' is gone ('${release.artifact}').`,
+    };
+  }
+
+  const config = loadDeployConfig(projectDir);
+  const environment = config.environments[release.environment] ?? {};
+  const newId = newReleaseId();
+  const context: DeployTargetContext = {
+    projectDir: path.resolve(projectDir),
+    siteDir: artifactDir,
+    environment: release.environment,
+    production: release.production,
+    vars: { ...(environment.vars ?? {}), ...(environment.target ?? {}) },
+    releaseId: newId,
+    target: target.id,
+  };
+  const commands = target.plan(context);
+
+  const missing = missingDeployTools(target);
+  if (missing.length > 0) {
+    return {
+      exitCode: 2,
+      ok: true,
+      output: "",
+      configError: `Error: ${target.name} needs ${missing.join(", ")} on the PATH.`,
+    };
+  }
+
+  let output = "";
+  try {
+    output = runDeployPlan(commands).output;
+    if (target.publish) target.publish(context);
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    return { exitCode: 3, ok: false, output: "", configError: `Error: The rollback failed: ${message}` };
+  }
+
+  const rolledBack: DeployRelease = {
+    id: newId,
+    target: release.target,
+    environment: release.environment,
+    production: release.production,
+    createdAt: new Date().toISOString(),
+    artifact: release.artifact,
+    result: { status: "published", rollbackOf: release.id },
+  };
+  recordRelease(projectDir, rolledBack);
+
+  if (options.json === true) {
+    return {
+      exitCode: 0,
+      ok: true,
+      output: JSON.stringify({ schemaVersion: 1, release: rolledBack, commands }, null, 2) + "\n",
+      release: rolledBack,
+    };
+  }
+
+  return {
+    exitCode: 0,
+    ok: true,
+    output:
+      `\n Rolled back ${target.name} to release ${release.id} (published as ${newId}).\n`,
+    release: rolledBack,
+  };
+}
+
 export interface DevServerHandle {  server: DevServer;
   port: number;
   stop: () => Promise<void>;
@@ -2394,3 +2723,4 @@ export function explainDiagnosticCode(input: string | undefined): ExplainResult 
 
 export * from "./lsp.js";
 export * from "./security.js";
+export * from "./deploy.js";

@@ -296,10 +296,28 @@ Rules (non-negotiable):
 - **Plugs in:** the npm registry protocol, the component SDK, `SEC-04`, `vm`/worker isolation or WASM.
 - **Depends on:** `GAP-PKG-01`.
 
-### 3.10 `GAP-DEP-01` — Deployment / publish workflows
-- **Build:** take the static `export` output and push it to targets via provider adapters — Vercel / Netlify / Cloudflare Pages / GitHub Pages / S3 — plus generic rsync; env-specific config, versioned releases, one-click rollback.
+### 3.10 `GAP-DEP-01` — Deployment / publish workflows — **DONE**
+- **Build:** take the static `export` output and push it to targets via provider adapters - Vercel / Netlify / Cloudflare Pages / GitHub Pages / S3 - plus generic rsync; env-specific config, versioned releases, one-click rollback.
 - **Use:** `nova deploy --target vercel --prod`; a Studio "Publish" button; a rollback list.
 - **Plugs in:** provider CLIs/APIs, `nova export`, env config files, CI.
+- **Status: done.** `nova deploy` exports the project to a static site, applies
+  the environment's configuration, publishes it through a **target adapter**
+  and records the release. The adapters do not implement a provider API: they
+  plan the commands of the provider's own CLI (`vercel`, `netlify`,
+  `wrangler`, `aws`, `rsync`, `git`) - the credentials and the network stay
+  in the provider's tool, exactly like the media pipeline drives FFmpeg
+  instead of implementing it. Planning the commands separately also makes
+  every adapter testable without an account. The commands run **without a
+  shell**, so nothing from the environment configuration can be interpreted
+  as a command. The environments live in `nova.deploy.toml`
+  (`[environments.<name>.vars]` and `[environments.<name>.target]`); the
+  variables replace the `{{VAR}}` placeholders in the exported HTML and are
+  injected as `window.__NOVA_ENV__`. Every release is recorded in
+  `.nova/deployments.json` **together with its artifact**, so
+  `nova deploy rollback <id>` republishes exactly what was published before
+  (it does not rebuild the project). `nova deploy list` shows the releases.
+  A `local` target copies the site into a directory - it needs no external
+  tool, and it makes the whole flow testable.
 
 ### 3.11 `GAP-DIAG-06` — Suppressions (`nova.toml`) (**DONE**)
 - **Build:** parse `nova.toml` with a TOML library: per-code severity overrides + expiring suppressions; **fatal security/integrity codes are non-suppressible**; expired suppressions resurface as diagnostics.
