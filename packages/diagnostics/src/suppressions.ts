@@ -18,6 +18,9 @@
  * Rules:
  * - **Fatal security / integrity codes cannot be suppressed** — a project may
  *   not silence the codes that protect it.
+ * - **Security and dependency findings need a documented reason** — they may be
+ *   suppressed, but only with an explicit `[[suppressions]]` entry that says
+ *   why. A blanket `"off"` is rejected, so a finding is never silently ignored.
  * - **Expired suppressions resurface**: the diagnostic comes back and the
  *   project is told the suppression has expired.
  * - An unknown code in the config is reported rather than ignored.
@@ -76,9 +79,16 @@ const NON_SUPPRESSIBLE_CODES = new Set([
 ]);
 
 function isNonSuppressible(code: string): boolean {
-  if (NON_SUPPRESSIBLE_CODES.has(code)) return true;
-  // Any future security-area code is non-suppressible by construction.
-  return code.startsWith("NOVA-SEC-");
+  return NON_SUPPRESSIBLE_CODES.has(code);
+}
+
+/**
+ * Codes whose findings must be dispositioned with a documented reason
+ * (GAP-SEC-03, DEP-2): a security or dependency finding may be accepted, but
+ * never silently.
+ */
+function requiresDocumentedReason(code: string): boolean {
+  return code.startsWith("NOVA-SEC-") || code.startsWith("NOVA-DEP-");
 }
 
 const VALID_SEVERITIES = new Set(["error", "warning", "info", "hint", "off"]);
@@ -218,6 +228,13 @@ export function applySuppressions(
 
     const override = config.severities[code];
     if (override === "off") {
+      if (requiresDocumentedReason(code)) {
+        // Silencing a security or dependency finding wholesale is not allowed:
+        // it has to be accepted one by one, with a documented reason.
+        result.rejected.push(code);
+        result.diagnostics.push(diagnostic);
+        continue;
+      }
       result.silenced.push(code);
       continue;
     }
@@ -263,6 +280,13 @@ export function applySuppressions(
           documentVersion: diagnostic.documentVersion,
           primary: diagnostic.primary ?? { uri: "", start: 0, end: 0 },
         });
+        continue;
+      }
+      if (requiresDocumentedReason(code) && !(entry.reason ?? "").trim()) {
+        // Accepting a security or dependency finding needs a documented reason
+        // (DEP-2). Without one the finding stays and the user is told why.
+        result.rejected.push(code);
+        result.diagnostics.push(diagnostic);
         continue;
       }
       result.silenced.push(code);

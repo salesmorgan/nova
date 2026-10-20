@@ -8,6 +8,7 @@ import {
   initProject,
   initProjectResult,
   checkProjectResult,
+  securityProjectResult,
   watchProject,
   doctorProject,
   buildProject,
@@ -44,6 +45,7 @@ Commands:
   explain <code>    Explain a diagnostic code, or --list all codes
   fix               List/apply quick fixes (--apply, --include-review)
   assets            List/import/remove project assets (see Assets options)
+  security          Scan for secrets and dependency risks (see Security options)
   lsp               Start the Nova language server on stdio (JSON-RPC for editors)
   build             Compile .nv component into HTML/CSS (--minify, --optimize-assets)
   export            Export production single-page build (--minify, --optimize-assets)
@@ -96,6 +98,21 @@ Media options:
   --name <name>     Base name for the generated files
   --subdir <dir>    Subdirectory under assets/ (default images)
   --json            Emit the result as JSON
+
+Security options:
+  secrets           Scan only the working tree for credentials
+  deps              Scan only the dependencies and the lockfile
+  --audit           Also run the package manager's dependency audit (network)
+  --require-audit   Fail (exit 3) when the dependency audit could not run
+  --json            Emit the result as JSON
+  --strict, --ci    Fail (exit 1) when any warning is present
+  --max-warnings <n>  Fail (exit 1) when warnings exceed n
+
+  A finding can be accepted in nova.toml, but only with a documented reason:
+    [[suppressions]]
+    code = "NOVA-DEP-1002"
+    reason = "sharp needs its install script to fetch the prebuilt binaries"
+    expires = "2026-12-31"
 
 Exit codes:
   0 success  1 policy violation  2 invocation/config error  3 internal failure
@@ -281,6 +298,59 @@ switch (command) {
     const result = doctorProject(process.cwd(), { json });
     process.stdout.write(result.output);
     process.exit(result.exitCode);
+    break;
+  }
+  case "security": {
+    // `nova security` scans the working tree for secrets and for dependency
+    // risks; `nova security secrets` / `nova security deps` narrow it down.
+    let secrets: boolean | undefined;
+    let dependencies: boolean | undefined;
+    let audit = false;
+    let requireAudit = false;
+    let json = false;
+    let strict = false;
+    let maxWarnings: number | undefined;
+
+    for (let i = 1; i < args.length; i++) {
+      const arg = args[i];
+      if (arg === "secrets") {
+        secrets = true;
+      } else if (arg === "deps" || arg === "dependencies") {
+        dependencies = true;
+      } else if (arg === "--audit") {
+        audit = true;
+      } else if (arg === "--require-audit") {
+        audit = true;
+        requireAudit = true;
+      } else if (arg === "--json") {
+        json = true;
+      } else if (arg === "--strict" || arg === "--ci") {
+        strict = true;
+      } else if (arg === "--max-warnings" || arg.startsWith("--max-warnings=")) {
+        const raw: string = arg.includes("=") ? arg.slice("--max-warnings=".length) : args[++i] ?? "";
+        const parsed = Number(raw);
+        if (raw === "" || !Number.isInteger(parsed) || parsed < 0) {
+          process.stderr.write(`Error: Invalid --max-warnings '${raw}'. Expected a non-negative integer.\n`);
+          process.exit(2);
+        }
+        maxWarnings = parsed;
+      } else {
+        process.stderr.write(`Error: Unknown option '${arg}' for 'nova security'.\n`);
+        process.exit(2);
+      }
+    }
+
+    const result = securityProjectResult(process.cwd(), {
+      secrets,
+      dependencies,
+      audit,
+      requireAudit,
+      json,
+      strict,
+      maxWarnings,
+    });
+    process.stdout.write(result.output.endsWith("\n") ? result.output : `${result.output}\n`);
+    if (!result.ok) process.exit(result.exitCode);
     break;
   }
   case "build": {

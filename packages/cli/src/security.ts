@@ -1,0 +1,814 @@
+/**
+ * GAP-SEC-03 — dependency and secret scanning for the development workflow.
+ *
+ * The scanner is deliberately dependency-free: a security tool that adds a
+ * supply-chain risk of its own is not worth much.
+ *
+ * It never prints a secret. A finding names the rule, the file and the line
+ * and carries a stable fingerprint of the value (a truncated SHA-256 digest),
+ * so the same credential can be recognised across files without ever being
+ * written to a log or a CI transcript.
+ *
+ * The findings are ordinary diagnostics, so they flow through the existing
+ * `nova.toml` suppression machinery. A security or dependency finding can be
+ * accepted, but only with a documented reason (DEP-2).
+ */
+
+import * as fs from "node:fs";
+import * as path from "node:path";
+import * as crypto from "node:crypto";
+import { execFileSync } from "node:child_process";
+import { DiagnosticCodes, applySuppressions, listDiagnosticCodes, loadSuppressions } from "@nova/diagnostics";
+import type { Diagnostic, Severity } from "@nova/diagnostics";
+
+/** A single secret-detection rule. */
+export interface SecretRule {
+  /** Stable identifier of the rule, shown in the finding. */
+  id: string;
+  /** The diagnostic code the rule reports. */
+  code: string;
+  severity: Severity;
+  /**
+   * The pattern to match. The first capture group is the secret itself; when
+   * the pattern has no capture group, the whole match is the secret.
+   */
+  pattern: RegExp;
+  /** Human readable name of the credential kind. */
+  kind: string;
+  /**
+   * A catch-all rule. It only reports a value that no specific rule already
+   * matched, so a known token format is not reported twice.
+   */
+  catchAll?: boolean;
+}
+
+/**
+ * The rules are deliberately high-signal: a scanner that cries wolf gets
+ * switched off, and a switched-off scanner protects nothing.
+ */
+export const SECRET_RULES: readonly SecretRule[] = Object.freeze([
+  {
+    id: "private-key",
+    code: DiagnosticCodes.SEC_PRIVATE_KEY_FOUND,
+    severity: "error",
+    kind: "PEM private key",
+    pattern: /-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP |ENCRYPTED )?PRIVATE KEY-----/g,
+  },
+  {
+    id: "aws-access-key",
+    code: DiagnosticCodes.SEC_SECRET_FOUND,
+    severity: "error",
+    kind: "AWS access key id",
+    pattern: /\bAKIA[0-9A-Z]{16}\b/g,
+  },
+  {
+    id: "aws-secret-key",
+    code: DiagnosticCodes.SEC_SECRET_FOUND,
+    severity: "error",
+    kind: "AWS secret access key",
+    pattern: /\baws_secret_access_key\s*[:=]\s*["']([A-Za-z0-9/+=]{40})["']/gi,
+  },
+  {
+    id: "github-token",
+    code: DiagnosticCodes.SEC_SECRET_FOUND,
+    severity: "error",
+    kind: "GitHub token",
+    pattern: /\b(?:gh[pousr]_[A-Za-z0-9]{36,255}|github_pat_[A-Za-z0-9_]{22,255})\b/g,
+  },
+  {
+    id: "npm-token",
+    code: DiagnosticCodes.SEC_SECRET_FOUND,
+    severity: "error",
+    kind: "npm access token",
+    pattern: /\bnpm_[A-Za-z0-9]{36}\b/g,
+  },
+  {
+    id: "slack-token",
+    code: DiagnosticCodes.SEC_SECRET_FOUND,
+    severity: "error",
+    kind: "Slack token",
+    pattern: /\bxox[baprs]-[A-Za-z0-9-]{10,}\b/g,
+  },
+  {
+    id: "google-api-key",
+    code: DiagnosticCodes.SEC_SECRET_FOUND,
+    severity: "error",
+    kind: "Google API key",
+    pattern: /\bAIza[0-9A-Za-z_-]{35}\b/g,
+  },
+  {
+    id: "stripe-key",
+    code: DiagnosticCodes.SEC_SECRET_FOUND,
+    severity: "error",
+    kind: "Stripe key",
+    pattern: /\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}\b/g,
+  },
+  {
+    id: "openai-key",
+    code: DiagnosticCodes.SEC_SECRET_FOUND,
+    severity: "error",
+    kind: "LLM provider key",
+    pattern: /\bsk-(?:proj-|ant-)?[A-Za-z0-9_-]{32,}\b/g,
+  },
+  {
+    id: "jwt",
+    code: DiagnosticCodes.SEC_SECRET_FOUND,
+    severity: "error",
+    kind: "JSON web token",
+    pattern: /\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g,
+  },
+  {
+    id: "credential-url",
+    code: DiagnosticCodes.SEC_CREDENTIAL_IN_URL,
+    severity: "error",
+    kind: "credential in a URL",
+    pattern: /\b[a-z][a-z0-9+.-]*:\/\/[^\s:/@"]+:[^\s:/@"']+@[^\s/"']+/gi,
+  },
+  {
+    id: "generic-secret",
+    code: DiagnosticCodes.SEC_WEAK_SECRET_ASSIGNMENT,
+    severity: "warning",
+    kind: "possible secret",
+    catchAll: true,
+    pattern:
+      /\b(?:api[_-]?key|apikey|secret|password|passwd|token|access[_-]?key|private[_-]?key|client[_-]?secret|auth[_-]?token)\b\s*[:=]\s*["']([^"'\s]{12,})["']/gi,
+  },
+]);
+
+/** Values that look like a secret but are obvious placeholders. */
+const PLACEHOLDER_VALUES = [
+  "example",
+  "changeme",
+  "change-me",
+  "your-",
+  "your_",
+  "my-",
+  "placeholder",
+  "redacted",
+  "xxxxxxxx",
+  "todo",
+  "fixme",
+  "dummy",
+  "sample",
+  "insert",
+  "replace",
+  "<",
+  "${",
+  "{{",
+  "process.env",
+  "env.",
+  "undefined",
+  "null",
+  "none",
+];
+
+function isPlaceholder(value: string): boolean {
+  const lower = value.toLowerCase();
+  return PLACEHOLDER_VALUES.some((marker) => lower.includes(marker));
+}
+
+/** Directories that never contain the developer's own code. */
+const IGNORED_DIRECTORIES = new Set([
+  "node_modules",
+  ".git",
+  ".pnpm-store",
+  ".nova",
+  "dist",
+  "build",
+  "coverage",
+  "target",
+  "out",
+  ".next",
+  ".cache",
+]);
+
+/** File names that hold credentials by convention. */
+const SENSITIVE_FILE_NAMES = new Set([
+  ".env",
+  ".env.local",
+  ".env.development",
+  ".env.production",
+  ".npmrc",
+  ".pypirc",
+  ".netrc",
+  "id_rsa",
+  "id_dsa",
+  "id_ecdsa",
+  "id_ed25519",
+]);
+
+/** Extensions that are worth scanning for secrets. */
+const TEXT_EXTENSIONS = new Set([
+  ".ts",
+  ".tsx",
+  ".js",
+  ".jsx",
+  ".mjs",
+  ".cjs",
+  ".json",
+  ".jsonc",
+  ".md",
+  ".mdx",
+  ".txt",
+  ".yml",
+  ".yaml",
+  ".toml",
+  ".ini",
+  ".cfg",
+  ".conf",
+  ".properties",
+  ".env",
+  ".sh",
+  ".bash",
+  ".zsh",
+  ".ps1",
+  ".bat",
+  ".cmd",
+  ".py",
+  ".rb",
+  ".go",
+  ".rs",
+  ".java",
+  ".kt",
+  ".cs",
+  ".php",
+  ".sql",
+  ".html",
+  ".css",
+  ".scss",
+  ".nv",
+  ".xml",
+  ".pem",
+  ".key",
+  ".p12",
+  ".pfx",
+  ".crt",
+]);
+
+/** Files larger than this are not scanned (they are data, not source). */
+const DEFAULT_MAX_FILE_BYTES = 512 * 1024;
+
+/** A stable, non-reversible fingerprint of a secret. */
+export function fingerprintOf(value: string): string {
+  return crypto.createHash("sha256").update(value, "utf-8").digest("hex").slice(0, 12);
+}
+
+function isTextFile(filePath: string): boolean {
+  const base = path.basename(filePath);
+  if (SENSITIVE_FILE_NAMES.has(base)) return true;
+  if (base.endsWith(".env") || base.startsWith(".env.")) return true;
+  const ext = path.extname(base).toLowerCase();
+  if (ext === "") return false;
+  return TEXT_EXTENSIONS.has(ext);
+}
+
+function looksBinary(buffer: Buffer): boolean {
+  const end = Math.min(buffer.length, 8000);
+  for (let i = 0; i < end; i++) {
+    if (buffer[i] === 0) return true;
+  }
+  return false;
+}
+
+/** Every file of the tree that is worth scanning, as absolute paths. */
+export function collectScannableFiles(
+  projectDir: string,
+  options: { maxFileBytes?: number } = {}
+): string[] {
+  const maxFileBytes = options.maxFileBytes ?? DEFAULT_MAX_FILE_BYTES;
+  const root = path.resolve(projectDir);
+  const files: string[] = [];
+
+  const walk = (dir: string): void => {
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        if (IGNORED_DIRECTORIES.has(entry.name)) continue;
+        walk(full);
+        continue;
+      }
+      if (!entry.isFile()) continue;
+      if (!isTextFile(full)) continue;
+      try {
+        const stat = fs.statSync(full);
+        if (stat.size > maxFileBytes) continue;
+      } catch {
+        continue;
+      }
+      files.push(full);
+    }
+  };
+
+  walk(root);
+  return files.sort();
+}
+
+/**
+ * Scan the tree for credentials.
+ *
+ * The value of a finding is never included: only the rule, the file, the line
+ * and the fingerprint are reported.
+ */
+export function scanSecrets(
+  projectDir: string,
+  options: { maxFileBytes?: number } = {}
+): Diagnostic[] {
+  const root = path.resolve(projectDir);
+  const findings: Diagnostic[] = [];
+  const files = collectScannableFiles(root, options);
+
+  for (const file of files) {
+    let content: string;
+    try {
+      const buffer = fs.readFileSync(file);
+      if (looksBinary(buffer)) continue;
+      content = buffer.toString("utf-8");
+    } catch {
+      continue;
+    }
+
+    const relative = path.relative(root, file).split(path.sep).join("/");
+    const lines = content.split(/\r?\n/);
+    // The ranges the specific rules already claimed: the catch-all rule must
+    // not report the same value a second time.
+    const claimed: Array<[number, number]> = [];
+
+    // The specific rules first, the catch-all rule last.
+    const orderedRules = [...SECRET_RULES].sort((a, b) =>
+      a.catchAll === b.catchAll ? 0 : a.catchAll === true ? 1 : -1
+    );
+
+    for (const rule of orderedRules) {
+      // A fresh regex per file: the shared ones carry the `lastIndex` state.
+      const pattern = new RegExp(rule.pattern.source, rule.pattern.flags);
+      let match: RegExpExecArray | null;
+      while ((match = pattern.exec(content)) !== null) {
+        if (match[0].length === 0) {
+          pattern.lastIndex++;
+          continue;
+        }
+        const start = match.index;
+        const end = start + match[0].length;
+        if (rule.catchAll === true && claimed.some(([from, to]) => start < to && end > from)) {
+          continue;
+        }
+        claimed.push([start, end]);
+
+        const secret = match[1] ?? match[0];
+        if (rule.id === "generic-secret" && isPlaceholder(secret)) continue;
+
+        const line = content.slice(0, start).split(/\r?\n/).length;
+        findings.push(
+          makeFinding({
+            code: rule.code,
+            severity: rule.severity,
+            title: `${rule.kind} found`,
+            message:
+              `A ${rule.kind} was found in '${relative}' (line ${line}). ` +
+              `Fingerprint: sha256:${fingerprintOf(secret)}. The value is not shown.`,
+            uri: relative,
+            line,
+            fingerprint: `fp:secret:${rule.id}:${relative}:${line}:${fingerprintOf(secret)}`,
+            tags: ["security"],
+          })
+        );
+      }
+    }
+  }
+
+  return findings;
+}
+
+function makeFinding(options: {
+  code: string;
+  severity: Severity;
+  title: string;
+  message: string;
+  uri: string;
+  line?: number;
+  fingerprint: string;
+  tags?: Diagnostic["tags"];
+}): Diagnostic {
+  return {
+    id: `sec-${options.fingerprint}`,
+    code: options.code,
+    severity: options.severity,
+    impact: options.severity === "error" ? "blocking" : "advisory",
+    recovery: "needs-user-action",
+    title: options.title,
+    message: options.message,
+    origin: "nova-security",
+    phase: "security-scan",
+    fingerprint: options.fingerprint,
+    primary: { uri: options.uri, start: 0, end: 0 },
+    tags: options.tags,
+    projectRevision: 0,
+  };
+}
+
+/** Every package.json of the workspace (the root and its packages). */
+export function collectPackageManifests(projectDir: string): Array<{ path: string; json: any }> {
+  const root = path.resolve(projectDir);
+  const found: Array<{ path: string; json: any }> = [];
+
+  const readManifest = (file: string): void => {
+    try {
+      const json = JSON.parse(fs.readFileSync(file, "utf-8"));
+      found.push({ path: path.relative(root, file).split(path.sep).join("/"), json });
+    } catch {
+      // A malformed manifest is a project error, not a security finding.
+    }
+  };
+
+  const rootManifest = path.join(root, "package.json");
+  if (fs.existsSync(rootManifest)) readManifest(rootManifest);
+
+  const packagesDir = path.join(root, "packages");
+  if (fs.existsSync(packagesDir)) {
+    for (const entry of fs.readdirSync(packagesDir, { withFileTypes: true })) {
+      if (!entry.isDirectory()) continue;
+      const manifest = path.join(packagesDir, entry.name, "package.json");
+      if (fs.existsSync(manifest)) readManifest(manifest);
+    }
+  }
+
+  return found;
+}
+
+/** A dependency spec that is not an exact registry version. */
+function isUnpinned(spec: string): boolean {
+  if (spec.startsWith("workspace:")) return false;
+  if (spec.startsWith("link:") || spec.startsWith("file:")) return false;
+  if (spec === "*" || spec === "latest" || spec === "") return true;
+  // An exact version is `1.2.3` (optionally with a build suffix).
+  return !/^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/.test(spec);
+}
+
+/** The install scripts of a dependency, read from its installed manifest. */
+function installScriptsOf(projectDir: string, dependency: string): string[] {
+  const manifest = path.join(path.resolve(projectDir), "node_modules", dependency, "package.json");
+  if (!fs.existsSync(manifest)) return [];
+  try {
+    const json = JSON.parse(fs.readFileSync(manifest, "utf-8"));
+    const scripts = json.scripts ?? {};
+    return ["preinstall", "install", "postinstall"].filter((name) =>
+      typeof scripts[name] === "string"
+    );
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Check the dependencies of the project: unpinned versions, install scripts
+ * and lockfile entries without an integrity hash.
+ */
+export function scanDependencies(projectDir: string): Diagnostic[] {
+  const root = path.resolve(projectDir);
+  const findings: Diagnostic[] = [];
+
+  for (const manifest of collectPackageManifests(root)) {
+    const dependencies: Array<[string, string]> = [];
+    for (const field of [
+      "dependencies",
+      "devDependencies",
+      "optionalDependencies",
+      "peerDependencies",
+    ]) {
+      const block = manifest.json?.[field];
+      if (!block || typeof block !== "object") continue;
+      for (const [name, spec] of Object.entries(block)) {
+        if (typeof spec === "string") dependencies.push([name, spec]);
+      }
+    }
+
+    for (const [name, spec] of dependencies) {
+      if (isUnpinned(spec)) {
+        findings.push(
+          makeFinding({
+            code: DiagnosticCodes.DEP_UNPINNED_DEPENDENCY,
+            severity: "warning",
+            title: "Dependency is not pinned",
+            message:
+              `'${name}' is declared as '${spec}' in '${manifest.path}'. ` +
+              `The installed code is therefore not determined by the manifest alone.`,
+            uri: manifest.path,
+            fingerprint: `fp:dep-unpinned:${manifest.path}:${name}`,
+            tags: ["security"],
+          })
+        );
+      }
+
+      const scripts = installScriptsOf(path.dirname(path.join(root, manifest.path)), name);
+      if (scripts.length > 0) {
+        findings.push(
+          makeFinding({
+            code: DiagnosticCodes.DEP_INSTALL_SCRIPT,
+            severity: "warning",
+            title: "Dependency runs an install script",
+            message:
+              `'${name}' declares the install script(s) ${scripts.join(", ")}, ` +
+              `which run with the developer's privileges during installation.`,
+            uri: manifest.path,
+            fingerprint: `fp:dep-install-script:${manifest.path}:${name}`,
+            tags: ["security"],
+          })
+        );
+      }
+    }
+  }
+
+  findings.push(...scanLockfileIntegrity(root));
+
+  return findings;
+}
+
+/**
+ * Every resolved package of the lockfile must carry an integrity hash,
+ * otherwise a tampered tarball could not be detected.
+ */
+export function scanLockfileIntegrity(projectDir: string): Diagnostic[] {
+  const root = path.resolve(projectDir);
+  const lockfiles = ["pnpm-lock.yaml", "package-lock.json", "yarn.lock"];
+  const findings: Diagnostic[] = [];
+
+  for (const name of lockfiles) {
+    const file = path.join(root, name);
+    if (!fs.existsSync(file)) continue;
+    let content: string;
+    try {
+      content = fs.readFileSync(file, "utf-8");
+    } catch {
+      continue;
+    }
+
+    if (name === "pnpm-lock.yaml") {
+      findings.push(...scanPnpmLockfile(root, content));
+    } else if (name === "package-lock.json") {
+      findings.push(...scanNpmLockfile(root, content));
+    }
+  }
+
+  return findings;
+}
+
+function scanPnpmLockfile(root: string, content: string): Diagnostic[] {
+  const findings: Diagnostic[] = [];
+  const lines = content.split(/\r?\n/);
+  let inPackages = false;
+  let current: string | undefined;
+  let currentResolution = "";
+  let sawResolution = false;
+
+  const flush = (): void => {
+    if (current === undefined) return;
+    // Only an entry with a resolution line is a resolved package. The other
+    // sections of the lockfile (e.g. `snapshots`) list entries too, but they
+    // have no tarball and therefore no integrity hash.
+    if (sawResolution) {
+      // A workspace link or a local directory has no registry tarball and
+      // therefore no integrity hash - that is not a finding.
+      const isLink =
+        currentResolution.includes("link:") || currentResolution.includes("directory:");
+      if (!isLink && !currentResolution.includes("integrity:")) {
+        findings.push(
+          makeFinding({
+            code: DiagnosticCodes.DEP_MISSING_INTEGRITY,
+            severity: "error",
+            title: "Lockfile entry without an integrity hash",
+            message:
+              `'${current}' is resolved in 'pnpm-lock.yaml' without an integrity hash, ` +
+              `so a tampered tarball could not be detected.`,
+            uri: "pnpm-lock.yaml",
+            fingerprint: `fp:dep-integrity:pnpm:${current}`,
+            tags: ["security"],
+          })
+        );
+      }
+    }
+    current = undefined;
+    currentResolution = "";
+    sawResolution = false;
+  };
+
+  for (const line of lines) {
+    if (/^[a-zA-Z]/.test(line)) {
+      // A top-level key ends the previous section.
+      flush();
+      inPackages = line.startsWith("packages:");
+      continue;
+    }
+    if (!inPackages) continue;
+
+    const entry = line.match(/^ {2}'?(.+?)'?:\s*$/);
+    if (entry) {
+      flush();
+      current = entry[1];
+      continue;
+    }
+    const resolution = line.match(/^ {4}resolution:\s*(.+)$/);
+    if (resolution && current !== undefined) {
+      currentResolution = resolution[1];
+      sawResolution = true;
+    }
+  }
+  flush();
+
+  return findings;
+}
+
+function scanNpmLockfile(root: string, content: string): Diagnostic[] {
+  const findings: Diagnostic[] = [];
+  let lock: any;
+  try {
+    lock = JSON.parse(content);
+  } catch {
+    return findings;
+  }
+  const packages = lock?.packages;
+  if (!packages || typeof packages !== "object") return findings;
+  for (const [location, entry] of Object.entries<any>(packages)) {
+    if (!entry || typeof entry !== "object") continue;
+    if (location === "") continue; // the root project
+    if (entry.link === true) continue; // a workspace link
+    if (typeof entry.integrity === "string") continue;
+    findings.push(
+      makeFinding({
+        code: DiagnosticCodes.DEP_MISSING_INTEGRITY,
+        severity: "error",
+        title: "Lockfile entry without an integrity hash",
+        message:
+          `'${location}' is resolved in 'package-lock.json' without an integrity hash, ` +
+          `so a tampered tarball could not be detected.`,
+        uri: "package-lock.json",
+        fingerprint: `fp:dep-integrity:npm:${location}`,
+        tags: ["security"],
+      })
+    );
+  }
+  return findings;
+}
+
+/**
+ * Run the dependency audit of the package manager (needs the network).
+ *
+ * The audit is advisory: when it cannot run, the scan reports that it was
+ * skipped instead of pretending the dependencies are fine.
+ */
+export function scanDependencyAudit(projectDir: string): {
+  findings: Diagnostic[];
+  skipped?: string;
+} {  const root = path.resolve(projectDir);
+  const findings: Diagnostic[] = [];
+
+  let raw: string;
+  try {
+    raw = execFileSync("pnpm", ["audit", "--json"], {
+      cwd: root,
+      encoding: "utf-8",
+      stdio: ["ignore", "pipe", "ignore"],
+      timeout: 120000,
+    });
+  } catch (err: any) {
+    const stderr = String(err?.stderr ?? "").trim();
+    // A non-zero exit with a JSON body is how pnpm reports advisories.
+    if (!err?.stdout) {
+      return { findings, skipped: stderr ? stderr.split(/\r?\n/)[0] : "the audit could not run" };
+    }
+    raw = String(err.stdout);
+  }
+
+  let report: any;
+  try {
+    report = JSON.parse(raw);
+  } catch {
+    return { findings, skipped: "the audit output could not be parsed" };
+  }
+
+  const advisories = report?.advisories;
+  if (advisories && typeof advisories === "object") {
+    for (const [id, advisory] of Object.entries<any>(advisories)) {
+      const module = advisory?.module_name ?? "a dependency";
+      const severity = advisory?.severity === "critical" || advisory?.severity === "high" ? "error" : "warning";
+      findings.push(
+        makeFinding({
+          code: DiagnosticCodes.DEP_ADVISORY,
+          severity: severity as Severity,
+          title: "Dependency advisory",
+          message:
+            `'${module}' is affected by advisory ${id} (${advisory?.severity ?? "unknown"} severity). ` +
+            `The advisory text is not logged.`,
+          uri: "package.json",
+          fingerprint: `fp:dep-advisory:${id}:${module}`,
+          tags: ["security"],
+        })
+      );
+    }
+    return { findings };
+  }
+
+  const vulnerabilities = report?.metadata?.vulnerabilities;
+  if (vulnerabilities && typeof vulnerabilities === "object") {
+    const total = Object.values<any>(vulnerabilities).reduce((sum, n) => sum + (Number(n) || 0), 0);
+    if (total > 0) {
+      findings.push(
+        makeFinding({
+          code: DiagnosticCodes.DEP_ADVISORY,
+          severity: "error",
+          title: "Dependency advisories",
+          message: `The dependency audit reported ${total} advisory finding(s).`,
+          uri: "package.json",
+          fingerprint: `fp:dep-advisory:total:${total}`,
+          tags: ["security"],
+        })
+      );
+    }
+    return { findings };
+  }
+
+  return { findings, skipped: "the audit reported no advisories in an unknown format" };
+}
+
+export interface SecurityScanOptions {
+  /** Run only the secret scan. */
+  secrets?: boolean;
+  /** Run only the dependency scan. */
+  dependencies?: boolean;
+  /** Also run the package manager's audit (needs the network). */
+  audit?: boolean;
+}
+
+export interface SecurityScanResult {
+  /** The findings that are still reported (after the suppressions). */
+  findings: Diagnostic[];
+  /** Every finding the scan produced, before the suppressions. */
+  rawFindings: Diagnostic[];
+  /** Codes that were silenced by a documented suppression. */
+  suppressed: string[];
+  /** Codes whose suppression was rejected (kept, and reported). */
+  rejected: string[];
+  /** Codes whose suppression has expired. */
+  expired: string[];
+  /** Problems with the suppression config. */
+  problems: string[];
+  /** How many files were scanned for secrets. */
+  scannedFiles: number;
+  /** Set when the dependency audit could not run. */
+  auditSkipped?: string;
+}
+
+/**
+ * Run the security scan of a directory.
+ *
+ * The findings pass through the `nova.toml` suppressions, so a finding can be
+ * accepted - but only with a documented reason (DEP-2).
+ */
+export function runSecurityScan(
+  projectDir: string,
+  options: SecurityScanOptions = {}
+): SecurityScanResult {
+  const root = path.resolve(projectDir);
+  const runSecrets = options.secrets === true || options.dependencies !== true;
+  const runDependencies = options.dependencies === true || options.secrets !== true;
+
+  const rawFindings: Diagnostic[] = [];
+  let scannedFiles = 0;
+  let auditSkipped: string | undefined;
+
+  if (runSecrets) {
+    const files = collectScannableFiles(root);
+    scannedFiles = files.length;
+    rawFindings.push(...scanSecrets(root));
+  }
+
+  if (runDependencies) {
+    rawFindings.push(...scanDependencies(root));
+    if (options.audit === true) {
+      const audit = scanDependencyAudit(root);
+      rawFindings.push(...audit.findings);
+      auditSkipped = audit.skipped;
+    }
+  }
+
+  const suppressionConfig = loadSuppressions(root);
+  const suppressionResult = applySuppressions(rawFindings, suppressionConfig, {
+    catalogCodes: new Set(listDiagnosticCodes().map((info) => info.code)),
+  });
+
+  return {
+    findings: suppressionResult.diagnostics,
+    rawFindings,
+    suppressed: [...new Set(suppressionResult.silenced)],
+    rejected: [...new Set(suppressionResult.rejected)],
+    expired: [...new Set(suppressionResult.expired)],
+    problems: [...suppressionConfig.problems, ...suppressionConfig.unknownCodes.map((code) => `Unknown code in nova.toml: ${code}`)],
+    scannedFiles,
+    auditSkipped,
+  };
+}

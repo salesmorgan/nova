@@ -1,0 +1,65 @@
+# Repository-level disposition of the security and dependency findings
+# (GAP-SEC-03, DEP-2).
+#
+# `nova security` reports the credentials it finds and the dependency risks of
+# this repository. The findings below are accepted, with the reason, because
+# the policy requires exactly that: a finding may only be accepted when the
+# reason is documented, and it may never be silently ignored (a blanket
+# `"off"` is rejected by the scanner).
+#
+# This file sits at the repository root because the Nova toolchain is not a
+# Nova *project* - it is the record of the accepted findings of this
+# repository. The acceptances expire, so they are reviewed again.
+
+# --- The test fixtures of the secret scanner ---------------------------------
+# The scanner needs a credential of every shape it looks for. The values below
+# are the well-known placeholder examples of their providers (the AWS
+# documentation example key, a token of the right shape but with no account),
+# they grant access to nothing, and they exist only so the scanner has
+# something to find.
+
+[[suppressions]]
+code = "NOVA-SEC-1001"
+path = "tests/security_scan.test.ts"
+reason = "Fixture for the secret scanner: a placeholder token of the right shape that belongs to no account."
+expires = "2027-01-31"
+
+[[suppressions]]
+code = "NOVA-SEC-1002"
+path = "tests/security_scan.test.ts"
+reason = "Fixture for the secret scanner: the PEM header of a private key without any key material."
+expires = "2027-01-31"
+
+[[suppressions]]
+code = "NOVA-SEC-1003"
+path = "tests/security_scan.test.ts"
+reason = "Fixture for the secret scanner: an example connection string with a placeholder password."
+expires = "2027-01-31"
+
+[[suppressions]]
+code = "NOVA-SEC-1004"
+path = "tests/security_scan.test.ts"
+reason = "Fixture for the secret scanner: a placeholder value in a credential-shaped variable."
+expires = "2027-01-31"
+
+# --- The examples of the handling policy -------------------------------------
+
+[[suppressions]]
+code = "NOVA-SEC-1003"
+path = "docs/security/dependency-and-secret-policy.md"
+reason = "The policy document shows the shape of a finding; the URL is the documentation example."
+expires = "2027-01-31"
+
+# --- The dependencies ---------------------------------------------------------
+
+[[suppressions]]
+code = "NOVA-DEP-1001"
+path = "package.json"
+reason = "The workspace installs the exact versions recorded in pnpm-lock.yaml, which is committed; the manifest ranges state the supported range and the lockfile is what is installed."
+expires = "2027-01-31"
+
+[[suppressions]]
+code = "NOVA-DEP-1002"
+path = "packages/media/package.json"
+reason = "sharp 0.33 uses its install script to verify the prebuilt binaries it ships as platform-specific optional dependencies. It is a direct, version-pinned dependency of @nova/media and its script only checks the installation."
+expires = "2027-01-31"

@@ -161,6 +161,18 @@ export const DiagnosticCodes = {
   EXT_PERMISSION_DENIED: "NOVA-EXT-8002",
   EXT_INCOMPATIBLE_API: "NOVA-EXT-8003",
 
+  // Security & secrets (1xxx of the SEC area)
+  SEC_SECRET_FOUND: "NOVA-SEC-1001",
+  SEC_PRIVATE_KEY_FOUND: "NOVA-SEC-1002",
+  SEC_CREDENTIAL_IN_URL: "NOVA-SEC-1003",
+  SEC_WEAK_SECRET_ASSIGNMENT: "NOVA-SEC-1004",
+
+  // Dependencies & supply chain (1xxx of the DEP area)
+  DEP_UNPINNED_DEPENDENCY: "NOVA-DEP-1001",
+  DEP_INSTALL_SCRIPT: "NOVA-DEP-1002",
+  DEP_MISSING_INTEGRITY: "NOVA-DEP-1003",
+  DEP_ADVISORY: "NOVA-DEP-1004",
+
   // Performance (9xxx)
   PERF_BUDGET_EXCEEDED: "NOVA-PERF-9001",
   PERF_EXPENSIVE_ANIMATION: "NOVA-PERF-9002",
@@ -626,6 +638,105 @@ export const DIAGNOSTIC_CATALOG: readonly DiagnosticCodeInfo[] = Object.freeze([
     summary: "A plugin targets an API version that is not available.",
     remedy: "Update the plugin or install a compatible API version; required and available versions are shown.",
     recovery: "continue",
+  },
+
+  // Security and secrets
+  {
+    code: DiagnosticCodes.SEC_SECRET_FOUND,
+    area: "SEC",
+    areaName: "Security and secrets",
+    defaultSeverity: "error",
+    title: "Secret found in the working tree",
+    summary:
+      "A credential-shaped value (an access key, a token) was found in a tracked file. The value itself is never printed or logged.",
+    remedy:
+      "Remove the credential from the file, rotate it with its provider, and store it in an environment variable or an OS credential store instead.",
+    recovery: "needs-user-action",
+  },
+  {
+    code: DiagnosticCodes.SEC_PRIVATE_KEY_FOUND,
+    area: "SEC",
+    areaName: "Security and secrets",
+    defaultSeverity: "error",
+    title: "Private key found in the working tree",
+    summary:
+      "A PEM private key block was found in a tracked file. The key material is never printed or logged.",
+    remedy:
+      "Delete the key from the file, revoke and replace the key pair, and keep private keys outside the repository.",
+    recovery: "needs-user-action",
+  },
+  {
+    code: DiagnosticCodes.SEC_CREDENTIAL_IN_URL,
+    area: "SEC",
+    areaName: "Security and secrets",
+    defaultSeverity: "error",
+    title: "Credential embedded in a URL",
+    summary:
+      "A connection string carries a username and a password. The credentials are never printed or logged.",
+    remedy:
+      "Move the credentials into environment variables and reference them from the URL at runtime.",
+    recovery: "needs-user-action",
+  },
+  {
+    code: DiagnosticCodes.SEC_WEAK_SECRET_ASSIGNMENT,
+    area: "SEC",
+    areaName: "Security and secrets",
+    defaultSeverity: "warning",
+    title: "Possible secret in an assignment",
+    summary:
+      "A variable whose name looks like a credential holds a literal value. This rule has false positives, so the value is only reported as a fingerprint.",
+    remedy:
+      "If it is a real credential, move it to an environment variable and rotate it. Otherwise suppress the finding with a documented reason.",
+    recovery: "needs-user-action",
+  },
+
+  // Dependencies and supply chain
+  {
+    code: DiagnosticCodes.DEP_UNPINNED_DEPENDENCY,
+    area: "DEP",
+    areaName: "Dependencies and supply chain",
+    defaultSeverity: "warning",
+    title: "Dependency is not pinned to a registry version",
+    summary:
+      "A dependency is declared with a range, a wildcard or a non-registry source, so the installed code is not reproducible from the manifest alone.",
+    remedy:
+      "Pin the dependency to an exact registry version, or accept the finding with a documented reason in nova.toml.",
+    recovery: "continue",
+  },
+  {
+    code: DiagnosticCodes.DEP_INSTALL_SCRIPT,
+    area: "DEP",
+    areaName: "Dependencies and supply chain",
+    defaultSeverity: "warning",
+    title: "Dependency runs an install script",
+    summary:
+      "A dependency declares a preinstall/install/postinstall script, which executes with the privileges of the developer during installation.",
+    remedy:
+      "Confirm the dependency is trusted, or accept the finding with a documented reason in nova.toml.",
+    recovery: "continue",
+  },
+  {
+    code: DiagnosticCodes.DEP_MISSING_INTEGRITY,
+    area: "DEP",
+    areaName: "Dependencies and supply chain",
+    defaultSeverity: "error",
+    title: "Lockfile entry without an integrity hash",
+    summary:
+      "A resolved package in the lockfile has no integrity hash, so a tampered tarball could not be detected.",
+    remedy: "Reinstall the dependency so the lockfile is written with the integrity hash, and commit the lockfile.",
+    recovery: "needs-user-action",
+  },
+  {
+    code: DiagnosticCodes.DEP_ADVISORY,
+    area: "DEP",
+    areaName: "Dependencies and supply chain",
+    defaultSeverity: "error",
+    title: "Dependency advisory",
+    summary:
+      "The dependency audit reported a known vulnerability for a package of this project. The affected versions are named, the advisory text is not logged.",
+    remedy:
+      "Upgrade the affected dependency, or accept the advisory with a documented reason and an expiry date in nova.toml.",
+    recovery: "needs-user-action",
   },
 
   // Performance and quality (9xxx)

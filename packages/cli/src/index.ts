@@ -45,6 +45,8 @@ import type {
   Severity,
   SourceLocation,
 } from "@nova/diagnostics";
+import { runSecurityScan } from "./security.js";
+import type { SecurityScanResult } from "./security.js";
 
 export function initProjectResult(projectDir: string, projectName: string): CommandResult {
   try {
@@ -569,6 +571,143 @@ export interface CommandResult {
   /** Documented exit code: 0 ok, 1 project findings, 2 configuration error, 3 internal failure. */
   exitCode: number;
   ok: boolean;
+}
+
+/**
+ * Build the project. `exitCode` follows the documented policy: 1 when the
+ * project has blocking diagnostics, 3 for an internal failure (e.g. the output
+ * directory cannot be written).
+ */export interface SecurityCommandOptions {
+  /** Only scan for secrets. */
+  secrets?: boolean;
+  /** Only scan the dependencies. */
+  dependencies?: boolean;
+  /** Also run the package manager's audit (needs the network). */
+  audit?: boolean;
+  /**
+   * Fail when the dependency audit could not run. CI uses this: a gate that
+   * did not run must not look like a gate that passed.
+   */
+  requireAudit?: boolean;
+  /** Emit the result as JSON. */
+  json?: boolean;
+  /** Fail (exit 1) when a warning is present. */
+  strict?: boolean;
+  /** Fail (exit 1) when the warnings exceed this number. */
+  maxWarnings?: number;
+}
+
+export interface SecurityCommandResult extends CommandResult {
+  output: string;
+  findings: Diagnostic[];
+}
+
+/**
+ * Scan the working tree for secrets and for dependency risks (GAP-SEC-03).
+ *
+ * `exitCode` follows the documented policy: 1 when a finding is reported, 2
+ * for a configuration error, 3 for an internal failure. The scan never prints
+ * a secret - only the rule, the file, the line and a fingerprint.
+ */
+export function securityProjectResult(
+  projectDir: string,
+  options: SecurityCommandOptions = {}
+): SecurityCommandResult {
+  let scan: SecurityScanResult;
+  try {
+    scan = runSecurityScan(projectDir, {
+      secrets: options.secrets,
+      dependencies: options.dependencies,
+      audit: options.audit,
+    });
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    return {
+      exitCode: 3,
+      ok: false,
+      output: `\n Security scan failed: ${message}\n`,
+      findings: [],
+    };
+  }
+
+  const counts = countDiagnostics(scan.findings);
+  let exitCode = computeExitCode(counts, {
+    strict: options.strict,
+    maxWarnings: options.maxWarnings,
+  });
+
+  if (options.requireAudit === true && scan.auditSkipped !== undefined) {
+    // The gate did not run: that is not the same as the gate passing.
+    return {
+      exitCode: 3,
+      ok: false,
+      output: `\n The dependency audit did not run: ${scan.auditSkipped}\n`,
+      findings: scan.findings,
+    };
+  }
+
+  if (options.json === true) {
+    const output = JSON.stringify(
+      {
+        success: exitCode === 0,
+        scannedFiles: scan.scannedFiles,
+        counts: {
+          errors: counts.errors,
+          warnings: counts.warnings,
+          total: counts.total,
+        },
+        findings: scan.findings.map((finding) => ({
+          code: finding.code,
+          severity: finding.severity,
+          title: finding.title,
+          message: finding.message,
+          file: finding.primary?.uri,
+          fingerprint: finding.fingerprint,
+        })),
+        suppressed: scan.suppressed,
+        rejected: scan.rejected,
+        expired: scan.expired,
+        problems: scan.problems,
+        auditSkipped: scan.auditSkipped,
+      },
+      null,
+      2
+    );
+    return { exitCode, ok: exitCode === 0, output, findings: scan.findings };
+  }
+
+  const lines: string[] = ["", ` Scanning '${path.basename(path.resolve(projectDir))}' for secrets and dependency risks...`];
+  lines.push(` Files scanned: ${scan.scannedFiles}`);
+  if (scan.findings.length === 0) {
+    lines.push(` Findings: 0 errors, 0 findings. Nothing to report.`, "");
+  } else {
+    lines.push(
+      ` Findings: ${counts.errors} error(s), ${counts.warnings} warning(s), ${scan.findings.length} total:`
+    );
+    for (const finding of scan.findings) {
+      lines.push(`   [${finding.severity.toUpperCase()}] ${finding.code}: ${finding.message}`);
+    }
+    lines.push("");
+  }
+  if (scan.suppressed.length > 0) {
+    lines.push(` Accepted in nova.toml (with a reason): ${scan.suppressed.join(", ")}`);
+  }
+  if (scan.rejected.length > 0) {
+    lines.push(` Not accepted (kept): ${scan.rejected.join(", ")}`);
+  }
+  if (scan.expired.length > 0) {
+    lines.push(` Expired acceptances (reported again): ${scan.expired.join(", ")}`);
+  }
+  if (scan.problems.length > 0) {
+    for (const problem of scan.problems) {
+      lines.push(` ${problem}`);
+    }
+  }
+  if (scan.auditSkipped) {
+    lines.push(` Dependency audit skipped: ${scan.auditSkipped}`);
+  }
+
+  return { exitCode, ok: exitCode === 0, output: lines.join("\n"), findings: scan.findings };
 }
 
 /**
@@ -2049,3 +2188,4 @@ export function explainDiagnosticCode(input: string | undefined): ExplainResult 
 }
 
 export * from "./lsp.js";
+export * from "./security.js";
