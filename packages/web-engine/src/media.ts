@@ -183,10 +183,15 @@ export async function generateImageLadder(
 
     for (const format of Object.keys(payload.srcset)) {
       const entries: string[] = [];
+      // Two requested widths can clamp to the same actual width (a small
+      // source is never enlarged); every width is listed and stored once.
+      const seenWidths = new Set<number>();
       for (const [widthKey, bucket] of Object.entries(payload.ladder)) {
         const dataUri = bucket[format];
         if (typeof dataUri !== "string") continue;
         const width = Number(bucket[`${format}@w`] ?? widthKey);
+        if (seenWidths.has(width)) continue;
+        seenWidths.add(width);
         const height = Number(bucket[`${format}@h`] ?? 0);
         const bytes = new Uint8Array(Buffer.from(dataUri.slice(dataUri.indexOf(",") + 1), "base64"));
         // Hash-addressed name: stable across rebuilds, unique per content.

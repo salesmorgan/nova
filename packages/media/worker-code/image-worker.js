@@ -126,10 +126,22 @@ async function handleLadder(jobId, input, params) {
   progress(jobId, 0.1, "Analyzing image metadata");
 
   const ladder = {};
+  // A requested width larger than the source produces an identical copy (sharp
+  // never enlarges), so those widths are skipped instead of emitting a
+  // duplicate entry in every srcset.
+  const sourceWidth = metadata.width || 0;
+  const usableWidths =
+    sourceWidth > 0
+      ? config.widths.filter(function (w) {
+          return w <= sourceWidth;
+        })
+      : config.widths;
+  // A source smaller than every requested width still gets one variant.
+  const ladderWidths = usableWidths.length > 0 ? usableWidths : [config.widths[0]];
   let completed = 0;
-  const total = config.widths.length * config.formats.length;
+  const total = ladderWidths.length * config.formats.length;
 
-  for (const width of config.widths) {
+  for (const width of ladderWidths) {
     ladder[width] = {};
     for (const format of config.formats) {
       completed++;
@@ -172,13 +184,19 @@ async function handleLadder(jobId, input, params) {
 
   const srcset = {};
   for (const format of config.formats) {
-    const entries = config.widths
-      .map(function (w) {
-        const actual = ladder[w][format + "@w"] || w;
-        return ladder[w][format] + " " + actual + "w";
-      })
-      .join(", ");
-    srcset[format] = entries;
+    const seenWidths = {};
+    const entries = [];
+    for (const w of ladderWidths) {
+      const bucket = ladder[w];
+      if (!bucket || !bucket[format]) continue;
+      const actual = bucket[format + "@w"] || w;
+      // Two requested widths can clamp to the same actual width; a srcset
+      // must list every width only once.
+      if (seenWidths[actual]) continue;
+      seenWidths[actual] = true;
+      entries.push(bucket[format] + " " + actual + "w");
+    }
+    srcset[format] = entries.join(", ");
   }
 
   let pictureHtml = "<picture>\n";
@@ -189,7 +207,7 @@ async function handleLadder(jobId, input, params) {
     }
   }
   const fallbackFormat = config.formats.indexOf("jpeg") >= 0 ? "jpeg" : config.formats[0];
-  const fallbackWidth = config.widths[Math.floor(config.widths.length / 2)];
+  const fallbackWidth = ladderWidths[Math.floor(ladderWidths.length / 2)];
   pictureHtml +=
     '  <img src="' +
     ladder[fallbackWidth][fallbackFormat] +

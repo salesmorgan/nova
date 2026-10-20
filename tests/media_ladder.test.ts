@@ -77,6 +77,29 @@ describe("MED-01: image ladder materialization", () => {
     expect(widths).toContain(64); // the 2x variant
   }, 30000);
 
+  it("never enlarges: widths above the source size are dropped, not repeated", async () => {
+    // The source is 64x64, so 128/256/512 would all encode the same image.
+    const ladder = await generateImageLadder({
+      projectDir: dir,
+      sourcePath: "assets/hero.png",
+      widths: [32, 64, 128, 256, 512],
+      formats: ["webp"],
+    });
+
+    // One variant per distinct width - not one per requested width.
+    expect(ladder.variants.length).toBe(2);
+    const widths = ladder.variants.map((v) => v.width).sort((a, b) => a - b);
+    expect(widths).toEqual([32, 64]);
+
+    // The srcset lists every width exactly once.
+    const entries = ladder.srcset["webp"].split(",").map((e) => e.trim());
+    expect(entries.length).toBe(2);
+    expect(new Set(entries).size).toBe(2);
+    expect(ladder.srcset["webp"]).toBe(
+      "assets/images/hero-32w.webp 32w, assets/images/hero-64w.webp 64w"
+    );
+  }, 30000);
+
   it("reuses the same file when the content is identical", async () => {
     const first = await generateImageLadder({
       projectDir: dir,
