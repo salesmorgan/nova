@@ -51,6 +51,9 @@ importers:
       '@nova/web-engine':
         specifier: workspace:*
         version: link:../web-engine
+      chokidar:
+        specifier: ^3.6.0
+        version: 3.6.0
     devDependencies:
       '@types/node':
         specifier: ^22.0.0

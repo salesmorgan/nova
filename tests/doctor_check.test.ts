@@ -166,6 +166,11 @@ describe("watchProject", () => {
     });
     activeWatchers.push(watcher);
 
+    // The watcher arms its watches asynchronously; a change made before it is
+    // ready would fall into its baseline and never be reported.
+    await watcher.ready;
+    await new Promise((r) => setTimeout(r, 0));
+
     expect(watcher.lastResult.exitCode).toBe(0);
 
     fs.writeFileSync(file, 'component App { render { text(content: "oops) } } }', "utf-8");

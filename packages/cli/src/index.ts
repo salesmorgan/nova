@@ -227,22 +227,46 @@ export function checkProject(projectDir: string): boolean {
 export interface ProjectWatcher {
   stop: () => void;
   lastResult: CheckResult;
+  /** Resolves once the watcher finished its initial scan and is really watching. */
+  ready: Promise<void>;
 }
 
+export interface WatchProjectOptions {
+  /** How long to wait after the last change before re-checking. Defaults to 200 ms. */
+  debounceMs?: number;
+}
+
+/** The files that can change the result of a project check. */
+const WATCHED_PROJECT_FILES = ["nova.project.json", "nova.toml"];
+
 /**
- * Re-run `checkProjectResult` whenever a `.nv`/`.json` file changes (debounced).
- * Runs an initial check immediately and invokes `onResult` for every pass.
+ * Re-run `checkProjectResult` whenever a source file, the manifest, the
+ * suppression config or an asset changes (debounced).
+ *
+ * The watcher is built on chokidar, so it descends into the project on every
+ * platform. The previous `fs.watch(..., { recursive: true })` silently did
+ * nothing on Linux, and on Windows it reported every file of `node_modules` -
+ * one install was enough to trigger a re-check storm.
  */
 export function watchProject(
   projectDir: string,
   options: CheckOptions = {},
-  onResult?: (result: CheckResult) => void
+  onResult?: (result: CheckResult) => void,
+  watchOptions: WatchProjectOptions = {}
 ): ProjectWatcher {
+  const chokidar = require("chokidar") as typeof import("chokidar");
+  const debounceMs = watchOptions.debounceMs ?? 200;
+
   let stopped = false;
   let timer: NodeJS.Timeout | undefined;
-  let watcher: fs.FSWatcher | undefined;
+  let watcher: { close: () => void } | undefined;
+  let markReady: () => void = () => {};
+  const ready = new Promise<void>((resolve) => {
+    markReady = resolve;
+  });
   const state: ProjectWatcher = {
     lastResult: { exitCode: 0, output: "", errors: 0, warnings: 0, findings: 0 },
+    ready,
     stop: () => {
       if (stopped) return;
       stopped = true;
@@ -256,6 +280,7 @@ export function watchProject(
         } catch {}
         watcher = undefined;
       }
+      markReady();
     },
   };
 
@@ -265,20 +290,84 @@ export function watchProject(
     if (onResult) onResult(state.lastResult);
   };
 
+  const debouncedRun = () => {
+    if (stopped) return;
+    if (timer) clearTimeout(timer);
+    timer = setTimeout(run, debounceMs);
+  };
+
   run();
 
-  if (fs.existsSync(projectDir)) {
-    try {
-      watcher = fs.watch(projectDir, { recursive: true }, (_eventType, filename) => {
-        if (stopped) return;
-        if (filename && (filename.endsWith(".nv") || filename.endsWith(".json"))) {
-          if (timer) clearTimeout(timer);
-          timer = setTimeout(run, 150);
+  const root = path.resolve(projectDir);
+  // Globs must use POSIX separators: chokidar matches them with micromatch,
+  // which does not understand Windows backslashes.
+  const toPosix = (value: string) => value.split(path.sep).join("/");
+
+  /** Only these changes can change the result of a check. */
+  const isRelevant = (candidate: string): boolean => {
+    const rel = toPosix(path.relative(root, candidate));
+    if (!rel || rel.startsWith("..")) return false;
+    if (WATCHED_PROJECT_FILES.includes(rel)) return true;
+    if (rel.endsWith(".nv")) return true;
+    if (rel.startsWith("assets/")) return true;
+    return false;
+  };
+
+  try {
+    // The project root is watched as a single target: chokidar emits its
+    // `ready` event once per target, so several targets would report being
+    // ready before all of them are armed - and a change made in that window
+    // is missed.
+    const chokidarWatcher = chokidar.watch(root, {
+      ignoreInitial: true,
+      persistent: true,
+      // Wait until the file stopped changing, so a half-written source is
+      // never checked.
+      awaitWriteFinish: { stabilityThreshold: 60, pollInterval: 10 },
+      // The native watcher is used (chokidar falls back to polling when it is
+      // unavailable): a CLI can watch for hours, and polling every watched
+      // file costs far more CPU than the OS events do.
+      atomic: true,
+      ignored: (candidate: string) => {
+        const rel = toPosix(path.relative(root, candidate));
+        if (rel.startsWith("..")) return true;
+        // Never descend into the heavy folders: they change on every install
+        // and would trigger a re-check for nothing.
+        if (
+          rel.split("/").some(
+            (part) =>
+              part === "node_modules" ||
+              part === ".git" ||
+              part === ".nova" ||
+              part === "dist" ||
+              part === "build" ||
+              part === "coverage"
+          )
+        ) {
+          return true;
         }
-      });
-    } catch {
-      // Recursive watching may be unsupported on some platforms; initial result stands.
-    }
+        return false;
+      },
+    });
+
+    const onChange = (candidate: string) => {
+      if (!isRelevant(candidate)) return;
+      debouncedRun();
+    };
+    chokidarWatcher.on("add", onChange);
+    chokidarWatcher.on("change", onChange);
+    chokidarWatcher.on("unlink", onChange);
+    chokidarWatcher.on("addDir", onChange);
+    chokidarWatcher.on("unlinkDir", onChange);
+    chokidarWatcher.on("error", () => {
+      // A watcher error must not take the CLI down; the last result stands.
+    });
+    chokidarWatcher.on("ready", () => markReady());
+
+    watcher = chokidarWatcher;
+  } catch {
+    // Watching is best effort: the initial result stands.
+    markReady();
   }
 
   return state;

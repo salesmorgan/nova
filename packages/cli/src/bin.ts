@@ -140,7 +140,13 @@ switch (command) {
     const options = { strict, quiet, maxWarnings };
 
     if (watch) {
+      let firstPass = true;
       const watcher = watchProject(process.cwd(), options, (result) => {
+        if (!firstPass) {
+          const time = new Date().toLocaleTimeString();
+          process.stdout.write(`\n  -- re-checked ${time} --\n`);
+        }
+        firstPass = false;
         process.stdout.write(result.output);
       });
       const shutdown = () => {
@@ -149,13 +155,19 @@ switch (command) {
       };
       process.once("SIGINT", shutdown);
       process.once("SIGTERM", shutdown);
-      process.stdout.write(" Watching for changes (press Ctrl+C to stop)...\n");
+      // The message is only printed once the watcher is really watching: a
+      // change made before the initial scan finished would be missed.
+      watcher.ready.then(() => {
+        process.stdout.write(" Watching for changes (press Ctrl+C to stop)...\n");
+      });
     } else {
       const result = checkProjectResult(process.cwd(), options);
       process.stdout.write(result.output);
       process.exit(result.exitCode);
-      break;
     }
+    // The break has to be outside the branch: inside it, the watch mode fell
+    // through into the next command (`nova media --watch`).
+    break;
   }
   case "media": {
     const rest = args.slice(1);
