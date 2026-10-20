@@ -1,0 +1,113 @@
+{
+  "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
+  "name": "Nova",
+  "scopeName": "source.nova",
+  "patterns": [
+    { "include": "#comments" },
+    { "include": "#strings" },
+    { "include": "#component-declaration" },
+    { "include": "#page-declaration" },
+    { "include": "#state-declaration" },
+    { "include": "#keywords" },
+    { "include": "#element" },
+    { "include": "#attribute" },
+    { "include": "#numbers" }
+  ],
+  "repository": {
+    "comments": {
+      "patterns": [
+        {
+          "name": "comment.line.double-slash.nova",
+          "match": "//.*$"
+        }
+      ]
+    },
+    "component-declaration": {
+      "match": "\\b(component)\\s+([A-Za-z_][A-Za-z0-9_]*)",
+      "captures": {
+        "1": { "name": "keyword.control.nova" },
+        "2": { "name": "entity.name.class.nova" }
+      }
+    },
+    "page-declaration": {
+      "name": "keyword.control.nova",
+      "match": "\\bpage\\b"
+    },
+    "state-declaration": {
+      "match": "\\b(state)\\s+([a-zA-Z_][a-zA-Z0-9_]*)",
+      "captures": {
+        "1": { "name": "keyword.declaration.state.nova" },
+        "2": { "name": "variable.other.readwrite.nova" }
+      }
+    },
+    "keywords": {
+      "patterns": [
+        {
+          "name": "keyword.control.nova",
+          "match": "\\b(render|style|if|else|for|in)\\b"
+        },
+        {
+          "name": "constant.language.boolean.nova",
+          "match": "\\b(true|false)\\b"
+        }
+      ]
+    },
+    "element": {
+      "patterns": [
+        {
+          "name": "entity.name.tag.nova",
+          "match": "\\b(view|container|card|grid|section|nav|header|footer|main|aside|article|text|heading|link|button|label|input|textarea|select|option|form|list|item|image|video|audio|svg|table|row|cell)\\b"
+        },
+        {
+          "name": "entity.name.tag.component.nova",
+          "match": "\\b[A-Z][A-Za-z0-9_]*\\b"
+        }
+      ]
+    },
+    "attribute": {
+      "match": "\\b([a-zA-Z_][a-zA-Z0-9_]*)\\s*(?=:)",
+      "captures": {
+        "1": { "name": "entity.other.attribute-name.nova" }
+      }
+    },
+    "strings": {
+      "patterns": [
+        {
+          "name": "string.quoted.double.nova",
+          "begin": "\"",
+          "end": "\"",
+          "patterns": [
+            { "include": "#interpolation" },
+            { "name": "constant.character.escape.nova", "match": "\\\\." }
+          ]
+        },
+        {
+          "name": "string.quoted.single.nova",
+          "begin": "'",
+          "end": "'",
+          "patterns": [
+            { "include": "#interpolation" },
+            { "name": "constant.character.escape.nova", "match": "\\\\." }
+          ]
+        }
+      ]
+    },
+    "interpolation": {
+      "begin": "\\{",
+      "beginCaptures": {
+        "0": { "name": "punctuation.section.embedded.begin.nova" }
+      },
+      "end": "\\}",
+      "endCaptures": {
+        "0": { "name": "punctuation.section.embedded.end.nova" }
+      },
+      "patterns": [
+        { "name": "variable.other.readwrite.nova", "match": "[a-zA-Z_][a-zA-Z0-9_.]*" }
+      ]
+    },
+    "numbers": {
+      "name": "constant.numeric.nova",
+      "match": "\\b-?\\d+(\\.\\d+)?\\b"
+    }
+  }
+}

@@ -1,0 +1,101 @@
+{
+  "name": "nova-tools",
+  "displayName": "Nova Language & Theme Support",
+  "description": "Syntax highlighting, file icons, and live diagnostics (LSP) for the Nova Web Engine (.nv)",
+  "version": "1.0.0",
+  "publisher": "nova",
+  "engines": {
+    "vscode": "^1.75.0"
+  },
+  "main": "./out/extension.js",
+  "extensionKind": ["workspace"],
+  "activationEvents": ["onLanguage:nova"],
+  "categories": [
+    "Programming Languages",
+    "Themes"
+  ],
+  "icon": "icons/nova.png",
+  "scripts": {
+    "build": "tsc -p tsconfig.json"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "typescript": "^5.8.0"
+  },
+  "contributes": {
+    "configuration": {
+      "title": "Nova",
+      "properties": {
+        "nova.lsp.enabled": {
+          "type": "boolean",
+          "default": true,
+          "description": "Enable the Nova language server (diagnostics, quick fixes, hover, completion)."
+        },
+        "nova.lsp.command": {
+          "type": "string",
+          "default": "nova",
+          "description": "Command used to launch the Nova language server."
+        },
+        "nova.lsp.args": {
+          "type": "array",
+          "items": { "type": "string" },
+          "default": ["lsp"],
+          "description": "Arguments passed to the Nova language server command."
+        },
+        "nova.dev.port": {
+          "type": "number",
+          "default": 3000,
+          "description": "Port used by the Nova dev server (nova dev)."
+        },
+        "nova.dev.command": {
+          "type": "string",
+          "default": "nova",
+          "description": "Command used to start the Nova dev server (nova dev)."
+        },
+        "nova.studio.url": {
+          "type": "string",
+          "default": "",
+          "description": "Full URL of the Nova Studio. When empty, http://localhost:<nova.dev.port>/__nova_studio is used."
+        }
+      }
+    },
+    "commands": [
+      {
+        "command": "nova.openStudio",
+        "title": "Nova: Open Studio",
+        "category": "Nova"
+      },
+      {
+        "command": "nova.startDevServer",
+        "title": "Nova: Start Dev Server",
+        "category": "Nova"
+      }
+    ],
+    "languages": [
+      {
+        "id": "nova",
+        "aliases": ["Nova", "nova"],
+        "extensions": [".nv"],
+        "configuration": "./language-configuration.json",
+        "icon": {
+          "light": "./icons/nova.png",
+          "dark": "./icons/nova.png"
+        }
+      }
+    ],
+    "grammars": [
+      {
+        "language": "nova",
+        "scopeName": "source.nova",
+        "path": "./syntaxes/nova.tmLanguage.json"
+      }
+    ],
+    "iconThemes": [
+      {
+        "id": "nova-icon-theme",
+        "label": "Nova File Icons",
+        "path": "./nova-icons.json"
+      }
+    ]
+  }
+}
