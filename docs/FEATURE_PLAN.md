@@ -80,7 +80,7 @@ not direction**.
 
 ## 3. Not started
 
-### 3.1 `GAP-RT-01` — Worker isolation + job scheduler — **in progress (Phase A done)**
+### 3.1 `GAP-RT-01` — Worker isolation + job scheduler — **DONE** (Phases A–C + the shared media engine)
 - **Build:** a **`worker_threads`** pool (`child_process` only where a native binary is required, e.g. FFmpeg) with bounded concurrency from `BoundedTaskQueue`, `CancellationToken` to kill stale jobs on keystroke, and progress messages. Parse/compile/media move off the UI thread.
 - **Use:** invisible — typing stays at 60 FPS while a large project re-parses or an image batch processes; a status bar shows job progress and a cancel action.
 - **Plugs in:** `worker_threads`, `@nova/core` queues, `Comlink`-style RPC, the existing pipeline.
@@ -88,6 +88,19 @@ not direction**.
 - **Phase B (done):** Nova analysis moved off the server thread — `analyzeDocument` (single pure parse+diagnostics core in `@nova/web-engine`), `analysis.worker.ts` (worker entry speaking the `WorkerPool` protocol), and `AnalysisScheduler` (auto-spawns one analysis worker when the compiled `dist/analysis.worker.js` ships next to the module; transparent inline fallback on any worker-infrastructure failure, bounded queue, 10 s per-job timeout, 15 s idle reaper). DevServer exposes `POST /__nova_api/analyze` (`{ text }` → diagnostics/component name/parseMs/`mode`, 400 on non-string, 413 over 2 MB) and augments `/__nova_api/status` with `analysis` stats (`mode`, queue/worker/completed/lastParseMs); the server disposes the pool on stop. Studio source editor performs debounced (300 ms) live analysis against `/analyze` and reuses the existing diagnostics badge. Unit tests use inline/broken-worker-script matrices; the real worker path is exercised from compiled `dist` (`tests/rt01_phase_b.test.ts`, 8 tests; skipped where dist is absent).
 - **Phase C (done — the project pipeline off the main thread):** measured first: for a 60-component project the *render* is 0.1 ms while parse+graph+compile is ~65 ms, so the whole pipeline was moved, not just the render. `src/pipeline.worker.ts` is a **child-process** entry (newline-delimited JSON over stdin/stdout) that requires the *same compiled `@nova/web-engine` module* the server uses — one implementation, no copied pipeline — and returns a JSON projection (html, diagnostics, entryRoot, component roots, entryState). `PipelineScheduler` owns a long-lived worker: one job at a time; a newer revision supersedes the running job (kill + abandon, older callers answered by the newer job — the same coalescing contract as `ProjectPipeline.executeAsync`); explicit cancellation rejects pending callers; any worker failure falls back to an in-process run, so correctness never depends on the worker existing. The DevServer preview path runs through it (a superseded/cancelled job serves the last good preview with a warning rather than failing), `GET /__nova_api/jobs` and `/__nova_api/status` expose pipeline stats (mode, running/queued, completed/failed/cancelled, lastMs, worker RSS), and the Studio status bar gained a pipeline badge (idle / compiling / queued). Because the worker is a separate process, its caches sit outside the 100 MB DevServer core budget — and its RSS is reported separately by the benchmark rather than hidden (core 73.23 MB + worker 59 MB). Tests: `tests/rt01_phase_c.test.ts` (9). **Phase C (complete):** the last blocking hot path - the asset index (measured 368 ms for 300 assets, re-hashed on every /__nova_api/assets request) - now runs in an AssetIndexScheduler worker and is served **stale-while-revalidate** (stale/
 efreshing flags in the response; the cache is invalidated on import/remove). The memory governor (RT-02) is done too.
+- **Phase D (done — one media engine, one governor):** every media operation
+  used to build its **own** engine, so each one had its own concurrency budget
+  and its own (empty) cache: two simultaneous operations meant twice the
+  budget, and an identical job was never served from the cache. There is now
+  **one** engine for the server: a `RoutedBackend` sends the image jobs to the
+  worker thread and the video jobs to the FFmpeg child process, but they share
+  the engine's single governor (one concurrency + memory budget) and one
+  content-hash cache — exactly the "one governor" rule of the media design.
+  The backends are created lazily, so a missing native codec only affects the
+  image jobs. The DevServer creates the engine on the first media job, hands
+  it to every media call, reports its stats on `/__nova_api/status`, drops its
+  cache when the memory governor asks for it, and releases it (worker +
+  processes) when the server stops.
 
 ### 3.2 `GAP-RT-02` — Graceful degradation
 - **Build:** a memory governor sampling RSS / `os.freemem()` that, at thresholds, evicts caches (via `BoundedLRUCache` hooks), drops to one worker, pauses indexing, and suspends inactive preview tabs — never touching source files.

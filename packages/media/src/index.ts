@@ -149,6 +149,62 @@ export interface JobBackend {
   close(): Promise<void>;
 }
 
+/** One route of a {@link RoutedBackend}. */
+export interface MediaBackendRoute {
+  /** Decides whether this route handles a job kind. */
+  match: (kind: string) => boolean;
+  /**
+   * Creates the backend. It is called on the first matching job, so a route
+   * whose dependency is missing never breaks the other routes (a project
+   * without `sharp` can still transcode a video).
+   */
+  create: () => JobBackend;
+}
+
+/**
+ * A backend that routes each job to the backend that can run it.
+ *
+ * The image jobs need a worker thread (a native addon) and the video jobs
+ * need a child process (FFmpeg). Both belong to **one** engine, so they share
+ * one governor - one concurrency and memory budget - and one content-hash
+ * cache, exactly as the media design requires.
+ */
+export class RoutedBackend implements JobBackend {
+  public readonly name = "routed";
+  private readonly backends = new Map<MediaBackendRoute, JobBackend>();
+
+  constructor(private readonly routes: readonly MediaBackendRoute[]) {}
+
+  get maxConcurrency(): number {
+    let max = 1;
+    for (const backend of this.backends.values()) {
+      max = Math.max(max, backend.maxConcurrency);
+    }
+    return max;
+  }
+
+  async run(job: MediaJob): Promise<MediaOutput> {
+    const route = this.routes.find((candidate) => candidate.match(job.kind));
+    if (!route) {
+      throw new Error(`No backend can run the media kind '${job.kind}'.`);
+    }
+    let backend = this.backends.get(route);
+    if (!backend) {
+      backend = route.create();
+      this.backends.set(route, backend);
+    }
+    return backend.run(job);
+  }
+
+  async close(): Promise<void> {
+    const backends = [...this.backends.values()];
+    this.backends.clear();
+    for (const backend of backends) {
+      await backend.close();
+    }
+  }
+}
+
 export interface MediaEngineOptions {
   backend: JobBackend;
   /** Cache entry cap. Defaults to 256. */
@@ -432,6 +488,18 @@ export class MediaEngine {
     };
   }
 
+  /**
+   * Drop the cached results and return how many bytes were released.
+   *
+   * The memory governor calls this under pressure: the cache holds the
+   * encoded results of every media job, and they can be reproduced.
+   */
+  clearCache(): number {
+    const released = this.cache.bytes;
+    this.cache.clear();
+    return released;
+  }
+
   /** Run a media job, served from cache when an identical job already succeeded. */
   async run(job: MediaJob): Promise<MediaOutput> {
     if (this.closed) throw new Error("MediaEngine is closed.");
@@ -458,10 +526,6 @@ export class MediaEngine {
     } finally {
       this.governor.release(bytes);
     }
-  }
-
-  clearCache(): void {
-    this.cache.clear();
   }
 
   async close(): Promise<void> {
@@ -662,6 +726,56 @@ export function createFfmpegEngine(options: FfmpegEngineOptions = {}): MediaEngi
   });
 }
 
+/**
+ * The engine Nova actually uses: **one** engine for every media job.
+ *
+ * The image jobs run in a worker thread and the video jobs in a child
+ * process, but they share one governor - one concurrency and memory budget -
+ * and one content-hash cache, so Nova never runs N encodes *and* M workers at
+ * once (the media design's "one governor" rule).
+ *
+ * Both backends are created lazily, so a missing native codec only affects
+ * the image jobs: the video path keeps working.
+ */
+export function createMediaEngine(options: {
+  /** FFmpeg executable. Defaults to `"ffmpeg"` (resolved from `PATH`). */
+  ffmpegPath?: string;
+  /** Per-process timeout in ms; `0` disables. */
+  timeoutMs?: number;
+  /** Max concurrent FFmpeg processes. Defaults to 1. */
+  maxProcesses?: number;
+  /** Worker threads for the image backend. Defaults to 1. */
+  workers?: number;
+  cacheCapacity?: number;
+  cacheBytes?: number;
+  maxConcurrentJobs?: number;
+  maxInFlightBytes?: number;
+} = {}): MediaEngine {
+  const backend = new RoutedBackend([
+    {
+      match: (kind) => kind.startsWith("image."),
+      create: () => createImageBackend({ workers: options.workers ?? 1 }),
+    },
+    {
+      match: (kind) => kind.startsWith("video."),
+      create: () =>
+        new ProcessJobBackend({
+          planner: createFfmpegPlanner({ ffmpegPath: options.ffmpegPath }),
+          maxProcesses: options.maxProcesses,
+          timeoutMs: options.timeoutMs,
+        }),
+    },
+  ]);
+
+  return new MediaEngine({
+    backend,
+    cacheCapacity: options.cacheCapacity,
+    cacheBytes: options.cacheBytes,
+    maxConcurrentJobs: options.maxConcurrentJobs,
+    maxInFlightBytes: options.maxInFlightBytes,
+  });
+}
+
 /** Convenience: a single-worker engine wired to the codec-free raw image worker. */
 export function createRawImageEngine(options: {
   workers?: number;
@@ -714,6 +828,23 @@ export function findMissingImageCodecs(): string[] {
 }
 
 /**
+ * The image backend (a worker thread running the sharp/SVGO/vectorizer
+ * worker). Throws {@link MediaCodecsUnavailableError} when the native codecs
+ * are not installed.
+ */
+export function createImageBackend(options: { workers?: number; workerScript?: string } = {}): JobBackend {
+  const missing = findMissingImageCodecs();
+  if (missing.length > 0) {
+    throw new MediaCodecsUnavailableError(missing);
+  }
+  const script = options.workerScript ?? getImageWorkerScriptPath();
+  if (!script || !fs.existsSync(script)) {
+    throw new MediaCodecsUnavailableError(["worker-code/image-worker.js"]);
+  }
+  return new WorkerJobBackend({ workerScript: script, workers: options.workers ?? 1 });
+}
+
+/**
  * Convenience: an engine for sharp/SVGO/vectorizer image processing (GAP-MED-01).
  * Runs inside a `worker_threads` worker started from the real
  * `worker-code/image-worker.js` file, so `require("sharp")` resolves against
@@ -735,16 +866,8 @@ export function createImageEngine(options: {
   /** Override the worker script (tests). */
   workerScript?: string;
 } = {}): MediaEngine {
-  const missing = findMissingImageCodecs();
-  if (missing.length > 0) {
-    throw new MediaCodecsUnavailableError(missing);
-  }
-  const script = options.workerScript ?? getImageWorkerScriptPath();
-  if (!script || !fs.existsSync(script)) {
-    throw new MediaCodecsUnavailableError(["worker-code/image-worker.js"]);
-  }
   return new MediaEngine({
-    backend: new WorkerJobBackend({ workerScript: script, workers: options.workers ?? 1 }),
+    backend: createImageBackend({ workers: options.workers, workerScript: options.workerScript }),
     cacheCapacity: options.cacheCapacity,
     cacheBytes: options.cacheBytes,
     maxConcurrentJobs: options.maxConcurrentJobs,

@@ -51,6 +51,8 @@ import {
 } from "@nova/motion";
 import { classifyEdit, threeWayMerge } from "./merge.js";
 import { generateImageLadder, generateImagePlaceholder, generateVideoRenditions } from "./media.js";
+import { createMediaEngine } from "@nova/media";
+import type { MediaEngine, MediaEngineStats } from "@nova/media";
 import { PipelineScheduler } from "./pipeline.scheduler.js";
 import { AssetIndexScheduler } from "./assets.scheduler.js";
 import { extractFrameToAsset, processMediaToAsset } from "./media.js";
@@ -9348,6 +9350,16 @@ export class DevServer {
    * stale-while-revalidate instead of blocking the event loop.
    */
   private readonly assetIndexScheduler = new AssetIndexScheduler();
+  /**
+   * One media engine for the whole server (GAP-RT-01: "one governor").
+   *
+   * The image jobs run in a worker thread and the video jobs in a child
+   * process, but they share one concurrency and memory budget and one
+   * content-hash cache, so Nova never runs N encodes *and* M workers at once.
+   * It is created on the first media job, so a server that never touches the
+   * media pipeline never spawns a worker.
+   */
+  private mediaEngine?: MediaEngine;
   private lastInternalContent?: string;
   private lastInternalWriteTime?: number;
   /**
@@ -9363,9 +9375,40 @@ export class DevServer {
     return this.recoveryReport;
   }
 
+  private __probeNarrow(): void {
+    const e = this.mediaEngine;
+    if (e !== undefined) {
+      e.close();
+    }
+  }
+
   /** Off-thread analysis scheduler (GAP-RT-01 Phase B). Exposed for tests/embedders. */
   public getAnalysisScheduler(): AnalysisScheduler {
     return this.analysisScheduler;
+  }
+
+  /**
+   * The shared media engine (created on first use).
+   *
+   * Every media operation of the server goes through it, so they share one
+   * governor and one cache. The memory governor can drop its cache under
+   * pressure.
+   */
+  public getMediaEngine(): MediaEngine {
+    if (!this.mediaEngine) {
+      this.mediaEngine = createMediaEngine({
+        // The media jobs are the heavy ones: they get their own slice of the
+        // budget, and the server keeps serving the UI while they run.
+        maxConcurrentJobs: 2,
+        cacheBytes: 32 * 1024 * 1024,
+      });
+    }
+    return this.mediaEngine;
+  }
+
+  /** The media engine, if one was created (for the status endpoint). */
+  public getMediaEngineStats(): MediaEngineStats | undefined {
+    return this.mediaEngine?.stats;
   }
 
   /** Run analysis for an arbitrary Nova document through the worker/inline scheduler. */
@@ -9471,6 +9514,17 @@ export class DevServer {
       reduce: () => {
         void this.analysisScheduler.releaseWorker();
         return 0;
+      },
+    });
+
+    this.memoryGovernor.registerReducer({
+      name: "media-cache",
+      reduce: () => {
+        // The media cache holds the encoded results of every job (a ladder, a
+        // stream). They can be reproduced, so under pressure they go first.
+        const engine = this.mediaEngine;
+        if (!engine) return 0;
+        return engine.clearCache();
       },
     });
 
@@ -9757,6 +9811,7 @@ export class DevServer {
               },
               analysis: this.analysisScheduler.stats(),
               pipeline: this.pipelineScheduler.stats(),
+              media: this.getMediaEngineStats(),
               governor: this.memoryGovernor.snapshot,
               runtime: [...this.runtimeDiagnostics],
               diagnostics: this.latestDiagnostics,
@@ -10909,6 +10964,7 @@ export class DevServer {
               projectDir: this.projectDir,
               sourcePath: body.sourcePath,
               format,
+              engine: this.getMediaEngine(),
               renditions: renditions?.map((width) => ({ width })),
               segmentSeconds,
               name: typeof body.name === "string" && body.name.length > 0 ? body.name : undefined,
@@ -10956,6 +11012,7 @@ export class DevServer {
               sourcePath: body.sourcePath,
               timeSec,
               format,
+              engine: this.getMediaEngine(),
             });
             res.writeHead(200, { "Content-Type": "application/json; charset=utf-8", ...API_CORS_HEADERS });
             res.end(JSON.stringify({ success: true, asset }));
@@ -10994,6 +11051,7 @@ export class DevServer {
             const placeholder = await generateImagePlaceholder({
               projectDir: this.projectDir,
               sourcePath: body.sourcePath,
+              engine: this.getMediaEngine(),
             });
             res.writeHead(200, { "Content-Type": "application/json; charset=utf-8", ...API_CORS_HEADERS });
             res.end(JSON.stringify({ success: true, ...placeholder }));
@@ -11087,6 +11145,7 @@ export class DevServer {
               projectDir: this.projectDir,
               sourcePath: body.sourcePath,
               kind: "video.transcode",
+              engine: this.getMediaEngine(),
               params,
               fileName: stem + "-" + op + "." + ext,
             });
@@ -11406,6 +11465,19 @@ export class DevServer {
   }
 
   public stop(): Promise<void> {
+    // The cleanup runs *before* the promise is created: code after a `return`
+    // is unreachable, and TypeScript does not apply narrowing there.
+    void this.analysisScheduler.dispose();
+    void this.pipelineScheduler.dispose();
+    void this.assetIndexScheduler.dispose();
+    this.memoryGovernor.stop();
+    // The shared media engine owns the image worker and the FFmpeg processes.
+    const mediaEngine = this.mediaEngine;
+    this.mediaEngine = undefined;
+    if (mediaEngine !== undefined) {
+      void mediaEngine.close();
+    }
+
     return new Promise((resolve) => {
       for (const client of this.sseClients) {
         try {
@@ -11422,9 +11494,5 @@ export class DevServer {
         resolve();
       }
     });
-    void this.analysisScheduler.dispose();
-    void this.pipelineScheduler.dispose();
-    void this.assetIndexScheduler.dispose();
-    this.memoryGovernor.stop();
   }
 }
