@@ -1,0 +1,65 @@
+# Nova CI (GAP-SEC-03)
+#
+# The steps and their handling policy are documented in
+# docs/security/dependency-and-secret-policy.md.
+#
+# The secret scan is the only step that may read the repository content, and
+# it never prints a secret: a finding names the rule, the file, the line and a
+# fingerprint of the value.
+
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: Verify
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        # The version is taken from the `packageManager` field of package.json.
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - name: Install
+        run: pnpm install --frozen-lockfile
+
+      - name: Typecheck
+        run: pnpm -r run typecheck
+
+      - name: Test
+        run: pnpm test
+
+      - name: Build
+        run: pnpm -r run build
+
+      - name: Benchmark (memory budget)
+        run: node benchmarks/run.js
+
+      - name: Security scan (secrets and dependencies)
+        # Exits 1 when a finding is reported. An accepted finding needs a
+        # documented reason in nova.toml (see the policy document).
+        run: node packages/cli/dist/bin.js security
+
+      - name: Dependency audit
+        # The audit needs the network; it is the step that finds advisories.
+        # A finding must be accepted with a reason and an expiry in nova.toml.
+        # --require-audit: a gate that did not run must not look like a gate
+        # that passed.
+        run: node packages/cli/dist/bin.js security deps --audit --require-audit --strict

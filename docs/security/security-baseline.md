@@ -65,9 +65,9 @@
 
 | # | Requirement | Tag |
 |---|---|---|
-| DEP-1 | Dependency auditing and vulnerability checks MUST run during development and CI — **not** continuously inside the editor. | **[PLANNED]** (`GAP-SEC-03`) |
-| DEP-2 | Dependency findings MUST be reviewed and dispositioned (accept / fix / block) with a documented reason; findings MUST NOT be blindly ignored or auto-approved. | **[PLANNED]** |
-| DEP-3 | Secret scanning MUST run in CI; credentials MUST NOT be printed in CI logs. | **[PLANNED]** (`GAP-SEC-03`) |
+| DEP-1 | Dependency auditing and vulnerability checks MUST run during development and CI — **not** continuously inside the editor. | **[IMPLEMENTED]** (`nova security`, CI) |
+| DEP-2 | Dependency findings MUST be reviewed and dispositioned (accept / fix / block) with a documented reason; findings MUST NOT be blindly ignored or auto-approved. | **[IMPLEMENTED]** (`nova.toml` acceptance with a required reason) |
+| DEP-3 | Secret scanning MUST run in CI; credentials MUST NOT be printed in CI logs. | **[IMPLEMENTED]** (`nova security`, CI; a finding carries a fingerprint, never the value) |
 | DEP-4 | Lockfiles (pnpm) MUST be committed and updated deliberately. | **[IMPLEMENTED]** |
 | DEP-5 | Nova MUST NOT add a heavyweight security framework, native sandbox or unnecessary runtime dependency before it is needed. | **[IMPLEMENTED]** |
 

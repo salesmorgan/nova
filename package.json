@@ -8,6 +8,7 @@
     "build": "pnpm -r run build",
     "test": "vitest run",
     "benchmark": "node --expose-gc --max-old-space-size=128 benchmarks/run.js",
+    "security": "node packages/cli/dist/bin.js security",
     "typecheck": "pnpm -r run typecheck && tsc --noEmit -p tsconfig.json"
   },
   "devDependencies": {
