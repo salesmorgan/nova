@@ -2,11 +2,22 @@
   "name": "@nova/diagnostics",
   "version": "0.1.0",
   "description": "Normalized diagnostic model, catalog, and error recovery engine for Nova platform",
+  "type": "commonjs",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "files": ["dist"],
   "scripts": {
     "build": "tsc",
     "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "smol-toml": "^1.4.2"
   },
   "devDependencies": {
     "typescript": "^5.8.0"

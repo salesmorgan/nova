@@ -50,6 +50,16 @@ export interface CodeAction {
   previewSummary?: string;
 }
 
+export interface Position {
+  line: number;
+  character: number;
+}
+
+export interface Range {
+  start: Position;
+  end: Position;
+}
+
 export interface Diagnostic {
   id: string;
   code: string;
@@ -58,6 +68,7 @@ export interface Diagnostic {
   recovery: Recovery;
   title: string;
   message: string;
+  range?: Range;
   primary?: SourceLocation;
   related?: RelatedLocation[];
   origin: string;
@@ -69,6 +80,33 @@ export interface Diagnostic {
   tags?: Array<"deprecated" | "unnecessary" | "security" | "performance">;
   projectRevision: number;
   documentVersion?: number;
+}
+
+export interface NovaDiagnostic {
+  code: string;
+  severity: Severity | string;
+  message: string;
+  range?: Range;
+  uri?: string;
+  file?: string;
+  source?: string;
+  primary?: SourceLocation;
+  related?: RelatedLocation[];
+  relatedInformation?: unknown[];
+  id?: string;
+  impact?: Impact;
+  recovery?: Recovery;
+  title?: string;
+  origin?: string;
+  phase?: string;
+  fingerprint?: string;
+  fixes?: CodeAction[];
+  help?: { summary?: string; uri?: string; docsVersion?: string };
+  details?: { summary?: string; logId?: string; toolCode?: string };
+  tags?: Array<"deprecated" | "unnecessary" | "security" | "performance">;
+  projectRevision?: number;
+  documentVersion?: number;
+  [key: string]: unknown;
 }
 
 export const DiagnosticCodes = {
@@ -83,12 +121,21 @@ export const DiagnosticCodes = {
   LANG_INVALID_PROPERTY_VALUE: "NOVA-LANG-2002",
   LANG_INVALID_NESTING: "NOVA-LANG-2003",
   LANG_DEPRECATED_FEATURE: "NOVA-LANG-2004",
+  LANG_INVALID_ARIA_VALUE: "NOVA-LANG-2005",
+  LANG_MISSING_ACCESSIBLE_NAME: "NOVA-LANG-2006",
+
+  // Motion & animation (1xxx)
+  MOT_INVALID_KEYFRAME: "NOVA-MOT-1001",
+  MOT_UNKNOWN_ANIMATION: "NOVA-MOT-1002",
+  MOT_INVALID_TRIGGER: "NOVA-MOT-1003",
+  MOT_DUPLICATE_ANIMATION: "NOVA-MOT-1004",
 
   // Project & Assets (3xxx)
   PROJ_MALFORMED_FORMAT: "NOVA-PROJ-3001",
   PROJ_ASSET_NOT_FOUND: "NOVA-PROJ-3002",
   PROJ_DUPLICATE_IDENTITY: "NOVA-PROJ-3003",
   PROJ_INVALID_CONFIG: "NOVA-PROJ-3004",
+  PROJ_EXPIRED_SUPPRESSION: "NOVA-PROJ-3005",
 
   // Synchronization (4xxx)
   SYNC_UNSUPPORTED_SYNTAX: "NOVA-SYNC-4001",
@@ -123,3 +170,784 @@ export const DiagnosticCodes = {
   SYS_JOURNAL_FAILED: "NOVA-SYS-9902",
   SYS_UNKNOWN_ERROR: "NOVA-SYS-9999",
 } as const;
+
+/**
+ * Format a diagnostic into human-readable canonical string representation:
+ * [CODE] (severity) at line:col - message
+ */
+export function formatDiagnostic(diag: NovaDiagnostic): string {
+  const line = diag.range?.start?.line ?? (diag as any).line ?? 0;
+  const col = diag.range?.start?.character ?? (diag.range?.start as any)?.col ?? (diag as any).column ?? (diag as any).col ?? 0;
+  return `[${diag.code}] (${diag.severity}) at ${line}:${col} - ${diag.message}`;
+}
+
+/**
+ * Generate a stable diagnostic fingerprint for deduplication:
+ * ${diag.code}:${diag.range.start.line}:${diag.range.start.character}
+ */
+export function getDiagnosticFingerprint(diag: NovaDiagnostic): string {
+  const line = diag.range?.start?.line ?? (diag as any).line ?? 0;
+  const col = diag.range?.start?.character ?? (diag.range?.start as any)?.col ?? (diag as any).column ?? (diag as any).col ?? 0;
+  return `${diag.code}:${line}:${col}`;
+}
+
+/**
+ * Canonical diagnostic comparator sorting by file URI, start offset/line, and code.
+ */
+export function compareDiagnostics(a: NovaDiagnostic, b: NovaDiagnostic): number {
+  // 1. File URI
+  const uriA = a.uri ?? a.file ?? a.primary?.uri ?? "";
+  const uriB = b.uri ?? b.file ?? b.primary?.uri ?? "";
+  if (uriA !== uriB) {
+    return uriA.localeCompare(uriB);
+  }
+
+  // 2. Start line / offset
+  const lineA = a.range?.start?.line ?? (a as any).line;
+  const lineB = b.range?.start?.line ?? (b as any).line;
+  if (lineA !== undefined && lineB !== undefined && lineA !== lineB) {
+    return lineA - lineB;
+  }
+
+  const charA = a.range?.start?.character ?? (a.range?.start as any)?.col ?? (a as any).column ?? (a as any).col;
+  const charB = b.range?.start?.character ?? (b.range?.start as any)?.col ?? (b as any).column ?? (b as any).col;
+  if (charA !== undefined && charB !== undefined && charA !== charB) {
+    return charA - charB;
+  }
+
+  const offsetA = a.primary?.start ?? (a as any).start ?? (a as any).offset;
+  const offsetB = b.primary?.start ?? (b as any).start ?? (b as any).offset;
+  if (offsetA !== undefined && offsetB !== undefined && offsetA !== offsetB) {
+    return offsetA - offsetB;
+  }
+
+  // 3. Code
+  const codeA = a.code ?? "";
+  const codeB = b.code ?? "";
+  if (codeA !== codeB) {
+    return codeA.localeCompare(codeB);
+  }
+
+  return 0;
+}
+
+/**
+ * Human-facing metadata for a single diagnostic code.
+ * This is the authoritative, versioned catalog used by `nova explain`,
+ * the JSON/SARIF exporters and documentation.
+ */
+export interface DiagnosticCodeInfo {
+  code: string;
+  area: string;
+  areaName: string;
+  defaultSeverity: Severity;
+  title: string;
+  /** What the diagnostic means. */
+  summary: string;
+  /** Recommended response / remediation guidance. */
+  remedy: string;
+  /** Suggested recovery classification for producers of this code. */
+  recovery: Recovery;
+  /**
+   * `"active"` — a real producer emits this code.
+   * `"reserved"` — the code is catalogued (so `nova explain` works) but no
+   * producer emits it yet; the owning subsystem is still to be built.
+   */
+  status?: "active" | "reserved";
+}
+
+/** Canonical location of the catalog reference, kept as a repo-relative path. */
+export const DIAGNOSTIC_DOCS_REF = "research docs/nova_diagnostics_design.md";
+
+/**
+ * The frozen initial public catalog (nova_diagnostics_design.md, Section 6).
+ * Codes must never be reused for a different meaning once published.
+ */
+export const DIAGNOSTIC_CATALOG: readonly DiagnosticCodeInfo[] = Object.freeze([
+  // Motion and animation (1xxx)
+  {
+    code: DiagnosticCodes.MOT_INVALID_KEYFRAME,
+    area: "MOT",
+    areaName: "Motion and animation",
+    defaultSeverity: "error",
+    title: "Invalid keyframe",
+    summary: "A keyframe offset or animated property is malformed or unsupported.",
+    remedy: "Use an offset between 0 and 1 (or a percentage string) and animate a known CSS property.",
+    recovery: "needs-user-action",
+  },
+  {
+    code: DiagnosticCodes.MOT_UNKNOWN_ANIMATION,
+    area: "MOT",
+    areaName: "Motion and animation",
+    defaultSeverity: "warning",
+    title: "Unknown animation",
+    summary: "An element references an animation that is not defined in the project motion document.",
+    remedy: "Define the animation in nova.project.json under `motion`, or fix the animation name.",
+    recovery: "continue",
+  },
+  {
+    code: DiagnosticCodes.MOT_INVALID_TRIGGER,
+    area: "MOT",
+    areaName: "Motion and animation",
+    defaultSeverity: "warning",
+    title: "Invalid animation trigger",
+    summary: "An animation references a trigger that Nova does not support.",
+    remedy: "Use one of: load, scroll, hover, click, focus.",
+    recovery: "continue",
+  },
+  {
+    code: DiagnosticCodes.MOT_DUPLICATE_ANIMATION,
+    area: "MOT",
+    areaName: "Motion and animation",
+    defaultSeverity: "warning",
+    title: "Duplicate animation name",
+    summary: "A motion document defines the same animation name more than once.",
+    remedy: "Rename one of the animations so every name is unique.",
+    recovery: "continue",
+  },
+
+  // Syntax and parsing (1xxx)
+  {
+    code: DiagnosticCodes.LANG_UNEXPECTED_TOKEN,
+    area: "LANG",
+    areaName: "Syntax and parsing",
+    defaultSeverity: "error",
+    title: "Unexpected token",
+    summary: "The parser reached a token that cannot appear in this position.",
+    remedy:
+      "Remove or correct the highlighted token. When a construct is missing, add the expected form shown in the message.",
+    recovery: "needs-user-action",
+  },
+  {
+    code: DiagnosticCodes.LANG_MISSING_DELIMITER,
+    area: "LANG",
+    areaName: "Syntax and parsing",
+    defaultSeverity: "error",
+    title: "Missing closing delimiter",
+    summary: "A block, argument list or grouping was opened but never closed.",
+    remedy:
+      "Add the missing closing delimiter. Nova only offers an automatic insertion when the parse context makes the intended delimiter unambiguous.",
+    recovery: "needs-user-action",
+  },
+  {
+    code: DiagnosticCodes.LANG_UNTERMINATED_STRING,
+    area: "LANG",
+    areaName: "Syntax and parsing",
+    defaultSeverity: "error",
+    title: "Unterminated string",
+    summary: "A string literal was opened but not closed before the end of the line or file.",
+    remedy:
+      "Close the string with a matching quote. An automatic close is offered only when the intended value is unambiguous.",
+    recovery: "needs-user-action",
+  },
+  {
+    code: DiagnosticCodes.LANG_MALFORMED_BLOCK,
+    area: "LANG",
+    areaName: "Syntax and parsing",
+    defaultSeverity: "error",
+    title: "Malformed block",
+    summary: "A construct could not be parsed as a valid block; the parser recovered at a safe synchronization point.",
+    remedy:
+      "Inspect the block body for missing braces, stray tokens or unbalanced delimiters, then repair the reported region.",
+    recovery: "needs-user-action",
+  },
+
+  // Types, names and semantics (2xxx)
+  {
+    code: DiagnosticCodes.LANG_UNKNOWN_NAME,
+    status: "reserved",
+    area: "LANG",
+    areaName: "Types, names and semantics",
+    defaultSeverity: "error",
+    title: "Unknown name",
+    summary: "An identifier, animation, property or event handler is not recognized.",
+    remedy:
+      "Check the spelling, confirm the name is declared or imported, and choose from the suggested replacements.",
+    recovery: "needs-user-action",
+  },
+  {
+    code: DiagnosticCodes.LANG_INVALID_PROPERTY_VALUE,
+    area: "LANG",
+    areaName: "Types, names and semantics",
+    defaultSeverity: "error",
+    title: "Invalid property value",
+    summary: "A property was given a value of the wrong type or outside the accepted set.",
+    remedy: "Use a value that matches the expected type and accepted values described in the diagnostic.",
+    recovery: "needs-user-action",
+  },
+  {
+    code: DiagnosticCodes.LANG_INVALID_NESTING,
+    area: "LANG",
+    areaName: "Types, names and semantics",
+    defaultSeverity: "error",
+    title: "Invalid component nesting",
+    summary: "A component was placed inside a parent that cannot contain it.",
+    remedy:
+      "Move the child to a valid parent or adjust the parent. Both the parent and child locations are reported.",
+    recovery: "needs-user-action",
+  },
+  {
+    code: DiagnosticCodes.LANG_DEPRECATED_FEATURE,
+    status: "reserved",
+    area: "LANG",
+    areaName: "Types, names and semantics",
+    defaultSeverity: "warning",
+    title: "Deprecated language feature",
+    summary: "The construct is supported but deprecated.",
+    remedy:
+      "Migrate to the recommended replacement. A migration fix is offered when the semantics are unambiguous.",
+    recovery: "continue",
+  },
+
+  {
+    code: DiagnosticCodes.LANG_INVALID_ARIA_VALUE,
+    area: "LANG",
+    areaName: "Types, names and semantics",
+    defaultSeverity: "warning",
+    title: "Invalid ARIA attribute or role",
+    summary:
+      "An accessibility attribute or role value is not part of the WAI-ARIA specification and will be ignored by assistive technology.",
+    remedy:
+      "Use a valid WAI-ARIA attribute (e.g. 'aria_label') or a recognized role (e.g. 'button', 'navigation').",
+    recovery: "continue",
+  },
+  {
+    code: DiagnosticCodes.LANG_MISSING_ACCESSIBLE_NAME,
+    area: "LANG",
+    areaName: "Types, names and semantics",
+    defaultSeverity: "warning",
+    title: "Missing accessible name",
+    summary:
+      "An interactive or image element has no programmatically determinable accessible name for assistive technology.",
+    remedy:
+      "Provide a 'label', 'content', 'title' or 'aria_label' (images require an 'alt' attribute, which may be empty for decorative images).",
+    recovery: "continue",
+  },
+
+  // Project, config and assets (3xxx)
+  {
+    code: DiagnosticCodes.PROJ_MALFORMED_FORMAT,
+    area: "PROJ",
+    areaName: "Project, config and assets",
+    defaultSeverity: "error",
+    title: "Malformed or unsupported project format",
+    summary: "The project manifest or its schema version is unsupported or is not valid JSON.",
+    remedy: "Restore from backup or run a supported migration; do not hand-edit the manifest blindly.",
+    recovery: "needs-user-action",
+  },
+  {
+    code: DiagnosticCodes.PROJ_ASSET_NOT_FOUND,
+    area: "PROJ",
+    areaName: "Project, config and assets",
+    defaultSeverity: "error",
+    title: "Referenced asset not found",
+    summary: "A referenced asset (image, media or file) could not be located.",
+    remedy: "Correct the path or pick the asset again. The original reference is preserved.",
+    recovery: "needs-user-action",
+  },
+  {
+    code: DiagnosticCodes.PROJ_DUPLICATE_IDENTITY,
+    area: "PROJ",
+    areaName: "Project, config and assets",
+    defaultSeverity: "error",
+    title: "Duplicate or invalid component identity",
+    summary: "Two components or nodes share an identity, or an identity is invalid.",
+    remedy:
+      "Give each component a unique identity. Nova regenerates identities only after previewing the consequences.",
+    recovery: "needs-user-action",
+  },
+  {
+    code: DiagnosticCodes.PROJ_INVALID_CONFIG,
+    area: "PROJ",
+    areaName: "Project, config and assets",
+    defaultSeverity: "warning",
+    title: "Invalid optional configuration",
+    summary: "An optional configuration value is invalid; Nova falls back to a default.",
+    remedy: "Review the reported setting. The diagnostic states the default behavior Nova will use.",
+    recovery: "continue",
+  },
+  {
+    code: DiagnosticCodes.PROJ_EXPIRED_SUPPRESSION,
+    area: "PROJ",
+    areaName: "Project, config and assets",
+    defaultSeverity: "warning",
+    title: "Expired diagnostic suppression",
+    summary: "A suppression in nova.toml has passed its expiry date, so the diagnostic it silenced is reported again.",
+    remedy: "Fix the underlying issue, or extend the suppression's 'expires' date in nova.toml if it is still needed.",
+    recovery: "needs-user-action",
+  },
+
+  // Visual/source synchronization (4xxx)
+  {
+    code: DiagnosticCodes.SYNC_UNSUPPORTED_SYNTAX,
+    area: "SYNC",
+    areaName: "Visual/source synchronization",
+    defaultSeverity: "warning",
+    title: "Unsupported syntax for visual editing",
+    summary: "The visual editor cannot fully represent this source construct.",
+    remedy: "The source is preserved and editing continues in partial or code-only mode.",
+    recovery: "partial-result",
+  },
+  {
+    code: DiagnosticCodes.SYNC_EXTERNAL_CHANGE,
+    area: "SYNC",
+    areaName: "Visual/source synchronization",
+    defaultSeverity: "error",
+    title: "Source changed externally",
+    summary: "The source changed on disk after an edit was prepared.",
+    remedy: "Recompute or merge the change. Nova will not overwrite the newer source.",
+    recovery: "needs-user-action",
+  },
+  {
+    code: DiagnosticCodes.SYNC_CONFLICT,
+    area: "SYNC",
+    areaName: "Visual/source synchronization",
+    defaultSeverity: "error",
+    title: "Visual/source edit conflict",
+    summary: "A visual edit and a source edit conflict.",
+    remedy: "Resolve the three-way comparison (base, editor, disk). Destructive writes are blocked until then.",
+    recovery: "needs-user-action",
+  },
+  {
+    code: DiagnosticCodes.SYNC_MISSING_MAP,
+    area: "SYNC",
+    areaName: "Visual/source synchronization",
+    defaultSeverity: "error",
+    title: "Source mapping unavailable",
+    summary: "No source mapping is available for this construct.",
+    remedy: "Visual write-back is disabled to avoid unsafe edits; source editing remains available.",
+    recovery: "blocked",
+  },
+
+  // Build and output (5xxx)
+  {
+    code: DiagnosticCodes.BUILD_SOURCE_ERROR,
+    area: "BUILD",
+    areaName: "Build and output",
+    defaultSeverity: "error",
+    title: "Build source error",
+    summary: "The build tool reported an error in source.",
+    remedy: "Fix the mapped source location. The underlying tool code is included in the diagnostic details.",
+    recovery: "needs-user-action",
+  },
+  {
+    code: DiagnosticCodes.BUILD_DEPENDENCY_ERROR,
+    area: "BUILD",
+    areaName: "Build and output",
+    defaultSeverity: "error",
+    title: "Dependency resolution failed",
+    summary: "A dependency could not be resolved.",
+    remedy: "Install or configure the dependency. The diagnostic shows which import requested it and safe options.",
+    recovery: "needs-user-action",
+  },
+  {
+    code: DiagnosticCodes.BUILD_OUTPUT_FAILED,
+    area: "BUILD",
+    areaName: "Build and output",
+    defaultSeverity: "error",
+    title: "Output write failed",
+    summary: "Production output could not be committed.",
+    remedy: "Check filesystem permissions and free space, then retry. The previous output is retained.",
+    recovery: "needs-user-action",
+  },
+
+  // Preview and runtime (6xxx)
+  {
+    code: DiagnosticCodes.RUN_EXCEPTION,
+    area: "RUN",
+    areaName: "Preview and runtime",
+    defaultSeverity: "error",
+    title: "Preview runtime exception",
+    summary: "A preview runtime exception was mapped to source or a component.",
+    remedy: "Fix the mapped code. Independent parts of the editor remain usable.",
+    recovery: "partial-result",
+  },
+  {
+    code: DiagnosticCodes.RUN_RESOURCE_FAILED,
+    area: "RUN",
+    areaName: "Preview and runtime",
+    defaultSeverity: "warning",
+    title: "Resource failed to load",
+    summary: "A network or file resource failed to load.",
+    remedy: "Check the reported URL or path and its status. Credentials and query secrets are not exposed.",
+    recovery: "continue",
+  },
+
+  // Media processing (7xxx)
+  {
+    code: DiagnosticCodes.MEDIA_UNSUPPORTED,
+    area: "MEDIA",
+    areaName: "Media processing",
+    defaultSeverity: "error",
+    title: "Unsupported or invalid media",
+    summary: "An input media file is invalid or in an unsupported codec/format.",
+    remedy: "See the supported formats in the diagnostic; convert only when the conversion is safe.",
+    recovery: "needs-user-action",
+  },
+  {
+    code: DiagnosticCodes.MEDIA_CANCELLED,
+    area: "MEDIA",
+    areaName: "Media processing",
+    defaultSeverity: "info",
+    title: "Media job cancelled",
+    summary: "A media processing job was cancelled by the user or system.",
+    remedy: "No action needed; cancellation is not a failure. Re-run the job to process the media.",
+    recovery: "continue",
+  },
+
+  // Packages, plugins and permissions (8xxx)
+  {
+    code: DiagnosticCodes.EXT_RESOLUTION_FAILED,
+    area: "EXT",
+    areaName: "Packages, plugins and permissions",
+    defaultSeverity: "error",
+    title: "Package resolution failed",
+    summary: "A package could not be resolved.",
+    remedy: "Check the package name and requested range. The diagnostic shows the dependency path that requested it.",
+    recovery: "needs-user-action",
+  },
+  {
+    code: DiagnosticCodes.EXT_PERMISSION_DENIED,
+    status: "reserved",
+    area: "EXT",
+    areaName: "Packages, plugins and permissions",
+    defaultSeverity: "error",
+    title: "Plugin permission denied",
+    summary: "A plugin action was denied by the capability policy.",
+    remedy: "Review the requested capability and approve it through the documented permission path.",
+    recovery: "blocked",
+  },
+  {
+    code: DiagnosticCodes.EXT_INCOMPATIBLE_API,
+    area: "EXT",
+    areaName: "Packages, plugins and permissions",
+    defaultSeverity: "warning",
+    title: "Plugin API version incompatible",
+    summary: "A plugin targets an API version that is not available.",
+    remedy: "Update the plugin or install a compatible API version; required and available versions are shown.",
+    recovery: "continue",
+  },
+
+  // Performance and quality (9xxx)
+  {
+    code: DiagnosticCodes.PERF_BUDGET_EXCEEDED,
+    area: "PERF",
+    areaName: "Performance and quality",
+    defaultSeverity: "warning",
+    title: "Performance budget exceeded",
+    summary: "An asset or bundle exceeds the configured size budget.",
+    remedy: "Reduce the asset or bundle. The diagnostic shows the measured size and the configured threshold.",
+    recovery: "continue",
+  },
+  {
+    code: DiagnosticCodes.PERF_EXPENSIVE_ANIMATION,
+    area: "PERF",
+    areaName: "Performance and quality",
+    defaultSeverity: "warning",
+    title: "Expensive animation",
+    summary: "An animation is likely to trigger expensive layout or paint work.",
+    remedy:
+      "Profile the animation and prefer cheaper properties such as transform and opacity. This is guidance, not a guaranteed fix.",
+    recovery: "continue",
+  },
+
+  // Nova internal/platform failures (99xx)
+  {
+    code: DiagnosticCodes.SYS_WORKER_CRASHED,
+    area: "SYS",
+    areaName: "Nova internal/platform failures",
+    defaultSeverity: "error",
+    title: "Background worker crashed",
+    summary: "A background worker stopped unexpectedly.",
+    remedy:
+      "The worker is restarted automatically and buffers are preserved. A redacted log ID is attached for support.",
+    recovery: "retryable",
+  },
+  {
+    code: DiagnosticCodes.SYS_JOURNAL_FAILED,
+    area: "SYS",
+    areaName: "Nova internal/platform failures",
+    defaultSeverity: "error",
+    title: "Recovery journal failure",
+    summary: "The recovery journal could not be committed.",
+    remedy: "Risky write-back is stopped. Export a recovery copy of unsaved content if possible.",
+    recovery: "needs-user-action",
+  },
+  {
+    code: DiagnosticCodes.SYS_UNKNOWN_ERROR,
+    area: "SYS",
+    areaName: "Nova internal/platform failures",
+    defaultSeverity: "error",
+    title: "Unexpected platform error",
+    summary: "An unexpected internal error occurred without a more specific code.",
+    remedy: "Retry the operation, then report the redacted log ID if the problem persists.",
+    recovery: "needs-user-action",
+  },
+]);
+
+const CATALOG_BY_CODE: ReadonlyMap<string, DiagnosticCodeInfo> = new Map(
+  DIAGNOSTIC_CATALOG.map((info) => [info.code, info])
+);
+
+const CATALOG_BY_CONST_KEY: ReadonlyMap<string, string> = new Map(
+  Object.entries(DiagnosticCodes).map(([key, code]) => [key, code])
+);
+
+/** Look up catalog metadata for an exact canonical code (e.g. "NOVA-LANG-2001"). */
+export function getDiagnosticCodeInfo(code: string): DiagnosticCodeInfo | undefined {
+  return CATALOG_BY_CODE.get(code);
+}
+
+/** List all catalog entries, optionally filtered by area (e.g. "LANG"). */
+export function listDiagnosticCodes(area?: string): readonly DiagnosticCodeInfo[] {
+  if (!area) return DIAGNOSTIC_CATALOG;
+  const normalized = area.trim().toUpperCase();
+  return DIAGNOSTIC_CATALOG.filter((info) => info.area === normalized);
+}
+
+/**
+ * Resolve flexible user input to a canonical catalog code.
+ * Accepts `NOVA-LANG-2001`, `nova-lang-2001`, `LANG-2001`, `2001`, and the
+ * constant key `LANG_UNEXPECTED_TOKEN`.
+ */
+export function resolveDiagnosticCode(input: string): string | undefined {
+  if (typeof input !== "string") return undefined;
+  const raw = input.trim();
+  if (raw === "") return undefined;
+
+  if (CATALOG_BY_CODE.has(raw)) return raw;
+
+  const upper = raw.toUpperCase();
+
+  const byConstKey = CATALOG_BY_CONST_KEY.get(upper);
+  if (byConstKey) return byConstKey;
+
+  const hyphenated = upper.replace(/_/g, "-");
+  if (CATALOG_BY_CODE.has(hyphenated)) return hyphenated;
+
+  if (/^\d{4}$/.test(upper)) {
+    for (const info of DIAGNOSTIC_CATALOG) {
+      if (info.code.endsWith(`-${upper}`)) return info.code;
+    }
+    return undefined;
+  }
+
+  if (/^NOVA-[A-Z]+-\d+$/.test(hyphenated)) return undefined;
+  if (/^[A-Z]+-\d+$/.test(hyphenated)) {
+    const withPrefix = `NOVA-${hyphenated}`;
+    if (CATALOG_BY_CODE.has(withPrefix)) return withPrefix;
+  }
+
+  return undefined;
+}
+
+// ---------------------------------------------------------------------------
+// Quick-fix execution engine (GAP-DIAG-02)
+//
+// Pure, dependency-free helpers that validate and apply structured TextEdits
+// with version/hash guards and byte-exact inversion. Applying is side-effect
+// free; persisting the result is the caller's responsibility (see web-engine).
+// ---------------------------------------------------------------------------
+
+export type ApplyRejectionReason =
+  | "no-edits"
+  | "not-applicable"
+  | "stale-version"
+  | "stale-hash"
+  | "out-of-bounds"
+  | "overlapping-edits"
+  | "wrong-target";
+
+export interface ApplyContext {
+  /** Current buffer document version, when known. */
+  documentVersion?: number;
+  /** Hash of the current buffer text (see computeTextHash), when known. */
+  textHash?: string;
+  /**
+   * The document the edits must target. When set, edits that belong to a
+   * *different* document are ignored — applying them to this buffer would
+   * corrupt it.
+   */
+  uri?: string;
+}
+
+/** Do two edit/buffer uris denote the same document? */
+function sameTargetUri(a: string, b: string): boolean {
+  if (a === b) return true;
+  const norm = (value: string): string =>
+    value.replace(/\\/g, "/").replace(/^\.\//, "").replace(/^\/+/, "");
+  const left = norm(a);
+  const right = norm(b);
+  if (left === right) return true;
+  // An absolute path and a project-relative path to the same file differ in
+  // prefix only.
+  return left.endsWith(`/${right}`) || right.endsWith(`/${left}`);
+}
+
+export type ApplyResult =
+  | { ok: true; text: string; inverse: TextEdit[]; applied: TextEdit[] }
+  | { ok: false; reason: ApplyRejectionReason; message: string };
+
+function fnv1a32(input: string, seed: number): number {
+  let h = seed >>> 0;
+  for (let i = 0; i < input.length; i++) {
+    h ^= input.charCodeAt(i);
+    h = Math.imul(h, 0x01000193);
+  }
+  return h >>> 0;
+}
+
+/**
+ * Deterministic, dependency-free text hash used for stale-fix detection.
+ * Not cryptographic; two independent 32-bit FNV-1a passes rendered as 16 hex chars.
+ */
+export function computeTextHash(text: string): string {
+  const a = fnv1a32(text, 0x811c9dc5);
+  const b = fnv1a32(text, 0x811c9dc5 ^ 0x9e3779b9);
+  return a.toString(16).padStart(8, "0") + b.toString(16).padStart(8, "0");
+}
+
+export function sortEditsAscending(edits: TextEdit[]): TextEdit[] {
+  return [...edits].sort((a, b) => a.start - b.start || a.end - b.end);
+}
+
+export function sortEditsDescending(edits: TextEdit[]): TextEdit[] {
+  return [...edits].sort((a, b) => b.start - a.start || b.end - a.end);
+}
+
+export function validateTextEdits(
+  edits: TextEdit[],
+  sourceLength: number
+): { ok: true } | { ok: false; reason: ApplyRejectionReason; message: string } {
+  for (const edit of edits) {
+    if (edit.start < 0 || edit.end < 0 || edit.start > edit.end || edit.end > sourceLength) {
+      return {
+        ok: false,
+        reason: "out-of-bounds",
+        message: `Edit range [${edit.start}, ${edit.end}) is out of bounds for source length ${sourceLength}.`,
+      };
+    }
+  }
+  const sorted = sortEditsAscending(edits);
+  for (let i = 1; i < sorted.length; i++) {
+    const prev = sorted[i - 1];
+    const cur = sorted[i];
+    if (cur.start < prev.end) {
+      return {
+        ok: false,
+        reason: "overlapping-edits",
+        message: `Edits overlap: [${prev.start}, ${prev.end}) and [${cur.start}, ${cur.end}).`,
+      };
+    }
+  }
+  return { ok: true };
+}
+
+/**
+ * Validate and apply a CodeAction's edits to `source`.
+ * Returns the new text plus an inverse action's edits that restore the exact
+ * prior content when applied to the result.
+ */
+export function applyCodeAction(action: CodeAction, source: string, ctx: ApplyContext = {}): ApplyResult {
+  if (
+    !action ||
+    action.applicability === "manual" ||
+    action.kind === "open-help" ||
+    !action.edits ||
+    action.edits.length === 0
+  ) {
+    return {
+      ok: false,
+      reason: "no-edits",
+      message: `Action '${action ? action.id : "?"}' has no structured edits to apply.`,
+    };
+  }
+
+  // Scope the edits to the target document: a multi-file action must never
+  // have another file's edits written into this buffer.
+  let edits = action.edits;
+  if (ctx.uri !== undefined && ctx.uri !== "") {
+    const scoped = edits.filter((edit) => sameTargetUri(edit.uri, ctx.uri as string));
+    if (scoped.length === 0) {
+      return {
+        ok: false,
+        reason: "wrong-target",
+        message: `Action '${action.id}' has no edits for '${ctx.uri}'.`,
+      };
+    }
+    edits = scoped;
+  } else {
+    const targets = new Set(edits.map((edit) => edit.uri));
+    if (targets.size > 1) {
+      return {
+        ok: false,
+        reason: "wrong-target",
+        message: `Action '${action.id}' edits ${targets.size} documents; a target uri is required to apply it.`,
+      };
+    }
+  }
+
+  if (ctx.documentVersion !== undefined) {
+    for (const edit of edits) {
+      if (edit.expectedDocumentVersion !== undefined && edit.expectedDocumentVersion !== ctx.documentVersion) {
+        return {
+          ok: false,
+          reason: "stale-version",
+          message: `Edit expects document version ${edit.expectedDocumentVersion} but the current version is ${ctx.documentVersion}.`,
+        };
+      }
+    }
+  }
+
+  if (ctx.textHash !== undefined) {
+    for (const edit of edits) {
+      if (edit.expectedTextHash !== undefined && edit.expectedTextHash !== ctx.textHash) {
+        return {
+          ok: false,
+          reason: "stale-hash",
+          message: "Edit expects a different text hash; the buffer changed since the fix was prepared.",
+        };
+      }
+    }
+  }
+
+  const validation = validateTextEdits(edits, source.length);
+  if (!validation.ok) return validation;
+
+  const ascending = sortEditsAscending(edits);
+  const inverse: TextEdit[] = [];
+  let out = "";
+  let last = 0;
+  let delta = 0;
+  for (const edit of ascending) {
+    out += source.slice(last, edit.start);
+    const outStart = edit.start + delta;
+    out += edit.newText;
+    inverse.push({
+      uri: edit.uri,
+      start: outStart,
+      end: outStart + edit.newText.length,
+      newText: source.slice(edit.start, edit.end),
+    });
+    delta += edit.newText.length - (edit.end - edit.start);
+    last = edit.end;
+  }
+  out += source.slice(last);
+
+  return { ok: true, text: out, inverse, applied: ascending };
+}
+
+/** Apply a set of inverse edits (from a prior applyCodeAction) to restore text. */
+export function applyUndoEdits(inverse: TextEdit[], currentText: string): ApplyResult {
+  const undoAction: CodeAction = {
+    id: "undo-fix",
+    title: "Undo fix",
+    kind: "quickfix",
+    risk: "safe",
+    applicability: "exact",
+    edits: inverse,
+  };
+  return applyCodeAction(undoAction, currentText);
+}
+
+export * from "./suppressions.js";
