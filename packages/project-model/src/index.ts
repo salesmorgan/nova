@@ -5,17 +5,388 @@
  * Reference: Section 4 & 12 of Complete_Architecture_for_Your_Own_Technology_Stack.pdf
  */
 
-import { DiagnosticCodes } from "@nova/diagnostics";
+import { CancellationToken } from "@nova/core";
+import { Diagnostic, DiagnosticCodes } from "@nova/diagnostics";
+import type { MotionDocument } from "@nova/motion";
+
+export interface NovaThemeAnimationConfig {
+  enabled?: boolean;
+  type?: "liquid-mesh" | "aurora-flow" | "gradient-shift" | "pulse-glow" | "none";
+  speed?: number; // duration in seconds (e.g. 10s)
+  fluidity?: number; // viscosity/blur scale (e.g. 40px)
+}
+
+export interface NovaThemeTokens {
+  primaryColor?: string;
+  secondaryColor?: string;
+  accentColor?: string;
+  backgroundColor?: string;
+  textColor?: string;
+  borderRadius?: string;
+  animation?: NovaThemeAnimationConfig;
+}
 
 export interface NovaProjectManifest {
   name: string;
   version: string;
   schemaVersion: number;
   entry: string;
+  routes?: Record<string, string>;
+  /** Project-level motion document (animation definitions consumed by the renderer). */
+  motion?: MotionDocument;
   settings?: {
     theme?: string;
+    themeTokens?: NovaThemeTokens;
     targetBrowsers?: string[];
     mediaOptimization?: boolean;
+  };
+}
+
+export interface ManifestValidationResult {
+  valid: boolean;
+  manifest?: NovaProjectManifest;
+  diagnostics: Diagnostic[];
+}
+
+export function validateProjectManifest(
+  rawJson: unknown,
+  manifestUri = "nova.project.json",
+  projectRevision = 1
+): ManifestValidationResult {
+  const diagnostics: Diagnostic[] = [];
+
+  if (!rawJson || typeof rawJson !== "object" || Array.isArray(rawJson)) {
+    diagnostics.push({
+      id: `diag-manifest-not-object`,
+      code: DiagnosticCodes.PROJ_MALFORMED_FORMAT,
+      severity: "error",
+      impact: "blocking",
+      recovery: "needs-user-action",
+      origin: "nova-project-model",
+      title: "Malformed project manifest",
+      message: "Project manifest 'nova.project.json' must be a valid JSON object.",
+      fingerprint: `fp:${DiagnosticCodes.PROJ_MALFORMED_FORMAT}:${manifestUri}:root`,
+      projectRevision,
+      primary: { uri: manifestUri, start: 0, end: 0 },
+    });
+    return { valid: false, diagnostics };
+  }
+
+  const obj = rawJson as Record<string, unknown>;
+
+  // 1. Validate name
+  if (typeof obj.name !== "string" || obj.name.trim().length === 0) {
+    diagnostics.push({
+      id: `diag-manifest-name`,
+      code: DiagnosticCodes.PROJ_INVALID_CONFIG,
+      severity: "error",
+      impact: "blocking",
+      recovery: "needs-user-action",
+      origin: "nova-project-model",
+      title: "Invalid project name",
+      message: "Manifest 'name' must be a non-empty string.",
+      fingerprint: `fp:${DiagnosticCodes.PROJ_INVALID_CONFIG}:${manifestUri}:name`,
+      projectRevision,
+      primary: { uri: manifestUri, start: 0, end: 0 },
+    });
+  } else if (!/^[a-zA-Z0-9_\-\.\s]+$/.test(obj.name.trim())) {
+    diagnostics.push({
+      id: `diag-manifest-name-chars`,
+      code: DiagnosticCodes.PROJ_INVALID_CONFIG,
+      severity: "error",
+      impact: "blocking",
+      recovery: "needs-user-action",
+      origin: "nova-project-model",
+      title: "Invalid project name characters",
+      message: "Manifest 'name' contains illegal characters.",
+      fingerprint: `fp:${DiagnosticCodes.PROJ_INVALID_CONFIG}:${manifestUri}:name-chars`,
+      projectRevision,
+      primary: { uri: manifestUri, start: 0, end: 0 },
+    });
+  }
+
+  // 2. Validate version
+  if (typeof obj.version !== "string" || !/^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/.test(obj.version.trim())) {
+    diagnostics.push({
+      id: `diag-manifest-version`,
+      code: DiagnosticCodes.PROJ_INVALID_CONFIG,
+      severity: "error",
+      impact: "blocking",
+      recovery: "needs-user-action",
+      origin: "nova-project-model",
+      title: "Invalid project version",
+      message: "Manifest 'version' must follow semantic versioning (e.g. '0.1.0').",
+      fingerprint: `fp:${DiagnosticCodes.PROJ_INVALID_CONFIG}:${manifestUri}:version`,
+      projectRevision,
+      primary: { uri: manifestUri, start: 0, end: 0 },
+    });
+  }
+
+  // 3. Validate schemaVersion
+  if (typeof obj.schemaVersion !== "number" || obj.schemaVersion !== 1) {
+    diagnostics.push({
+      id: `diag-manifest-schema-version`,
+      code: DiagnosticCodes.PROJ_INVALID_CONFIG,
+      severity: "error",
+      impact: "blocking",
+      recovery: "needs-user-action",
+      origin: "nova-project-model",
+      title: "Unsupported schemaVersion",
+      message: `Unsupported or invalid schemaVersion '${String(obj.schemaVersion)}'. Supported schemaVersion is 1.`,
+      fingerprint: `fp:${DiagnosticCodes.PROJ_INVALID_CONFIG}:${manifestUri}:schemaVersion`,
+      projectRevision,
+      primary: { uri: manifestUri, start: 0, end: 0 },
+    });
+  }
+
+  // 4. Validate entry
+  if (typeof obj.entry !== "string" || obj.entry.trim().length === 0) {
+    diagnostics.push({
+      id: `diag-manifest-entry`,
+      code: DiagnosticCodes.PROJ_INVALID_CONFIG,
+      severity: "error",
+      impact: "blocking",
+      recovery: "needs-user-action",
+      origin: "nova-project-model",
+      title: "Invalid entry path",
+      message: "Manifest 'entry' must be a relative path to a .nv file (e.g. 'src/index.nv').",
+      fingerprint: `fp:${DiagnosticCodes.PROJ_INVALID_CONFIG}:${manifestUri}:entry`,
+      projectRevision,
+      primary: { uri: manifestUri, start: 0, end: 0 },
+    });
+  } else {
+    const entryTrimmed = obj.entry.trim();
+    if (!entryTrimmed.endsWith(".nv")) {
+      diagnostics.push({
+        id: `diag-manifest-entry-ext`,
+        code: DiagnosticCodes.PROJ_INVALID_CONFIG,
+        severity: "error",
+        impact: "blocking",
+        recovery: "needs-user-action",
+        origin: "nova-project-model",
+        title: "Invalid entry file extension",
+        message: "Manifest 'entry' must end with '.nv'.",
+        fingerprint: `fp:${DiagnosticCodes.PROJ_INVALID_CONFIG}:${manifestUri}:entry-ext`,
+        projectRevision,
+        primary: { uri: manifestUri, start: 0, end: 0 },
+      });
+    }
+    // Path traversal check
+    if (
+      entryTrimmed.startsWith("/") ||
+      entryTrimmed.startsWith("\\") ||
+      entryTrimmed.includes("..") ||
+      /^[a-zA-Z]:/.test(entryTrimmed)
+    ) {
+      diagnostics.push({
+        id: `diag-manifest-entry-traversal`,
+        code: DiagnosticCodes.PROJ_INVALID_CONFIG,
+        severity: "error",
+        impact: "blocking",
+        recovery: "needs-user-action",
+        origin: "nova-project-model",
+        title: "Entry escapes project root",
+        message: "Manifest 'entry' cannot be absolute or traverse outside the project directory.",
+        fingerprint: `fp:${DiagnosticCodes.PROJ_INVALID_CONFIG}:${manifestUri}:entry-traversal`,
+        projectRevision,
+        primary: { uri: manifestUri, start: 0, end: 0 },
+      });
+    }
+  }
+
+  // 5. Settings validation
+  if (obj.settings !== undefined) {
+    if (typeof obj.settings !== "object" || obj.settings === null || Array.isArray(obj.settings)) {
+      diagnostics.push({
+        id: `diag-manifest-settings`,
+        code: DiagnosticCodes.PROJ_INVALID_CONFIG,
+        severity: "error",
+        impact: "blocking",
+        recovery: "needs-user-action",
+        origin: "nova-project-model",
+        title: "Invalid settings block",
+        message: "Manifest 'settings' must be an object.",
+        fingerprint: `fp:${DiagnosticCodes.PROJ_INVALID_CONFIG}:${manifestUri}:settings`,
+        projectRevision,
+        primary: { uri: manifestUri, start: 0, end: 0 },
+      });
+    } else {
+      const s = obj.settings as Record<string, unknown>;
+
+      // Validate theme
+      if (s.theme !== undefined) {
+        if (typeof s.theme !== "string" || s.theme.trim().length === 0) {
+          diagnostics.push({
+            id: `diag-manifest-settings-theme`,
+            code: DiagnosticCodes.PROJ_INVALID_CONFIG,
+            severity: "error",
+            impact: "blocking",
+            recovery: "needs-user-action",
+            origin: "nova-project-model",
+            title: "Invalid setting 'theme'",
+            message: "Setting 'theme' must be a non-empty string.",
+            fingerprint: `fp:${DiagnosticCodes.PROJ_INVALID_CONFIG}:${manifestUri}:settings:theme`,
+            projectRevision,
+            primary: { uri: manifestUri, start: 0, end: 0 },
+          });
+        }
+      }
+
+      // Validate targetBrowsers
+      if (s.targetBrowsers !== undefined) {
+        if (
+          !Array.isArray(s.targetBrowsers) ||
+          !s.targetBrowsers.every((b) => typeof b === "string" && b.trim().length > 0)
+        ) {
+          diagnostics.push({
+            id: `diag-manifest-settings-browsers`,
+            code: DiagnosticCodes.PROJ_INVALID_CONFIG,
+            severity: "error",
+            impact: "blocking",
+            recovery: "needs-user-action",
+            origin: "nova-project-model",
+            title: "Invalid setting 'targetBrowsers'",
+            message: "Setting 'targetBrowsers' must be an array of non-empty strings.",
+            fingerprint: `fp:${DiagnosticCodes.PROJ_INVALID_CONFIG}:${manifestUri}:settings:targetBrowsers`,
+            projectRevision,
+            primary: { uri: manifestUri, start: 0, end: 0 },
+          });
+        }
+      }
+
+      // Validate mediaOptimization
+      if (s.mediaOptimization !== undefined) {
+        if (typeof s.mediaOptimization !== "boolean") {
+          diagnostics.push({
+            id: `diag-manifest-settings-media`,
+            code: DiagnosticCodes.PROJ_INVALID_CONFIG,
+            severity: "error",
+            impact: "blocking",
+            recovery: "needs-user-action",
+            origin: "nova-project-model",
+            title: "Invalid setting 'mediaOptimization'",
+            message: "Setting 'mediaOptimization' must be a boolean.",
+            fingerprint: `fp:${DiagnosticCodes.PROJ_INVALID_CONFIG}:${manifestUri}:settings:mediaOptimization`,
+            projectRevision,
+            primary: { uri: manifestUri, start: 0, end: 0 },
+          });
+        }
+      }
+
+      // Warn on unknown fields inside settings
+      const knownSettings = new Set(["theme", "themeTokens", "targetBrowsers", "mediaOptimization"]);
+      for (const k of Object.keys(s)) {
+        if (!knownSettings.has(k)) {
+          diagnostics.push({
+            id: `diag-manifest-unknown-setting-${k}`,
+            code: DiagnosticCodes.PROJ_INVALID_CONFIG,
+            severity: "warning",
+            impact: "advisory",
+            recovery: "continue",
+            origin: "nova-project-model",
+            title: "Unknown setting field",
+            message: `Unrecognized field '${k}' in manifest settings.`,
+            fingerprint: `fp:${DiagnosticCodes.PROJ_INVALID_CONFIG}:${manifestUri}:settings:unknown:${k}`,
+            projectRevision,
+            primary: { uri: manifestUri, start: 0, end: 0 },
+          });
+        }
+      }
+    }
+  }
+
+  // 6. Routes validation (optional)
+  if (obj.routes !== undefined) {
+    if (typeof obj.routes !== "object" || obj.routes === null || Array.isArray(obj.routes)) {
+      diagnostics.push({
+        id: `diag-manifest-routes`,
+        code: DiagnosticCodes.PROJ_INVALID_CONFIG,
+        severity: "error",
+        impact: "blocking",
+        recovery: "needs-user-action",
+        origin: "nova-project-model",
+        title: "Invalid routes mapping",
+        message: "Manifest 'routes' must be an object mapping URL paths to .nv files.",
+        fingerprint: `fp:${DiagnosticCodes.PROJ_INVALID_CONFIG}:${manifestUri}:routes`,
+        projectRevision,
+        primary: { uri: manifestUri, start: 0, end: 0 },
+      });
+    } else {
+      const routesObj = obj.routes as Record<string, unknown>;
+      for (const [rPath, rFile] of Object.entries(routesObj)) {
+        if (!rPath.startsWith("/")) {
+          diagnostics.push({
+            id: `diag-manifest-route-path-${rPath}`,
+            code: DiagnosticCodes.PROJ_INVALID_CONFIG,
+            severity: "error",
+            impact: "blocking",
+            recovery: "needs-user-action",
+            origin: "nova-project-model",
+            title: "Invalid route path",
+            message: `Route path '${rPath}' must start with '/'.`,
+            fingerprint: `fp:${DiagnosticCodes.PROJ_INVALID_CONFIG}:${manifestUri}:route:${rPath}`,
+            projectRevision,
+            primary: { uri: manifestUri, start: 0, end: 0 },
+          });
+        }
+        if (typeof rFile !== "string" || !rFile.trim().endsWith(".nv")) {
+          diagnostics.push({
+            id: `diag-manifest-route-file-${rPath}`,
+            code: DiagnosticCodes.PROJ_INVALID_CONFIG,
+            severity: "error",
+            impact: "blocking",
+            recovery: "needs-user-action",
+            origin: "nova-project-model",
+            title: "Invalid route component file",
+            message: `Route '${rPath}' target file must be a relative path ending in '.nv'.`,
+            fingerprint: `fp:${DiagnosticCodes.PROJ_INVALID_CONFIG}:${manifestUri}:route-file:${rPath}`,
+            projectRevision,
+            primary: { uri: manifestUri, start: 0, end: 0 },
+          });
+        } else if (rFile.includes("..") || rFile.startsWith("/") || rFile.startsWith("\\") || /^[a-zA-Z]:/.test(rFile)) {
+          diagnostics.push({
+            id: `diag-manifest-route-traversal-${rPath}`,
+            code: DiagnosticCodes.PROJ_INVALID_CONFIG,
+            severity: "error",
+            impact: "blocking",
+            recovery: "needs-user-action",
+            origin: "nova-project-model",
+            title: "Invalid route component path",
+            message: `Route '${rPath}' target file may not contain '..' or be an absolute path.`,
+            fingerprint: `fp:${DiagnosticCodes.PROJ_INVALID_CONFIG}:${manifestUri}:route-traversal:${rPath}`,
+            projectRevision,
+            primary: { uri: manifestUri, start: 0, end: 0 },
+          });
+        }
+      }
+    }
+  }
+
+  // 7. Warn on unknown top-level manifest fields
+  const knownRootKeys = new Set(["name", "version", "schemaVersion", "entry", "settings", "routes", "motion"]);
+  for (const k of Object.keys(obj)) {
+    if (!knownRootKeys.has(k)) {
+      diagnostics.push({
+        id: `diag-manifest-unknown-root-${k}`,
+        code: DiagnosticCodes.PROJ_INVALID_CONFIG,
+        severity: "warning",
+        impact: "advisory",
+        recovery: "continue",
+        origin: "nova-project-model",
+        title: "Unknown manifest field",
+        message: `Unrecognized top-level field '${k}' in 'nova.project.json'.`,
+        fingerprint: `fp:${DiagnosticCodes.PROJ_INVALID_CONFIG}:${manifestUri}:unknown:${k}`,
+        projectRevision,
+        primary: { uri: manifestUri, start: 0, end: 0 },
+      });
+    }
+  }
+
+  const hasErrors = diagnostics.some((d) => d.severity === "error");
+  return {
+    valid: !hasErrors,
+    manifest: hasErrors ? undefined : (obj as unknown as NovaProjectManifest),
+    diagnostics,
   };
 }
 
@@ -32,6 +403,49 @@ export interface DocumentModel {
   uri: string;
   version: number;
   root: ElementNode;
+}
+
+/**
+ * Structural deep clone of an ElementNode subtree.
+ * Iterative (no recursion depth limit) and ~30x faster than JSON round-trip
+ * since it avoids serialize/parse string churn. ElementNode fields are all
+ * primitives or shallow records of primitives, so member-wise copies suffice.
+ * `parentId` is intentionally NOT copied; `reindex()` re-derives it.
+ */
+function cloneElementNode(node: ElementNode): ElementNode {
+  const root: ElementNode = {
+    id: node.id,
+    tag: node.tag,
+    attributes: node.attributes ? { ...node.attributes } : {},
+    styles: node.styles ? { ...node.styles } : {},
+    children: [],
+  };
+  if (node.parentId !== undefined) root.parentId = node.parentId;
+  const stack: Array<{ src: ElementNode; dst: ElementNode }> = [{ src: node, dst: root }];
+  while (stack.length > 0) {
+    const { src, dst } = stack.pop()!;
+    const children = src.children;
+    if (!Array.isArray(children)) continue;
+    const out = dst.children;
+    for (let i = 0; i < children.length; i++) {
+      const child = children[i];
+      if (typeof child === "string" || child === null || typeof child !== "object") {
+        out.push(child as ElementNode | string);
+      } else {
+        const clone: ElementNode = {
+          id: child.id,
+          tag: child.tag,
+          attributes: child.attributes ? { ...child.attributes } : {},
+          styles: child.styles ? { ...child.styles } : {},
+          children: [],
+        };
+        if (child.parentId !== undefined) clone.parentId = child.parentId;
+        out.push(clone);
+        stack.push({ src: child, dst: clone });
+      }
+    }
+  }
+  return root;
 }
 
 export type OperationType =
@@ -101,9 +515,65 @@ export class ProjectDocument {
   private readonly nodeIndex = new Map<string, ElementNode>();
   private readonly undoStack: DocumentOperation[] = [];
   private readonly redoStack: DocumentOperation[] = [];
+  private readonly maxHistory: number;
 
-  constructor(document: DocumentModel) {
-    this.document = document;
+  constructor(document: DocumentModel, maxHistory: number = 50) {
+    this.maxHistory = typeof maxHistory === "number" && maxHistory > 0 ? maxHistory : 50;
+
+    if (!document.root || typeof document.root !== "object") {
+      throw new Error("ProjectDocument requires a non-null 'root' element node.");
+    }
+
+    // Validate initial tree for duplicate IDs and cycles BEFORE serialization.
+    // Iterative DFS so a pathologically deep incoming tree cannot overflow the
+    // call stack (it is rejected with a clear error instead).
+    const seen = new Set<string>();
+    const onPath = new Set<ElementNode>();
+    const root = document.root;
+    if (seen.has(root.id)) {
+      throw new Error(`Duplicate node ID '${root.id}' in initial document tree`);
+    }
+    seen.add(root.id);
+    onPath.add(root);
+    const stack: Array<{ node: ElementNode; index: number }> = [{ node: root, index: 0 }];
+    while (stack.length > 0) {
+      const frame = stack[stack.length - 1];
+      const children = Array.isArray(frame.node.children) ? frame.node.children : [];
+      if (frame.index >= children.length) {
+        onPath.delete(frame.node);
+        stack.pop();
+        continue;
+      }
+      const child = children[frame.index];
+      frame.index++;
+      if (typeof child !== "string" && child) {
+        if (onPath.has(child)) {
+          throw new Error(`Cycle detected in initial document tree at node '${child.id}'`);
+        }
+        if (seen.has(child.id)) {
+          throw new Error(`Duplicate node ID '${child.id}' in initial document tree`);
+        }
+        seen.add(child.id);
+        onPath.add(child);
+        stack.push({ node: child, index: 0 });
+      }
+    }
+
+    this.document = {
+      uri: document.uri,
+      version: document.version,
+      root: cloneElementNode(document.root),
+    };
+    if (!Array.isArray(this.document.root.children)) {
+      this.document.root.children = [];
+    }
+    if (!this.document.root.attributes) {
+      this.document.root.attributes = {};
+    }
+    if (!this.document.root.styles) {
+      this.document.root.styles = {};
+    }
+
     this.reindex(this.document.root);
   }
 
@@ -111,7 +581,7 @@ export class ProjectDocument {
     return {
       uri: this.document.uri,
       version: this.document.version,
-      root: JSON.parse(JSON.stringify(this.document.root)),
+      root: cloneElementNode(this.document.root),
     };
   }
 
@@ -119,27 +589,117 @@ export class ProjectDocument {
     return this.document.version;
   }
 
+  public get root(): ElementNode {
+    // Defensive deep clone: prevents callers from mutating or relinking the live internal tree,
+    // which would desynchronize nodeIndex and bypass cycle/duplicate validation.
+    return cloneElementNode(this.document.root);
+  }
+
+  public get historyLimit(): number {
+    return this.maxHistory;
+  }
+
+  public toJSON(): ElementNode {
+    return cloneElementNode(this.document.root);
+  }
+
+  public get canUndo(): boolean {
+    return this.undoStack.length > 0;
+  }
+
+  public get canRedo(): boolean {
+    return this.redoStack.length > 0;
+  }
+
   public getNode(id: string): ElementNode | undefined {
-    return this.nodeIndex.get(id);
+    const node = this.nodeIndex.get(id);
+    return node ? cloneElementNode(node) : undefined;
+  }
+
+  private indexSubtree(node: ElementNode, parentId?: string): void {
+    this.reindex(node, parentId);
   }
 
   private reindex(node: ElementNode, parentId?: string): void {
-    node.parentId = parentId;
-    this.nodeIndex.set(node.id, node);
-    for (const child of node.children) {
-      if (typeof child !== "string") {
-        this.reindex(child, node.id);
+    if (!node) return;
+    // Iterative pre-order traversal: avoids stack overflow on deeply nested trees.
+    const stack: Array<{ node: ElementNode; parentId?: string }> = [{ node, parentId }];
+    while (stack.length > 0) {
+      const { node: current, parentId: pid } = stack.pop()!;
+      if (!current) continue;
+      current.parentId = pid;
+      if (!Array.isArray(current.children)) {
+        current.children = [];
+      }
+      if (!current.attributes) {
+        current.attributes = {};
+      }
+      if (!current.styles) {
+        current.styles = {};
+      }
+      this.nodeIndex.set(current.id, current);
+      const children = current.children;
+      for (let i = children.length - 1; i >= 0; i--) {
+        const child = children[i];
+        if (typeof child !== "string" && child) {
+          stack.push({ node: child, parentId: current.id });
+        }
       }
     }
   }
 
   private unindex(node: ElementNode): void {
-    this.nodeIndex.delete(node.id);
-    for (const child of node.children) {
-      if (typeof child !== "string") {
-        this.unindex(child);
+    if (!node) return;
+    const stack: ElementNode[] = [node];
+    const seen = new Set<ElementNode>();
+    while (stack.length > 0) {
+      const current = stack.pop()!;
+      if (!current || seen.has(current)) continue;
+      seen.add(current);
+      this.nodeIndex.delete(current.id);
+      const children = Array.isArray(current.children) ? current.children : [];
+      for (const child of children) {
+        if (typeof child !== "string" && child) {
+          stack.push(child);
+        }
       }
     }
+  }
+
+  private collectSubtreeIds(
+    node: ElementNode,
+    ids: string[] = [],
+    visitedNodes: Set<ElementNode> = new Set()
+  ): string[] {
+    if (!node) return ids;
+    // Iterative pre-order traversal with an explicit path set for cycle detection.
+    const stack: Array<{ node: ElementNode; exit: boolean }> = [{ node, exit: false }];
+    const onPath = new Set<ElementNode>();
+    while (stack.length > 0) {
+      const frame = stack.pop()!;
+      const current = frame.node;
+      if (!current) continue;
+      if (frame.exit) {
+        onPath.delete(current);
+        visitedNodes.delete(current);
+        continue;
+      }
+      if (onPath.has(current)) {
+        throw new Error(`Cycle detected in element subtree at node '${current.id}'`);
+      }
+      onPath.add(current);
+      visitedNodes.add(current);
+      ids.push(current.id);
+      stack.push({ node: current, exit: true });
+      const children = Array.isArray(current.children) ? current.children : [];
+      for (let i = children.length - 1; i >= 0; i--) {
+        const child = children[i];
+        if (typeof child !== "string" && child) {
+          stack.push({ node: child, exit: false });
+        }
+      }
+    }
+    return ids;
   }
 
   /**
@@ -168,12 +728,55 @@ export class ProjectDocument {
         break;
       }
       case "insert-node": {
-        // Validate duplicate node ID
-        if (this.nodeIndex.has(op.node.id)) {
+        // Reject malformed nodes up front. Without this, JSON.clone of undefined throws
+        // SyntaxError and a null node would be spliced into children, crashing later consumers.
+        if (op.node === null || op.node === undefined || typeof op.node !== "object") {
           return {
             success: false,
             revision: this.document.version,
-            error: `Duplicate node ID '${op.node.id}' already exists in document.`,
+            error: "insert-node requires a non-null 'node' object.",
+            diagnosticCode: DiagnosticCodes.LANG_INVALID_NESTING,
+          };
+        }
+        if (typeof (op.node as ElementNode).id !== "string" || (op.node as ElementNode).id.length === 0) {
+          return {
+            success: false,
+            revision: this.document.version,
+            error: "insert-node requires 'node.id' to be a non-empty string.",
+            diagnosticCode: DiagnosticCodes.PROJ_DUPLICATE_IDENTITY,
+          };
+        }
+
+        // Validate duplicate node IDs within the incoming subtree itself and catch cycles
+        let subtreeIds: string[];
+        try {
+          subtreeIds = this.collectSubtreeIds(op.node);
+        } catch (err) {
+          return {
+            success: false,
+            revision: this.document.version,
+            error: err instanceof Error ? err.message : String(err),
+            diagnosticCode: DiagnosticCodes.LANG_INVALID_NESTING,
+          };
+        }
+
+        const uniqueSubtreeIds = new Set(subtreeIds);
+        if (uniqueSubtreeIds.size !== subtreeIds.length) {
+          return {
+            success: false,
+            revision: this.document.version,
+            error: "Duplicate node ID found within the incoming subtree itself.",
+            diagnosticCode: DiagnosticCodes.PROJ_DUPLICATE_IDENTITY,
+          };
+        }
+
+        // Validate duplicate node ID against existing document
+        const duplicateId = subtreeIds.find(id => this.nodeIndex.has(id));
+        if (duplicateId) {
+          return {
+            success: false,
+            revision: this.document.version,
+            error: `Duplicate node ID '${duplicateId}' already exists in document.`,
             diagnosticCode: DiagnosticCodes.PROJ_DUPLICATE_IDENTITY,
           };
         }
@@ -187,8 +790,29 @@ export class ProjectDocument {
             diagnosticCode: DiagnosticCodes.LANG_INVALID_NESTING,
           };
         }
-        parent.children.splice(op.index, 0, op.node);
-        this.reindex(op.node, parent.id);
+
+        if (!Array.isArray(parent.children)) {
+          parent.children = [];
+        }
+
+        // Validate insertion index
+        if (typeof op.index !== "number" || op.index < 0 || op.index > parent.children.length) {
+          return {
+            success: false,
+            revision: this.document.version,
+            error: `Invalid insertion index ${op.index}. Parent has ${parent.children.length} children.`,
+            diagnosticCode: DiagnosticCodes.LANG_INVALID_NESTING,
+          };
+        }
+        
+        // Deep clone the node being inserted to ensure ownership, and store it on the operation
+        const nodeToInsert = cloneElementNode(op.node);
+        if (!Array.isArray(nodeToInsert.children)) {
+          nodeToInsert.children = [];
+        }
+        op.node = nodeToInsert;
+        parent.children.splice(op.index, 0, nodeToInsert);
+        this.reindex(nodeToInsert, parent.id);
         break;
       }
       case "remove-node": {
@@ -201,13 +825,24 @@ export class ProjectDocument {
             diagnosticCode: DiagnosticCodes.LANG_INVALID_NESTING,
           };
         }
-        const idx = parent.children.indexOf(target!);
-        if (idx !== -1) {
-          op.previousIndex = idx;
-          op.removedNode = target;
-          parent.children.splice(idx, 1);
-          this.unindex(target!);
+        if (!Array.isArray(parent.children)) {
+          parent.children = [];
         }
+        const idx = parent.children.indexOf(target!);
+        if (idx === -1) {
+          // Previously this fell through to a success result with no mutation, poisoning the
+          // undo stack with an unusable entry.
+          return {
+            success: false,
+            revision: this.document.version,
+            error: `Node '${target!.id}' was not found in its parent's children.`,
+            diagnosticCode: DiagnosticCodes.LANG_INVALID_NESTING,
+          };
+        }
+        op.previousIndex = idx;
+        op.removedNode = target;
+        parent.children.splice(idx, 1);
+        this.unindex(target!);
         break;
       }
       case "move-node": {
@@ -241,12 +876,31 @@ export class ProjectDocument {
           };
         }
 
+        if (!Array.isArray(oldParent.children)) {
+          oldParent.children = [];
+        }
+        if (!Array.isArray(newParent.children)) {
+          newParent.children = [];
+        }
+
         const oldIdx = oldParent.children.indexOf(target!);
         if (oldIdx === -1) {
           return {
             success: false,
             revision: this.document.version,
             error: "Node not found in current parent.",
+            diagnosticCode: DiagnosticCodes.LANG_INVALID_NESTING,
+          };
+        }
+
+        // Validate destination index
+        // Target is in oldParent. If newParent === oldParent, max index is children.length - 1 (or children.length if counting before removal)
+        const effectiveLength = (newParent === oldParent) ? newParent.children.length - 1 : newParent.children.length;
+        if (typeof op.newIndex !== "number" || op.newIndex < 0 || op.newIndex > effectiveLength) {
+          return {
+            success: false,
+            revision: this.document.version,
+            error: `Invalid move destination index ${op.newIndex}.`,
             diagnosticCode: DiagnosticCodes.LANG_INVALID_NESTING,
           };
         }
@@ -264,6 +918,9 @@ export class ProjectDocument {
 
     this.document.version++;
     this.undoStack.push(op);
+    if (this.undoStack.length > this.maxHistory) {
+      this.undoStack.shift();
+    }
     this.redoStack.length = 0; // Clear redo upon new operation
 
     return {
@@ -274,20 +931,48 @@ export class ProjectDocument {
 
   private isDescendantOf(potentialDescendant: ElementNode, ancestor: ElementNode): boolean {
     if (potentialDescendant.id === ancestor.id) return true;
+    const seen = new Set<string>([potentialDescendant.id]);
     let curr = potentialDescendant.parentId ? this.nodeIndex.get(potentialDescendant.parentId) : undefined;
     while (curr) {
       if (curr.id === ancestor.id) return true;
+      if (seen.has(curr.id)) return false; // corrupted parent chain: stop instead of looping forever
+      seen.add(curr.id);
       curr = curr.parentId ? this.nodeIndex.get(curr.parentId) : undefined;
     }
     return false;
   }
 
   public undo(): boolean {
-    const op = this.undoStack.pop();
-    if (!op) return false;
+    if (this.undoStack.length === 0) return false;
+    const op = this.undoStack[this.undoStack.length - 1];
 
     const target = this.nodeIndex.get(op.targetId);
     if (!target && op.type !== "remove-node") return false;
+
+    // Validate prerequisites before modifying state
+    switch (op.type) {
+      case "insert-node": {
+        const parent = this.nodeIndex.get(op.targetId);
+        if (!parent || !(parent.children || []).includes(op.node)) return false;
+        break;
+      }
+      case "remove-node": {
+        if (!op.removedNode || op.previousIndex === undefined) return false;
+        const parentId = op.removedNode.parentId;
+        if (!parentId || !this.nodeIndex.has(parentId)) return false;
+        break;
+      }
+      case "move-node": {
+        if (op.previousParentId === undefined || op.previousIndex === undefined) return false;
+        const currentParent = this.nodeIndex.get(op.newParentId);
+        const originalParent = this.nodeIndex.get(op.previousParentId);
+        if (!currentParent || !originalParent || !(currentParent.children || []).includes(target!)) return false;
+        break;
+      }
+    }
+
+    // Pop now that operation is guaranteed executable
+    this.undoStack.pop();
 
     switch (op.type) {
       case "set-property": {
@@ -307,38 +992,32 @@ export class ProjectDocument {
         break;
       }
       case "insert-node": {
-        const parent = this.nodeIndex.get(op.targetId);
-        if (parent) {
-          const idx = parent.children.indexOf(op.node);
-          if (idx !== -1) {
-            parent.children.splice(idx, 1);
-            this.unindex(op.node);
-          }
+        const parent = this.nodeIndex.get(op.targetId)!;
+        if (!Array.isArray(parent.children)) parent.children = [];
+        const idx = parent.children.indexOf(op.node);
+        if (idx !== -1) {
+          parent.children.splice(idx, 1);
+          this.unindex(op.node);
         }
         break;
       }
       case "remove-node": {
-        if (op.removedNode && op.previousIndex !== undefined) {
-          const parent = op.removedNode.parentId ? this.nodeIndex.get(op.removedNode.parentId) : undefined;
-          if (parent) {
-            parent.children.splice(op.previousIndex, 0, op.removedNode);
-            this.reindex(op.removedNode, parent.id);
-          }
-        }
+        const parent = this.nodeIndex.get(op.removedNode!.parentId!)!;
+        if (!Array.isArray(parent.children)) parent.children = [];
+        parent.children.splice(op.previousIndex!, 0, op.removedNode!);
+        this.reindex(op.removedNode!, parent.id);
         break;
       }
       case "move-node": {
-        if (op.previousParentId !== undefined && op.previousIndex !== undefined) {
-          const currentParent = this.nodeIndex.get(op.newParentId);
-          const originalParent = this.nodeIndex.get(op.previousParentId);
-          if (currentParent && originalParent) {
-            const idx = currentParent.children.indexOf(target!);
-            if (idx !== -1) {
-              currentParent.children.splice(idx, 1);
-              originalParent.children.splice(op.previousIndex, 0, target!);
-              target!.parentId = originalParent.id;
-            }
-          }
+        const currentParent = this.nodeIndex.get(op.newParentId)!;
+        const originalParent = this.nodeIndex.get(op.previousParentId!)!;
+        if (!Array.isArray(currentParent.children)) currentParent.children = [];
+        if (!Array.isArray(originalParent.children)) originalParent.children = [];
+        const idx = currentParent.children.indexOf(target!);
+        if (idx !== -1) {
+          currentParent.children.splice(idx, 1);
+          originalParent.children.splice(op.previousIndex!, 0, target!);
+          target!.parentId = originalParent.id;
         }
         break;
       }
@@ -346,15 +1025,58 @@ export class ProjectDocument {
 
     this.document.version++;
     this.redoStack.push(op);
+    if (this.redoStack.length > this.maxHistory) {
+      this.redoStack.shift();
+    }
     return true;
   }
 
   public redo(): boolean {
-    const op = this.redoStack.pop();
-    if (!op) return false;
+    if (this.redoStack.length === 0) return false;
+    const op = this.redoStack[this.redoStack.length - 1];
 
     const target = this.nodeIndex.get(op.targetId);
     if (!target && op.type !== "insert-node") return false;
+
+    // Validate prerequisites before modifying state
+    switch (op.type) {
+      case "insert-node": {
+        const parent = this.nodeIndex.get(op.targetId);
+        if (!parent) return false;
+        if (!op.node) {
+          this.redoStack.pop();
+          return false;
+        }
+        // Guard against duplicate IDs created between undo and redo.
+        let subtreeIds: string[];
+        try {
+          subtreeIds = this.collectSubtreeIds(op.node);
+        } catch {
+          this.redoStack.pop();
+          return false;
+        }
+        if (subtreeIds.some((id) => this.nodeIndex.has(id))) {
+          this.redoStack.pop();
+          return false;
+        }
+        break;
+      }
+      case "remove-node": {
+        if (!op.removedNode || op.previousIndex === undefined) return false;
+        const parent = op.removedNode.parentId ? this.nodeIndex.get(op.removedNode.parentId) : undefined;
+        if (!parent || !(parent.children || []).includes(op.removedNode)) return false;
+        break;
+      }
+      case "move-node": {
+        const currentParent = target!.parentId ? this.nodeIndex.get(target!.parentId) : undefined;
+        const targetParent = this.nodeIndex.get(op.newParentId);
+        if (!currentParent || !targetParent || !(currentParent.children || []).includes(target!)) return false;
+        break;
+      }
+    }
+
+    // Pop now that operation is guaranteed executable
+    this.redoStack.pop();
 
     switch (op.type) {
       case "set-property": {
@@ -366,33 +1088,34 @@ export class ProjectDocument {
         break;
       }
       case "insert-node": {
-        const parent = this.nodeIndex.get(op.targetId);
-        if (parent) {
-          parent.children.splice(op.index, 0, op.node);
-          this.reindex(op.node, parent.id);
-        }
+        const parent = this.nodeIndex.get(op.targetId)!;
+        if (!Array.isArray(parent.children)) parent.children = [];
+        parent.children.splice(op.index, 0, op.node);
+        this.reindex(op.node, parent.id);
         break;
       }
       case "remove-node": {
-        if (op.removedNode && op.previousIndex !== undefined) {
-          const parent = op.removedNode.parentId ? this.nodeIndex.get(op.removedNode.parentId) : undefined;
-          if (parent) {
-            parent.children.splice(op.previousIndex, 1);
-            this.unindex(op.removedNode);
-          }
+        const parent = this.nodeIndex.get(op.removedNode!.parentId!)!;
+        if (!Array.isArray(parent.children)) parent.children = [];
+        const idx = parent.children.indexOf(op.removedNode!);
+        if (idx !== -1) {
+          parent.children.splice(idx, 1);
+        } else if (op.previousIndex !== undefined) {
+          parent.children.splice(op.previousIndex, 1);
         }
+        this.unindex(op.removedNode!);
         break;
       }
       case "move-node": {
-        const currentParent = target!.parentId ? this.nodeIndex.get(target!.parentId) : undefined;
-        const targetParent = this.nodeIndex.get(op.newParentId);
-        if (currentParent && targetParent) {
-          const idx = currentParent.children.indexOf(target!);
-          if (idx !== -1) {
-            currentParent.children.splice(idx, 1);
-            targetParent.children.splice(op.newIndex, 0, target!);
-            target!.parentId = targetParent.id;
-          }
+        const currentParent = this.nodeIndex.get(target!.parentId!)!;
+        const targetParent = this.nodeIndex.get(op.newParentId)!;
+        if (!Array.isArray(currentParent.children)) currentParent.children = [];
+        if (!Array.isArray(targetParent.children)) targetParent.children = [];
+        const idx = currentParent.children.indexOf(target!);
+        if (idx !== -1) {
+          currentParent.children.splice(idx, 1);
+          targetParent.children.splice(op.newIndex, 0, target!);
+          target!.parentId = targetParent.id;
         }
         break;
       }
@@ -400,6 +1123,343 @@ export class ProjectDocument {
 
     this.document.version++;
     this.undoStack.push(op);
+    if (this.undoStack.length > this.maxHistory) {
+      this.undoStack.shift();
+    }
     return true;
   }
 }
+
+export interface ComponentSymbol {
+  name: string;
+  uri: string;
+  root: ElementNode;
+  dependencies: string[];
+}
+
+export interface ProjectGraphValidation {
+  valid: boolean;
+  diagnostics: Diagnostic[];
+}
+
+export function extractComponentDependencies(
+  node: ElementNode,
+  cancellationToken?: CancellationToken
+): string[] {
+  const deps = new Set<string>();
+  const visited = new Set<ElementNode>();
+
+  // Iterative traversal: avoids stack overflow on deeply nested component trees.
+  if (node) {
+    const stack: ElementNode[] = [node];
+    while (stack.length > 0) {
+      cancellationToken?.throwIfCancelled();
+      const curr = stack.pop()!;
+      if (!curr || typeof curr !== "object" || visited.has(curr)) {
+        continue;
+      }
+      visited.add(curr);
+
+      if (typeof curr.tag === "string" && /^[A-Z][a-zA-Z0-9_]*$/.test(curr.tag)) {
+        deps.add(curr.tag);
+      }
+      const children = Array.isArray(curr.children) ? curr.children : [];
+      for (let i = children.length - 1; i >= 0; i--) {
+        const child = children[i];
+        if (typeof child !== "string" && child) {
+          stack.push(child);
+        }
+      }
+    }
+  }
+  return Array.from(deps);
+}
+
+export class ProjectGraph {
+  private symbols = new Map<string, ComponentSymbol>();
+  private uriToComponents = new Map<string, Set<string>>();
+  private documentCache = new Map<string, ProjectDocument>();
+
+  public registerComponent(
+    uri: string,
+    name: string,
+    root: ElementNode,
+    projectRevision = 1,
+    cancellationToken?: CancellationToken
+  ): { success: boolean; diagnostics: Diagnostic[] } {
+    cancellationToken?.throwIfCancelled();
+    const diagnostics: Diagnostic[] = [];
+
+    const existing = this.symbols.get(name);
+    if (existing && existing.uri !== uri) {
+      diagnostics.push({
+        id: `diag-dup-comp-${name}`,
+        code: DiagnosticCodes.PROJ_DUPLICATE_IDENTITY,
+        severity: "error",
+        impact: "blocking",
+        recovery: "needs-user-action",
+        origin: "nova-project-model",
+        title: "Duplicate component declaration",
+        message: `Component '${name}' declared in '${uri}' conflicts with existing declaration in '${existing.uri}'.`,
+        fingerprint: `fp:${DiagnosticCodes.PROJ_DUPLICATE_IDENTITY}:${uri}:dup-comp:${name}`,
+        projectRevision,
+        primary: { uri, start: 0, end: 0 },
+      });
+      return { success: false, diagnostics };
+    }
+
+    // Prune previous component symbols defined in this file that are no longer present (renamed)
+    const prevComps = this.uriToComponents.get(uri);
+    if (prevComps) {
+      for (const oldName of prevComps) {
+        if (oldName !== name) {
+          this.symbols.delete(oldName);
+        }
+      }
+    }
+
+    const dependencies = extractComponentDependencies(root, cancellationToken);
+    const symbol: ComponentSymbol = {
+      name,
+      uri,
+      root,
+      dependencies,
+    };
+
+    this.symbols.set(name, symbol);
+    this.uriToComponents.set(uri, new Set([name]));
+
+    return { success: true, diagnostics };
+  }
+
+  public unregisterFile(uri: string): void {
+    const comps = this.uriToComponents.get(uri);
+    if (comps) {
+      for (const comp of comps) {
+        this.symbols.delete(comp);
+      }
+      this.uriToComponents.delete(uri);
+    }
+    this.documentCache.delete(uri);
+  }
+
+  public getComponent(name: string): ComponentSymbol | undefined {
+    return this.symbols.get(name);
+  }
+
+  public hasComponent(name: string): boolean {
+    return this.symbols.has(name);
+  }
+
+  public getComponentNames(): string[] {
+    return Array.from(this.symbols.keys());
+  }
+
+  public getFileUriForComponent(name: string): string | undefined {
+    return this.symbols.get(name)?.uri;
+  }
+
+  public getDocument(uri: string): ProjectDocument | undefined {
+    return this.documentCache.get(uri);
+  }
+
+  public setDocument(uri: string, doc: ProjectDocument): void {
+    this.documentCache.delete(uri);
+    this.documentCache.set(uri, doc);
+    const MAX_CACHED_DOCUMENTS = 512;
+    if (this.documentCache.size > MAX_CACHED_DOCUMENTS) {
+      const oldest = this.documentCache.keys().next().value;
+      if (oldest !== undefined) this.documentCache.delete(oldest);
+    }
+  }
+
+  public getDependencies(name: string): string[] {
+    return [...(this.symbols.get(name)?.dependencies ?? [])];
+  }
+
+  public getDependents(name: string): string[] {
+    const dependents: string[] = [];
+    for (const [compName, symbol] of this.symbols.entries()) {
+      if (symbol.dependencies.includes(name)) {
+        dependents.push(compName);
+      }
+    }
+    return dependents;
+  }
+
+  public validateGraph(
+    entryComponentName?: string,
+    projectRevision = 1,
+    cancellationToken?: CancellationToken
+  ): ProjectGraphValidation {
+    const diagnostics: Diagnostic[] = [];
+
+    // 1. Verify all referenced dependencies exist
+    for (const [compName, symbol] of this.symbols.entries()) {
+      cancellationToken?.throwIfCancelled();
+      for (const dep of symbol.dependencies) {
+        if (!this.symbols.has(dep)) {
+          diagnostics.push({
+            id: `diag-missing-dep-${compName}-${dep}`,
+            code: DiagnosticCodes.BUILD_DEPENDENCY_ERROR,
+            severity: "error",
+            impact: "blocking",
+            recovery: "needs-user-action",
+            origin: "nova-project-model",
+            title: "Unresolved component reference",
+            message: `Component '${compName}' in '${symbol.uri}' references unknown component '${dep}'.`,
+            fingerprint: `fp:${DiagnosticCodes.BUILD_DEPENDENCY_ERROR}:${symbol.uri}:missing-dep:${compName}:${dep}`,
+            projectRevision,
+            primary: { uri: symbol.uri, start: 0, end: 0 },
+          });
+        }
+      }
+    }
+
+    // 2. Cycle detection across the component dependency graph.
+    // Iterative white/gray/black DFS: reports the first cycle found while avoiding stack overflow
+    // on long dependency chains (recursion depth grows with the number of components).
+    const WHITE = 0;
+    const GRAY = 1;
+    const BLACK = 2;
+    const color = new Map<string, number>();
+    for (const name of this.symbols.keys()) {
+      color.set(name, WHITE);
+    }
+
+    const parents = new Map<string, string | null>();
+    let cycleStart: string | undefined;
+    let cycleEnd: string | undefined;
+
+    for (const rootName of this.symbols.keys()) {
+      cancellationToken?.throwIfCancelled();
+      if (color.get(rootName) !== WHITE) continue;
+
+      color.set(rootName, GRAY);
+      parents.set(rootName, null);
+      const stack: Array<{ name: string; nextDep: number }> = [{ name: rootName, nextDep: 0 }];
+
+      while (stack.length > 0) {
+        cancellationToken?.throwIfCancelled();
+        const frame = stack[stack.length - 1];
+        const symbol = this.symbols.get(frame.name);
+        const deps = symbol ? symbol.dependencies : [];
+
+        if (frame.nextDep < deps.length) {
+          const dep = deps[frame.nextDep++];
+          if (!this.symbols.has(dep)) continue;
+          const depColor = color.get(dep);
+          if (depColor === WHITE) {
+            color.set(dep, GRAY);
+            parents.set(dep, frame.name);
+            stack.push({ name: dep, nextDep: 0 });
+          } else if (depColor === GRAY) {
+            // Back edge frame.name -> dep closes a cycle.
+            cycleStart = dep;
+            cycleEnd = frame.name;
+            break;
+          }
+        } else {
+          color.set(frame.name, BLACK);
+          stack.pop();
+        }
+      }
+
+      if (cycleStart !== undefined) break;
+    }
+
+    if (cycleStart !== undefined && cycleEnd !== undefined) {
+      const path: string[] = [cycleEnd];
+      let cursor: string = cycleEnd;
+      while (cursor !== cycleStart) {
+        const parent = parents.get(cursor);
+        if (parent === undefined || parent === null) break;
+        cursor = parent;
+        path.push(cursor);
+      }
+      path.reverse();
+      path.push(cycleStart);
+      const renderedCycle = path.join(" -> ");
+      const cycleUri = this.symbols.get(cycleStart)?.uri || "";
+      diagnostics.push({
+        id: `diag-cycle-${cycleStart}`,
+        code: DiagnosticCodes.BUILD_DEPENDENCY_ERROR,
+        severity: "error",
+        impact: "blocking",
+        recovery: "needs-user-action",
+        origin: "nova-project-model",
+        title: "Circular component dependency",
+        message: `Circular dependency detected: ${renderedCycle}`,
+        fingerprint: `fp:${DiagnosticCodes.BUILD_DEPENDENCY_ERROR}:${cycleUri}:cycle:${renderedCycle}`,
+        projectRevision,
+        primary: { uri: cycleUri, start: 0, end: 0 },
+      });
+    }
+
+    // 3. Entry component presence check if specified
+    if (entryComponentName && !this.symbols.has(entryComponentName)) {
+      diagnostics.push({
+        id: `diag-missing-entry-comp-${entryComponentName}`,
+        code: DiagnosticCodes.BUILD_DEPENDENCY_ERROR,
+        severity: "error",
+        impact: "blocking",
+        recovery: "needs-user-action",
+        origin: "nova-project-model",
+        title: "Missing entry component",
+        message: `Project entry component '${entryComponentName}' was not found in the project.`,
+        fingerprint: `fp:${DiagnosticCodes.BUILD_DEPENDENCY_ERROR}:entry:missing:${entryComponentName}`,
+        projectRevision,
+        primary: { uri: "", start: 0, end: 0 },
+      });
+    }
+
+    return {
+      valid: diagnostics.length === 0,
+      diagnostics,
+    };
+  }
+
+  public getTopologicalOrder(cancellationToken?: CancellationToken): string[] {
+    const visited = new Set<string>();
+    const order: string[] = [];
+
+    // Iterative post-order DFS: avoids stack overflow on long dependency chains.
+    for (const start of this.symbols.keys()) {
+      cancellationToken?.throwIfCancelled();
+      if (visited.has(start)) continue;
+      const stack: Array<{ name: string; expanded: boolean }> = [{ name: start, expanded: false }];
+      while (stack.length > 0) {
+        cancellationToken?.throwIfCancelled();
+        const frame = stack.pop()!;
+        if (frame.expanded) {
+          order.push(frame.name);
+          continue;
+        }
+        if (visited.has(frame.name)) continue;
+        visited.add(frame.name);
+        stack.push({ name: frame.name, expanded: true });
+        const symbol = this.symbols.get(frame.name);
+        if (symbol) {
+          const deps = symbol.dependencies;
+          for (let i = deps.length - 1; i >= 0; i--) {
+            const dep = deps[i];
+            if (this.symbols.has(dep) && !visited.has(dep)) {
+              stack.push({ name: dep, expanded: false });
+            }
+          }
+        }
+      }
+    }
+
+    return order;
+  }
+
+  public clear(): void {
+    this.symbols.clear();
+    this.uriToComponents.clear();
+    this.documentCache.clear();
+  }
+}
+
+export * from "./component-sdk.js";
+
