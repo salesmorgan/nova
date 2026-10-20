@@ -248,6 +248,40 @@ async function handleLadder(jobId, input, params) {
   };
 }
 
+/**
+ * The blur-up placeholder of a single image: a tiny blurred JPEG plus the
+ * dominant colour and the intrinsic size. No variants are written, so it is
+ * cheap enough to run for every image of a live preview.
+ */
+async function handleLqip(jobId, input, params) {
+  progress(jobId, 0.3, "Building the placeholder");
+
+  const sharp = require("sharp");
+  const metadata = await sharp(input).metadata();
+  const lqip = await buildLqip(input);
+  const color = await dominantColor(input);
+
+  const payload = {
+    lqip: lqip,
+    dominantColor: color,
+    width: metadata.width || 0,
+    height: metadata.height || 0,
+  };
+
+  progress(jobId, 1.0, "Done");
+
+  return {
+    output: toBase64(Buffer.from(JSON.stringify(payload), "utf-8")),
+    format: "json",
+    width: payload.width,
+    height: payload.height,
+    meta: {
+      lqip: lqip,
+      dominantColor: color,
+    },
+  };
+}
+
 async function handleOptimize(jobId, input, params) {
   const format = params.format ?? "webp";
   const quality = params.quality ?? 80;
@@ -382,6 +416,7 @@ async function handleOptimizeSvg(jobId, input, params) {
 
 const handlers = {
   "image.ladder": handleLadder,
+  "image.lqip": handleLqip,
   "image.optimize": handleOptimize,
   "image.trace": handleTrace,
   "image.optimize-svg": handleOptimizeSvg,

@@ -74,6 +74,70 @@ export interface ProcessMediaResult {
   cached: boolean;
 }
 
+export interface ImagePlaceholderOptions {
+  projectDir: string;
+  /** Source image, project-relative POSIX path. */
+  sourcePath: string;
+  /** Reuse an existing image engine. */
+  engine?: MediaEngine;
+}
+
+export interface ImagePlaceholderResult {
+  /** A tiny blurred JPEG as a data URI, or `null` when it could not be built. */
+  lqip: string | null;
+  /** The dominant colour as `#rrggbb`, or `null`. */
+  dominantColor: string | null;
+  /** Intrinsic width in pixels (0 when unknown). */
+  width: number;
+  /** Intrinsic height in pixels (0 when unknown). */
+  height: number;
+}
+
+/**
+ * Build the blur-up placeholder of a single project image.
+ *
+ * Unlike {@link generateImageLadder} this writes nothing: it only returns the
+ * tiny placeholder, the dominant colour and the intrinsic size. That makes it
+ * cheap enough to run for every image of a live preview.
+ */
+export async function generateImagePlaceholder(
+  options: ImagePlaceholderOptions
+): Promise<ImagePlaceholderResult> {
+  const projectDir = path.resolve(options.projectDir);
+  const sourceAbs = resolveAssetPath(projectDir, options.sourcePath);
+  if (!fs.existsSync(sourceAbs)) {
+    throw new Error(`Source image not found: ${options.sourcePath}`);
+  }
+
+  const input = new Uint8Array(fs.readFileSync(sourceAbs));
+  const ownEngine = options.engine === undefined;
+  const engine = options.engine ?? createImageEngine();
+
+  try {
+    const output = await engine.run({
+      kind: "image.lqip",
+      input,
+      params: {},
+    });
+
+    const payload = JSON.parse(new TextDecoder().decode(output.bytes)) as {
+      lqip?: string | null;
+      dominantColor?: string | null;
+      width?: number;
+      height?: number;
+    };
+
+    return {
+      lqip: payload.lqip ?? null,
+      dominantColor: payload.dominantColor ?? null,
+      width: payload.width ?? 0,
+      height: payload.height ?? 0,
+    };
+  } finally {
+    if (ownEngine) await engine.close();
+  }
+}
+
 export interface ImageLadderOptions {
   projectDir: string;
   /** Source image, project-relative POSIX path. */

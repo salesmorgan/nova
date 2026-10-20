@@ -638,6 +638,7 @@ export function findMissingImageCodecs(): string[] {
  *
  * Supports job kinds:
  * - `"image.ladder"` — generates a responsive image ladder (AVIF, WebP, JPEG at multiple widths)
+ * - `"image.lqip"` — builds the blur-up placeholder of a single image (tiny JPEG + dominant colour)
  * - `"image.optimize"` — optimizes a single image to a target format
  * - `"image.trace"` — traces a raster image to SVG using the vectorizer
  * - `"image.optimize-svg"` — optimizes SVG with SVGO

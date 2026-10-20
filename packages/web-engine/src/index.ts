@@ -50,7 +50,7 @@ import {
   validateMotion,
 } from "@nova/motion";
 import { classifyEdit, threeWayMerge } from "./merge.js";
-import { generateImageLadder } from "./media.js";
+import { generateImageLadder, generateImagePlaceholder } from "./media.js";
 import { PipelineScheduler } from "./pipeline.scheduler.js";
 import { AssetIndexScheduler } from "./assets.scheduler.js";
 import { extractFrameToAsset, processMediaToAsset } from "./media.js";
@@ -5831,6 +5831,7 @@ export function renderStudioHtml(appName: string, entryFile: string): string {
       <button class="btn" id="btn-redo" title="Redo (Ctrl+Y)" disabled>Redo</button>
       <button class="btn" id="btn-refresh" title="Reload Canvas">Reload</button>
       <button class="btn" id="btn-assets" onclick="openAssetsPanel()" title="Project assets — import, insert, remove">Assets</button>
+      <button class="btn" id="btn-lqip" onclick="toggleLqip()" title="Blur-up placeholders in the preview (LQIP)">LQIP: on</button>
     </div>
 
     <div class="toolbar-group">
@@ -6140,10 +6141,110 @@ export function renderStudioHtml(appName: string, entryFile: string): string {
     const tabBtnTheme = document.getElementById('tab-btn-theme');
     const routePillsContainer = document.getElementById('route-pills-container');
     const previewFrame = document.getElementById('preview-frame');
+
+    // Blur-up placeholders in the preview (LQIP): every local image of the
+    // preview asks the server for a tiny placeholder and shows it, on top of
+    // the dominant colour, until the real image has loaded.
+    const lqipSeen = new WeakSet();
+    let lqipEnabled = true;
+
+    function toggleLqip() {
+      lqipEnabled = !lqipEnabled;
+      const btn = document.getElementById('btn-lqip');
+      if (btn) btn.textContent = 'LQIP: ' + (lqipEnabled ? 'on' : 'off');
+      if (lqipEnabled) {
+        scanPreviewImages();
+      } else {
+        resetPreviewImages();
+      }
+    }
+
+    function resetPreviewImages() {
+      const frame = document.getElementById('preview-frame');
+      const doc = frame && frame.contentDocument;
+      if (!doc) return;
+      const images = doc.querySelectorAll('img');
+      for (let i = 0; i < images.length; i++) {
+        const img = images[i];
+        img.style.backgroundImage = '';
+        img.style.backgroundSize = '';
+        img.style.backgroundPosition = '';
+        img.style.backgroundRepeat = '';
+        img.style.backgroundColor = '';
+        img.style.opacity = '';
+        img.style.transition = '';
+        lqipSeen.delete(img);
+      }
+    }
+
+    function isRemoteImageSrc(src) {
+      return (
+        src.indexOf('http://') === 0 ||
+        src.indexOf('https://') === 0 ||
+        src.indexOf('//') === 0 ||
+        src.indexOf('data:') === 0 ||
+        src.indexOf('blob:') === 0
+      );
+    }
+
+    function applyBlurUp(img) {
+      if (!img || !lqipEnabled || lqipSeen.has(img)) return;
+      const src = img.getAttribute('src');
+      if (!src || isRemoteImageSrc(src)) return;
+      lqipSeen.add(img);
+      const projectPath = src.charAt(0) === '/' ? src.slice(1) : src;
+      fetch('/__nova_api/media/lqip', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ sourcePath: projectPath }),
+      })
+        .then(function (res) { return res.ok ? res.json() : null; })
+        .then(function (data) {
+          if (!data || !data.success || !data.lqip) return;
+          img.style.backgroundImage = 'url(' + data.lqip + ')';
+          img.style.backgroundSize = 'cover';
+          img.style.backgroundPosition = 'center';
+          img.style.backgroundRepeat = 'no-repeat';
+          img.style.backgroundColor = data.dominantColor || 'transparent';
+          img.style.transition = 'opacity 200ms ease-out';
+          if (img.complete) {
+            // Already loaded (or already failed): the placeholder must not
+            // hide it, otherwise a broken image would stay invisible.
+            img.style.opacity = '1';
+            return;
+          }
+          img.style.opacity = '0';
+          img.addEventListener('load', function () { img.style.opacity = '1'; }, { once: true });
+          img.addEventListener('error', function () { img.style.opacity = '1'; }, { once: true });
+        })
+        .catch(function () {
+          // The preview keeps the plain image when no placeholder is available.
+        });
+    }
+
+    function scanPreviewImages() {
+      const frame = document.getElementById('preview-frame');
+      const doc = frame && frame.contentDocument;
+      if (!doc) return;
+      const images = doc.querySelectorAll('img');
+      for (let i = 0; i < images.length; i++) applyBlurUp(images[i]);
+    }
+
     if (previewFrame) {
       previewFrame.addEventListener('load', () => {
         setTimeout(() => { if (typeof detectPreviewOverflow === 'function') detectPreviewOverflow(); }, 60);
+        scanPreviewImages();
+        const doc = previewFrame.contentDocument;
+        if (doc && doc.body && !doc.body.__novaLqipObserver) {
+          // Images that are added while the preview is running get a
+          // placeholder as well.
+          const observer = new MutationObserver(function () { scanPreviewImages(); });
+          observer.observe(doc.body, { childList: true, subtree: true });
+          doc.body.__novaLqipObserver = true;
+        }
       });
+      // The frame may already be loaded when the Studio is initialised.
+      scanPreviewImages();
     }
     const btnUndo = document.getElementById('btn-undo');
     const btnRedo = document.getElementById('btn-redo');
@@ -10800,6 +10901,45 @@ export class DevServer {
                 error: err?.message || String(err),
                 // The media job failed (unsupported/invalid media or cancelled).
                 diagnostics: [this.makeMediaDiagnostic(err, mediaBody?.sourcePath)],
+              })
+            );
+          }
+          return;
+        }
+
+        // Studio API: the blur-up placeholder of an image (LQIP). The preview
+        // asks for it for every local image so the canvas shows a placeholder
+        // instead of an empty box while the real image loads.
+        if (parsedUrl === "/__nova_api/media/lqip" && req.method === "POST") {
+          let lqipBody: any = undefined;
+          try {
+            lqipBody = (await readJsonBody(req)) as any;
+            const body = lqipBody;
+            if (!this.projectDir) {
+              res.writeHead(400, { "Content-Type": "application/json; charset=utf-8", ...API_CORS_HEADERS });
+              res.end(JSON.stringify({ success: false, error: "No project directory available" }));
+              return;
+            }
+            if (!body || typeof body.sourcePath !== "string" || body.sourcePath.length === 0) {
+              res.writeHead(400, { "Content-Type": "application/json; charset=utf-8", ...API_CORS_HEADERS });
+              res.end(JSON.stringify({ success: false, error: "sourcePath is required" }));
+              return;
+            }
+            const placeholder = await generateImagePlaceholder({
+              projectDir: this.projectDir,
+              sourcePath: body.sourcePath,
+            });
+            res.writeHead(200, { "Content-Type": "application/json; charset=utf-8", ...API_CORS_HEADERS });
+            res.end(JSON.stringify({ success: true, ...placeholder }));
+          } catch (err: any) {
+            // A missing image or an unavailable codec is not fatal for the
+            // preview: the caller simply keeps the image as it is.
+            res.writeHead(400, { "Content-Type": "application/json; charset=utf-8", ...API_CORS_HEADERS });
+            res.end(
+              JSON.stringify({
+                success: false,
+                error: err?.message || String(err),
+                diagnostics: [this.makeMediaDiagnostic(err, lqipBody?.sourcePath)],
               })
             );
           }
