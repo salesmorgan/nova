@@ -33,6 +33,75 @@ These budgets apply across the **entire application process tree** (main shell +
 
 ---
 
+## 2.1 Budget Scopes & The Split-Budget Model
+
+The numbers above describe the **full desktop process tree**. Automated checks
+operate on a *smaller, stricter* scope, so several different limits exist at
+once. They are **not interchangeable** — always state which scope a number
+belongs to.
+
+> **Single source of truth:** the automated limits are defined once in
+> `@nova/core` as `PERFORMANCE_LIMITS` (`devServerRssBudgetMb`,
+> `harnessRssCeilingMb`, `studioMeterWarnMb`), with helpers
+> `isDevServerRssUnderBudget()` / `isHarnessRssUnderCeiling()`. The benchmark
+> gate, the DevServer status endpoint, and the Studio memory meter all read from
+> it, so the code and this table cannot drift. If a limit changes, change it
+> **in `@nova/core` first**, then update the table below.
+
+| Scope | Measured by | Budget | Kind |
+| :--- | :--- | :--- | :--- |
+| **Core runtime** — headless editor/compiler process (`DevServer`) | `benchmarks/run.js` Test 6 → `benchmarks/dev_server_probe.js` **child process**, post-GC | **< 100 MB RSS** (currently ~66 MB) | Product budget · **CI gate** |
+| **Full desktop IDE process tree** — shell + workers + preview webview | OS task manager / manual | §2 targets (idle 250–350 MB; with live preview 400–600 MB) | Product target |
+| **Benchmark harness driver** — the test script's own process (fixtures/ASTs/metrics only) | `benchmarks/run.js` final snapshot (no final GC) | < 250 MB RSS | Test-driver smoke cap (not a product budget) |
+| **On-demand workloads** — media/AI/encoder workers | per-worker instrumentation | see §2.2 | Lazy, bounded, evictable |
+| **Pipeline worker** — the project pipeline's own process (`pipeline.worker.js`, GAP-RT-01 Phase C) | reported by `benchmarks/dev_server_probe.js` as `pipelineWorkerRssMB` | currently ~59 MB (it holds the parse/fragment caches) | Reported **separately** from the core figure, so the 100 MB gate is never understated |
+
+**Why the core budget (100 MB) is lower than the desktop targets:**
+it measures the **headless Node process only** — no webview, no GPU process, no
+worker pool. It is deliberately stricter so the core editor stays viable on the
+4 GB minimum-target machine even before the shell exists. The desktop numbers in
+§2 include a webview plus workers, hence the larger range.
+
+**Measurement isolation (important):** the core sample is taken from a **dedicated
+child process** (`benchmarks/dev_server_probe.js`) that contains *only* the
+editor/compiler server — it does **not** include the benchmark driver's fixtures,
+ASTs or metrics. This is an **accurate** measure of the headless DevServer
+footprint (the harness driver figure in §2 scope 3 is a different process and is
+**not** a product budget). An earlier in-process measurement over-counted by
+~25 MB because it shared memory with the driver.
+
+**Current headroom (measured):** the isolated core sample sits at **~66 MB of the
+100 MB budget**, i.e. roughly **34 MB of headroom** (driver baseline ~42 MB,
+harness end-of-run ~81 MB). Per Rule 1, new capabilities must still move
+off-process rather than raise the core number (see §2.2).
+
+**Enforcement:** `node --expose-gc --max-old-space-size=128 benchmarks/run.js`
+exits non-zero if the isolated DevServer core exceeds 100 MB **or** the harness
+driver exceeds 250 MB. If the probe child cannot report a measurement, the core
+gate **fails** (it never passes on a missing sample).
+
+---
+
+## 2.2 On-Demand Workload Budgets (implements Rule 1)
+
+Per Rule 1 (*load on demand only*), media pipelines, encoders and AI workers are
+**never part of the core budget**. They are spawned lazily, bounded, and evicted
+when idle, so an idle editor always returns to the core footprint.
+
+| Workload | Concurrency (min target / comfortable) | Resident budget | Lifecycle |
+| :--- | :--- | :--- | :--- |
+| Image worker (resize/crop/compress/convert) | 1 / 2 | ≤ 256 MB | Spawn on first use; evict after idle timeout |
+| Video worker (FFmpeg transcode/trim) | 1 / 1 | ≤ 512 MB | One job at a time; never initialised at boot |
+| AI inference worker | 1 / 1 | Model-dependent; documented per model | Opt-in; unload after idle timeout |
+| Asset index / catalog | Shares the core process until it would exceed it | Counts toward the 100 MB core budget initially | Move to a worker once it pushes core over budget |
+
+**Hard rule:** if a capability cannot fit within the core budget, it **moves
+off-process or is loaded on demand** — the 100 MB core budget is never raised to
+accommodate a feature. The core CI gate must still pass **while workers are
+idle**, which is the normal state.
+
+---
+
 ## 3. The Six Architectural Rules
 
 1. **Load On-Demand Only:** Never initialize media pipelines, video encoders (FFmpeg), AI workers, or plugin registries during platform boot.

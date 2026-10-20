@@ -1,0 +1,318 @@
+# Nova Platform — Feature Plan
+
+> **Purpose:** the single, human-readable description of *everything Nova is meant to
+> be* — what is built, what is partial, and what is not started — and, for every
+> unfinished item, **how it will be built**, **how it will be used**, and **what
+> plugs into it**.
+>
+> **Companions:** `research docs/ROADMAP_STATUS.md` (gap register + status tracker,
+> authoritative for IDs/priority), `docs/NOVA_SYNTAX_SPEC.md` (language grammar),
+> `docs/PERFORMANCE_BUDGET.md` (resource policy), `docs/security/*`.
+>
+> **Rule of truth:** if this document and the code disagree, the code wins — then fix this document.
+
+Status legend: **Built** · **Partial** · **Not started**.
+Every unfinished entry follows the same three-part shape: **Build** (approach) ·
+**Use** (how a person drives it) · **Plugs in** (libs/formats/surfaces it depends on or accepts).
+
+---
+
+## 0. The whole goal
+
+Nova is a **self-hosted, low-memory-first visual web development platform**: build
+websites by editing **visually, by writing a small declarative language, or both**,
+backed by **one shared project model** so the two views never drift. It ships
+standard HTML/CSS/JS (no lock-in) and is designed to run on a **4 GB machine
+without cloud**, then grow into a full creative suite (Motion, Media, Intelligence)
+plus an ecosystem (components/plugins).
+
+The bet, from the blueprint docs: *reliable visual ↔ source synchronization over a
+small declarative language, a fast incremental preview, and a stable diagnostics
+contract.* That foundation is built and hardened; the remaining work is **breadth,
+not direction**.
+
+---
+
+## 1. What is built (inventory)
+
+| Area | Status | Notes |
+|---|---|---|
+| Language (`.nv`): components, state, props, `{interpolation}`, `onClick`, `if`/`for`, 30 built-in elements, a11y, shorthand | **Built** | `@nova/language`, `docs/NOVA_SYNTAX_SPEC.md` |
+| Compiler → sanitized HTML/CSS/JS + `__nova_reactivity` runtime | **Built** | `@nova/web-engine` |
+| Incremental parse + static-subtree fragment render cache | **Built** | `GAP-PERF-01/02` |
+| Studio UI: selection, palette, inspector, responsive breakpoints, motion tab, source editor, conflict panel | **Built** | served by `nova dev` |
+| Source ↔ visual sync via atomic ops + conflict-safe three-way merge | **Built** | `GAP-EDT-03` |
+| Live reload (SSE, DOM keyed-morph) | **Built** | preserves scroll/focus |
+| Diagnostics catalog + `nova explain`/`check`/`doctor`/`diagnostics` + quick fixes | **Built** | `GAP-DIAG-01..05` |
+| Motion engine (keyframes, timeline, triggers, reduced-motion) | **Built** | `GAP-MOT-01..04` |
+| Forms/data binding (`model`, `onSubmit`) + routing | **Built** | Phase 5 |
+| Component SDK surface (`defineComponent`, registry) | **Built** | `packages/project-model/src/component-sdk.ts` |
+| Component SDK slots + prop defaults (`resolve()`, `data-nova-slot`) | **Built** | `component-sdk.ts` + `@nova/web-engine` expansion |
+| Security foundation docs + runtime safeguards | **Built** | `GAP-SEC-01/02` |
+| Recovery journal / crash-safe writes | **Built** | `GAP-RT-03` |
+
+---
+
+## 2. Partial — started, not finished
+
+### 2.1 Desktop shell — `GAP-PKG-01`
+- **Build:** Wrap the existing DevServer + Studio in **Tauri** (Rust, uses the OS **WebView2** — honours the "no second browser" rule). Run the Node DevServer as a managed **sidecar**; the Rust shell owns lifecycle, native file dialogs, auto-update (`tauri-updater`), and code-signing (MSI/MSIX on Windows).
+- **Use:** install one `.msi`, launch "Nova"; the Studio window opens and the dev server starts automatically — no terminal, no browser.
+- **Plugs in:** Tauri / WebView2, the current `/__nova_api/*` REST API, OS file watchers (`ReadDirectoryChangesW`), signing certificates.
+- **Unblocks:** A1 ("one installer + one CLI") and is a dependency of `GAP-EXT-01` and `GAP-SEC-04`.
+
+### 2.2 LSP adapter — `GAP-LSP-01` (**DONE**, shipped as `GAP-DIAG-03` in earlier mapping)
+- **Built:** `nova lsp [--stdio]` speaks LSP 3.17 over stdio with **no external deps** (hand-rolled JSON-RPC framing, not `vscode-languageserver`); reuses `@nova/language` (parse/diagnostics) and `@nova/diagnostics` (codes/quick-fix → LSP `WorkspaceEdit`); `editors/vscode/` is now a real Node extension (`src/protocol.ts` client + `src/extension.ts` wiring: diagnostics, quick fixes, hover, completion, go-to-definition) packaged in `nova-tools-1.0.0.vsix`. Verified by unit + real-stdio tests; the in-host extension run is compile-verified only.
+- **Original build note:** add `nova lsp` (stdio JSON-RPC) using **`vscode-languageserver`**; reuse `@nova/language` (parse/diagnostics) and `@nova/diagnostics` (codes/quick-fix); wire the existing `CodeAction`s to LSP code actions; flesh out `editors/vscode/` into a real extension.
+- **Use:** open a `.nv` file in VS Code (or Neovim/Zed) → live squiggles, hovers, "Fix all", go-to-component.
+- **Plugs in:** `vscode-languageserver`, `vscode-languageserver-textdocument`, the existing TextMate grammar, any LSP-capable editor.
+
+> **Completed since this plan was written:** §2.3 (SDK slots + prop defaults) is
+> done — see the built table in §1. The renderer's `componentResolver` now
+> receives the instantiation (`{ attributes, children }`) and may return either
+> an `ElementNode` or a `ComponentResolution` (`{ root, props?, slots? }`);
+> `data-nova-slot="<name>"` marks a slot outlet (default slot = enclosed
+> children); declared prop `default`s merge into the interpolation scope.
+> Backward compatible: a plain `(name) => ElementNode` resolver still works, and
+> default-slot filling is engine-generic.
+
+---
+
+## 3. Not started
+
+### 3.1 `GAP-RT-01` — Worker isolation + job scheduler — **in progress (Phase A done)**
+- **Build:** a **`worker_threads`** pool (`child_process` only where a native binary is required, e.g. FFmpeg) with bounded concurrency from `BoundedTaskQueue`, `CancellationToken` to kill stale jobs on keystroke, and progress messages. Parse/compile/media move off the UI thread.
+- **Use:** invisible — typing stays at 60 FPS while a large project re-parses or an image batch processes; a status bar shows job progress and a cancel action.
+- **Plugs in:** `worker_threads`, `@nova/core` queues, `Comlink`-style RPC, the existing pipeline.
+- **Phase A (done):** `WorkerPool` in `@nova/core` — bounded pool (default 1 worker, `maxQueue`, optional `idleTimeoutMs`), lazy spawn, FIFO queue, per-job `CancellationToken` (kills the in-flight worker and respawns capacity), per-job/deferred timeout (`WorkerTimeoutError`), worker-crash recycle, `onProgress` forwarding, `stats`/`whenIdle`/`destroy`, and a documented message protocol. 14 tests in `tests/worker_pool.test.ts`.
+- **Phase B (done):** Nova analysis moved off the server thread — `analyzeDocument` (single pure parse+diagnostics core in `@nova/web-engine`), `analysis.worker.ts` (worker entry speaking the `WorkerPool` protocol), and `AnalysisScheduler` (auto-spawns one analysis worker when the compiled `dist/analysis.worker.js` ships next to the module; transparent inline fallback on any worker-infrastructure failure, bounded queue, 10 s per-job timeout, 15 s idle reaper). DevServer exposes `POST /__nova_api/analyze` (`{ text }` → diagnostics/component name/parseMs/`mode`, 400 on non-string, 413 over 2 MB) and augments `/__nova_api/status` with `analysis` stats (`mode`, queue/worker/completed/lastParseMs); the server disposes the pool on stop. Studio source editor performs debounced (300 ms) live analysis against `/analyze` and reuses the existing diagnostics badge. Unit tests use inline/broken-worker-script matrices; the real worker path is exercised from compiled `dist` (`tests/rt01_phase_b.test.ts`, 8 tests; skipped where dist is absent).
+- **Phase C (done — the project pipeline off the main thread):** measured first: for a 60-component project the *render* is 0.1 ms while parse+graph+compile is ~65 ms, so the whole pipeline was moved, not just the render. `src/pipeline.worker.ts` is a **child-process** entry (newline-delimited JSON over stdin/stdout) that requires the *same compiled `@nova/web-engine` module* the server uses — one implementation, no copied pipeline — and returns a JSON projection (html, diagnostics, entryRoot, component roots, entryState). `PipelineScheduler` owns a long-lived worker: one job at a time; a newer revision supersedes the running job (kill + abandon, older callers answered by the newer job — the same coalescing contract as `ProjectPipeline.executeAsync`); explicit cancellation rejects pending callers; any worker failure falls back to an in-process run, so correctness never depends on the worker existing. The DevServer preview path runs through it (a superseded/cancelled job serves the last good preview with a warning rather than failing), `GET /__nova_api/jobs` and `/__nova_api/status` expose pipeline stats (mode, running/queued, completed/failed/cancelled, lastMs, worker RSS), and the Studio status bar gained a pipeline badge (idle / compiling / queued). Because the worker is a separate process, its caches sit outside the 100 MB DevServer core budget — and its RSS is reported separately by the benchmark rather than hidden (core 73.23 MB + worker 59 MB). Tests: `tests/rt01_phase_c.test.ts` (9). **Phase C (complete):** the last blocking hot path - the asset index (measured 368 ms for 300 assets, re-hashed on every /__nova_api/assets request) - now runs in an AssetIndexScheduler worker and is served **stale-while-revalidate** (stale/
+efreshing flags in the response; the cache is invalidated on import/remove). The memory governor (RT-02) is done too.
+
+### 3.2 `GAP-RT-02` — Graceful degradation
+- **Build:** a memory governor sampling RSS / `os.freemem()` that, at thresholds, evicts caches (via `BoundedLRUCache` hooks), drops to one worker, pauses indexing, and suspends inactive preview tabs — never touching source files.
+- **Use:** on an 8 GB laptop under load, Nova thins background work instead of swapping; a subtle "reduced mode" indicator appears.
+- **Plugs in:** `@nova/core` caches, the RT-01 scheduler, `process.memoryUsage()`.
+- **Status: done.** `MemoryGovernor` (`@nova/core`) samples RSS + free system memory, escalates `normal → reduced → critical` and recovers with hysteresis (no flapping). It only ever calls *registered reducers*, and those reducers are cache/worker operations by construction — **source files are structurally out of reach**. `BoundedLRUCache` gained an `onEvict` observer and `trim(targetBytes)`. The DevServer registers four reducers (render-fragment cache, parse cache — halved in reduced mode, dropped in critical; pipeline worker and analysis worker — released so the next job respawns them), polls every 2 s, and reports the snapshot on `/__nova_api/status`; the Studio status bar shows a memory badge (normal / reduced / critical + MB released). Next: pause indexing and suspend inactive preview tabs when several previews are open.
+
+### 3.3 `GAP-AST-01` — Asset manager
+- **Build:** scan the project (`fast-glob` + `chokidar`), hash files, parse `.nv` for references, and build an asset index with used/unused status and safe-delete warnings.
+- **Use:** `nova assets list --unused`; a Studio asset panel; deleting a referenced asset warns first.
+- **Plugs in:** images/video/audio/fonts, the manifest, the project graph, drag-drop import.
+- **Phase A (done):** `@nova/assets` — `scanAssets` index (SHA-256 hash, kind
+  classification, conservative `.nv` reference tracking), `findUnusedAssets` /
+  `findDuplicates`, dedupe-by-content `importAsset` (atomic write, traversal-safe),
+  `removeAsset` (refuses referenced unless forced). Wired to
+  `GET /__nova_api/assets` (+ `POST /assets/import` and `/assets/remove`),
+  the **Studio asset panel** (list with unused/duplicate badges, insert,
+  remove, import files / drag-drop), and the **`nova assets` CLI**
+  (`list --unused --duplicates --json`, `import`, `remove --force`).
+  Next: `chokidar` watch mode (kept dependency-free for now).
+
+**Shared foundation for MED-01..03 — the MediaEngine.** Media work is two
+different kinds of job, so the engine has **two backends behind one scheduler**:
+
+| Job kind | Backend | Examples |
+|---|---|---|
+| Pure JS / WASM / native-addon-in-thread | **`WorkerPool`** (`worker_threads`, GAP-RT-01) | SVG optimize/trace, LQIP/ThumbHash, hashing, `sharp` (libvips) resizes/encodes, eye-dropper |
+| Codec / native binary | **`child_process.spawn`** (arg-array, never a shell string) | FFmpeg/ffprobe, HLS/DASH packaging |
+
+Rules (non-negotiable):
+- **One governor.** A single concurrency + memory budget shared across both
+  backends, so Nova never runs N encodes *and* M workers at once. Respects the
+  100 MB DevServer budget (`@nova/core` `PERFORMANCE_LIMITS`).
+- **Content-hash cache.** Every derived asset is addressed by the hash of
+  `(source bytes + operation + params)`; unchanged inputs are never reprocessed.
+- **Cancellable + progress.** Long jobs report progress (worker messages /
+  FFmpeg stderr) and abort on demand (terminate worker / kill process).
+- **Depend on external binaries gracefully.** `ffmpeg`/`ffprobe` are probed at
+  startup; missing → a clear diagnostic, job disabled, everything else works.
+- **Originals are immutable.** Nova never overwrites a source asset; outputs
+  live beside it in a git-ignored cache and are referenced from `.nv`.
+
+### 3.4 `GAP-MED-01` — Image pipeline
+- **Build:** **`sharp`** (libvips) inside the worker backend. For each source
+  emit a **format ladder** + **responsive variants** (1×/2× per breakpoint) with
+  hash-addressed names, plus a cheap **placeholder**; keep originals untouched.
+- **Format ladder (best quality-per-byte → best compatibility):**
+
+  | Asset | Primary (best output) | Encoder | Fallback chain |
+  |---|---|---|---|
+  | Logo / icon / line-art / 2-color | **SVG** (source of truth) | **SVGO** | WebP-lossless → PNG-8 |
+  | Flat art that is only raster | **trace → SVG** | **VTracer** (potrace fallback) | WebP-lossless |
+  | Photo / complex | **AVIF** | SVT-AV1 (fast) / libaom | WebP → JPEG |
+  | Line-art that stays raster | **WebP lossless** | cwebp | PNG |
+  | Short animation | **animated WebP** | cwebp | animated AVIF → GIF (last resort) |
+
+  Serve via `<picture>` (AVIF → WebP → JPEG) so the device picks.
+- **Tracing caveat:** only vectorize flat/limited-palette art; never trace
+  photos. Surface this in the UI ("best for logos/line-art").
+- **Placeholders (UX):** LQIP blur (≈24px, inline data-URI) or ThumbHash, plus
+  dominant colour; always emit intrinsic `width`/`height` to avoid layout shift.
+- **Settings:** resize with a high-quality filter (lanczos); convert to sRGB
+  when the profile is ambiguous; strip metadata. AVIF at reduced effort for
+  above-the-fold, full effort at build time.
+- **Use:** drop a photo → variants + `<picture>` markup are generated and `.nv`
+  updates; `nova build --optimize-assets` regenerates from the cache as needed.
+- **Plugs in:** `sharp`/libvips, VTracer (WASM), SVGO, the asset manager (AST-01),
+  the `image` element, the MediaEngine governor.
+- **Phase A (done):** `@nova/media` `MediaEngine` + `Governor` + `MediaCache` +
+  `WorkerJobBackend`, with a codec-free raw-RGBA `image.downscale` reference
+  worker (`createRawImageEngine`).
+- **Phase B (done — image ladder):** a real codec worker
+  (`packages/media/worker-code/image-worker.js`, plain CommonJS started as a
+  **file** so its `require("sharp")` resolves against this package) implementing
+  `image.ladder` (AVIF/WebP/JPEG/PNG across widths → per-format base64 ladder +
+  `srcset` strings + a ready-to-paste `<picture>` element), `image.optimize`,
+  `image.trace` (raster → SVG via `@neplex/vectorizer`) and `image.optimize-svg`
+  (SVGO). The ladder also reports the **LQIP blur placeholder**, the
+  **dominant colour** and the intrinsic size, and can emit **1×/2× (retina)**
+  variants. `generateImageLadder()` (in `@nova/web-engine`) stores the variants
+  under `assets/images/` with **hash-addressed names** (`hero-320w.webp`) and
+  returns the per-format `srcset` plus the `<picture>` markup. CLI:
+  `nova media ladder <image> [--widths] [--formats] [--quality] [--retina]
+  [--json]`. New deps: `sharp` (libvips), `@neplex/vectorizer` (NAPI/WASM
+  tracer; the npm `vtracer` package was rejected after inspection — it is a
+  *remote tracing-server client*, not a raster→SVG tracer), `svgo`. Missing codecs are
+  detected up front (`findMissingImageCodecs()` / `MediaCodecsUnavailableError`) and
+  reported as an actionable configuration error instead of a raw module error. Next:
+  LQIP/ThumbHash placeholders in the Studio, `nova build --optimize-assets`
+  regeneration from the cache, and a live "optimize image" action.
+
+### 3.5 `GAP-MED-02` — Video transcode / trim
+- **Build:** FFmpeg driven through the `ProcessJobBackend` (argument
+  arrays, never shell strings): poster frame extraction, trim, crop, convert
+  and lossless `-c copy` repackaging. Jobs run through the
+  MediaEngine governor, so they share one concurrency/memory budget with the
+  image pipeline.
+- **Use:** right-click a video in the Studio to take a poster frame, trim,
+  crop or convert it; the result is stored as a project asset. The Studio
+  media dialog reports progress and can be cancelled.
+- **Plugs in:** FFmpeg on `PATH`, the asset manager (AST-01), the
+  MediaEngine governor, the Studio media menu.
+- **Phase A (done):** `ProcessJobBackend` + `createFfmpegPlanner`
+  with poster/transcode/crop/convert/`-c copy`, wired to REST
+  (`/__nova_api/media/extract-frame|trim|crop|convert`) and the Studio
+  right-click menu. HLS/DASH packaging and sprite sheets are still TODO.
+- **FFmpeg via process backend:** spawn with an argument array
+  (never shell strings), progress parsed from stderr, cancellable, timeout-bounded.
+- **Task → best pick:**
+
+  | Task | Best pick | Encoder | Notes |
+  |---|---|---|---|
+  | Transcode | **AV1** (quality→size) → **H.264** (compat) + **VP9/WebM** | SVT-AV1 / x264 / libvpx-vp9 | AV1 when the device supports it; H.264 baseline always |
+  | Fast encode | **hardware** | NVENC / QSV / VAAPI / VideoToolbox (`-hwaccel`) | 5–20× faster, slightly larger |
+  | Trim | `-ss` before `-i` + **`-c copy`** when keyframes align | — | re-encode only for frame-accurate cuts |
+  | Repackage | **`-c copy`** | — | container change, zero quality loss |
+  | Progressive play | MP4 + **`-movflags +faststart`** | x264/AV1 | starts before full download |
+  | Adaptive | **HLS (CMAF/fMP4)**, DASH for Android | FFmpeg | renditions 1080/720/480/360 + master playlist; **LL-HLS** for sub-second |
+  | Short loop | **animated WebP** → animated AVIF → GIF | cwebp / avifenc | mute, low-res, 2–6 s |
+  | Instant UX | **poster frame** (+ sprite / hover preview) | FFmpeg `-vf fps,scale` | shows before playback |
+
+- **Quality-per-bit + latency winner:** AV1 in **CMAF/fMP4 HLS** with an H.264
+  fallback. **Compatibility winner:** MP4/H.264 `+faststart`.
+- **Note:** video cannot become SVG (raster time-sequence). "Another form" means
+  transcode/repackage, HLS/DASH, animated WebP/AVIF, or poster/sprite frames.
+- **Use:** `nova media video hero.mp4 --preset web`; in the Studio trim in/out,
+  choose a preset/rendition set, and insert `<video>`.
+- **Plugs in:** the FFmpeg binary, MP4/WebM/MOV inputs, the `video` element, the
+  RT-01 worker/process scheduler, the asset manager.
+- **Phase A (done):** `@nova/media` `ProcessJobBackend` (arg-array `spawn`,
+  stderr→progress, kill/timeout, `env`) + `createFfmpegPlanner` (`video.poster`,
+  `video.transcode`, extended with `-ss`/`-t` trim + `crop`/`scale` filters +
+  lossless `copy: true` (`-c copy -avoid_negative_ts make_zero`)) +
+  `createFfmpegEngine`. **Wired to the workspace:** `@nova/web-engine`
+  `extractFrameToAsset` + `processMediaToAsset` and REST endpoints
+  `POST /__nova_api/media/extract-frame` (paused pixel → image) and
+  `/trim` `/crop` `/convert` (transcode → `assets/media/<stem>-{trim|repack|crop|converted}.{mp4|webm}`;
+  `/trim` accepts `{ copy: true }` for a lossless repackage),
+  all stored via `@nova/assets` (dedup + atomic). **Studio UX (done):**
+  right-click a media node → context menu (Extract frame as image @ Ns /
+  Trim / Crop / Convert… / Duplicate / Delete / Copy ID) and a modal
+  trim/crop/convert dialog with a `<video>` preview; results are inserted after
+  the source node through the operation/undo API. `GET /assets/*` serves the
+  project asset files, and the **Assets panel** (see AST-01) inserts/removes
+  media assets. Endpoint/planner tests are FFmpeg-guarded (`hasFfmpeg()` +
+  `describe.skip`). Next: `-hwaccel` presets, HLS/DASH packaging, sprite sheets,
+  and a `nova media` CLI.
+
+### 3.6 `GAP-MED-03` — Background removal
+- **Build:** an **ONNX model adapter** (`onnxruntime-node` with U²-Net/RMBG, or
+  `@imgly/background-removal-node`) on the **worker backend**; outputs
+  transparent PNG/WebP through the MED-01 ladder; original always restorable.
+- **Use:** right-click an image → "Remove background"; the result becomes a new
+  asset (never overwrites the source).
+- **Plugs in:** `onnxruntime-node`, MED-01, the MediaEngine governor, the asset
+  manager.
+
+### 3.7 `GAP-AI-01` — AI editing (structured operations)
+- **Build:** provider adapters (OpenAI / Anthropic / Ollama / llama.cpp) that **only emit your atomic operations**: prompt → JSON op list → validate against the schema → render a diff → accept/reject/rollback. The core works offline with a deterministic fallback.
+- **Use:** "Make this a pricing page" → Nova proposes operations → review the diff → apply; every change is undoable.
+- **Plugs in:** the operations engine, `@nova/diagnostics` (validation), any LLM provider, local Ollama.
+
+### 3.8 `GAP-AI-02` — Text-to-video
+- **Build:** orchestrate an external generator (Replicate/Runway/Pika) or local (ComfyUI + AnimateDiff/SVD), then hand the result to MED-02 for transcode/compress, then insert as an asset; job queue + progress.
+- **Use:** "8-second looping hero video of clouds" → job → preview → insert.
+- **Plugs in:** provider APIs, MED-02, the asset manager, AI-01's job infrastructure.
+
+### 3.9 `GAP-EXT-01` — Package manager + plugin permission API
+- **Build:** `nova add @scope/pkg` against the npm/pnpm registry with a manifest + lockfile; plugins declare **capabilities** (filesystem/network scopes) that the user approves; execute plugins sandboxed (worker/isolate) with permission checks on every privileged call; provide an author publish flow.
+- **Use:** `nova add @nova/charts`; on install, Nova shows "this plugin wants filesystem access to `./src`" → approve/deny.
+- **Plugs in:** the npm registry protocol, the component SDK, `SEC-04`, `vm`/worker isolation or WASM.
+- **Depends on:** `GAP-PKG-01`.
+
+### 3.10 `GAP-DEP-01` — Deployment / publish workflows
+- **Build:** take the static `export` output and push it to targets via provider adapters — Vercel / Netlify / Cloudflare Pages / GitHub Pages / S3 — plus generic rsync; env-specific config, versioned releases, one-click rollback.
+- **Use:** `nova deploy --target vercel --prod`; a Studio "Publish" button; a rollback list.
+- **Plugs in:** provider CLIs/APIs, `nova export`, env config files, CI.
+
+### 3.11 `GAP-DIAG-06` — Suppressions (`nova.toml`) (**DONE**)
+- **Build:** parse `nova.toml` with a TOML library: per-code severity overrides + expiring suppressions; **fatal security/integrity codes are non-suppressible**; expired suppressions resurface as diagnostics.
+- **Use:** `[diagnostics] "NOVA-LANG-2006" = "off"`.
+- **Plugs in:** `@nova/diagnostics` catalog, CLI `check`/`diagnostics`, CI.
+- **Status: done.** `nova.toml` suppressions (per-code severity overrides + expiring
+  suppressions; fatal security/integrity codes are non-suppressible, expired
+  suppressions resurface as `NOVA-PROJ-3005`) are parsed with `smol-toml` and
+  applied by `nova check` / `nova diagnostics`.
+
+### 3.12 `GAP-DIAG-07` — Emit real codes from real producers (**DONE**)
+- **Build:** wire each area's diagnostics to its owning subsystem — `SYNC_*` (merge/watch), `EXT_*` (plugins), `MEDIA_*` (media), remaining `SYS_*`/`RUN_*` — replacing ad-hoc strings.
+- **Use:** every error seen is catalogued, so `nova explain`/`nova fix` work uniformly.
+- **Plugs in:** all packages; no new UI, just consistency.
+- **Status: done.** Every catalogued code now has a real producer (or is
+  explicitly marked `reserved` while its subsystem is still to be built):
+  SYNC-4002/4003/4004 (source sync), PROJ-3002 (missing asset), LANG-2001
+  (unknown component), RUN-6002 (missing resource), BUILD-5001/5003,
+  MEDIA-7001/7002 and SYS-9901 (worker crash). A guard test fails if a code
+  has neither a producer nor the reserved marker.
+
+### 3.13 `GAP-SEC-03` — Dependency/secret scanning in the dev workflow
+- **Build:** CI steps + a `nova audit` wrapper: `osv-scanner`/`npm audit` for dependencies, `gitleaks`/`trufflehog` for secrets; a handling policy; never log secrets.
+- **Use:** `nova audit` locally / in CI fails the build on high-severity findings.
+- **Plugs in:** osv-scanner, npm audit, gitleaks, GitHub Actions.
+
+### 3.14 `GAP-SEC-04` — Preview isolation model
+- **Build:** render the preview inside a **sandboxed iframe** with a strict CSP, no privileged APIs, and enforced `postMessage` origin checks (some already exist); document and enforce the boundary.
+- **Use:** preview untrusted / AI / plugin code without it reaching your filesystem or network.
+- **Plugs in:** iframe `sandbox`/CSP, the existing origin checks; prerequisite for EXT-01.
+- **Depends on:** `GAP-PKG-01`.
+
+---
+
+## 4. Proposed build order (least risk → most value)
+
+1. ~~**SDK slots/defaults**~~ (done) and ~~**LSP**~~ (**done** — `nova lsp` + VS Code extension, `GAP-LSP-01`) — small, high daily value, pure extensions of what exists.
+2. **`SEC-04` preview isolation** + **`RT-01` workers** (Phase A `WorkerPool` done; Phase B = the MediaEngine's JS/native backends + analysis wiring) — the safety/responsiveness base everything heavier needs.
+3. **`PKG-01` desktop shell** — turns it into a shippable product.
+4. **`AST-01` + the shared MediaEngine** (**done** Phase A: `@nova/assets` index + `MediaEngine` + worker/FFmpeg backends) → **`MED-01`** (image ladder: AVIF/WebP/JPEG, SVG trace, LQIP) → **`MED-02/03`** (MED-02 Phase A done: poster/extract-frame + trim/crop/convert via REST + Studio menu/dialog, including lossless `-c copy`; remaining HLS/DASH) + background removal.
+5. **`EXT-01`** (monetizes the built SDK) and **`DIAG-06/07`, `SEC-03`** polish.
+6. **`DEP-01`**, then **`AI-01/02`** on top of media + operations.
+
+Two invariants apply to all of the above:
+- **Heavy work runs off-process and on demand** so the core memory budget
+  (`docs/PERFORMANCE_BUDGET.md`, single source of truth `@nova/core` `PERFORMANCE_LIMITS`) holds.
+- **Every mutation is an atomic, undoable operation.**
+
+
+
+
