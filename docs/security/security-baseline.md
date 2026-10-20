@@ -43,7 +43,7 @@
 | PERM-1 | Nova MUST NOT assume an opened project is safe. | **[IMPLEMENTED]** |
 | PERM-2 | Nova MUST NOT automatically run untrusted install scripts or build commands when a project is opened. | **[IMPLEMENTED]** |
 | PERM-3 | Privileged actions (running project scripts, granting a plugin filesystem access) MUST require explicit approval. | **[PLANNED]** (`GAP-EXT-01`) |
-| PERM-4 | The previewed site MUST NOT inherit unrestricted access to Nova's filesystem APIs or native commands. | **[PARTIAL]** (`GAP-SEC-04`) |
+| PERM-4 | The previewed site MUST NOT inherit unrestricted access to Nova's filesystem APIs or native commands. | **[PARTIAL]** (`GAP-SEC-04` - the API is gated; process isolation lands with `GAP-PKG-01`) |
 | PERM-5 | Future plugins MUST use least-privilege, capability-scoped permissions (deny by default). | **[PLANNED]** (`GAP-EXT-01`) |
 
 ---
@@ -109,9 +109,9 @@
 | PRV-2 | Non-loopback binding MUST require an explicit opt-in. | **[IMPLEMENTED]** |
 | PRV-3 | Incoming `Host` headers MUST be validated against an allow-list (DNS-rebinding defense). | **[IMPLEMENTED]** |
 | PRV-4 | `Origin` MUST be validated on all routes, including the API; CORS MUST echo only the exact trusted origin. | **[IMPLEMENTED]** |
-| PRV-5 | The preview MUST be isolated from Nova's privileged interface (separate context, origin-checked messaging). | **[PARTIAL]** (`GAP-SEC-04`) |
+| PRV-5 | The preview MUST be isolated from Nova's privileged interface (separate context, origin-checked messaging). | **[PARTIAL]** (`GAP-SEC-04` - the API is gated and the message bridge checks the sender; a separate context needs `GAP-PKG-01`) |
 | PRV-6 | Request bodies MUST be size-capped and abort-safe. | **[IMPLEMENTED]** |
-| PRV-7 | The preview security model (sandboxing, CSP, navigation restrictions) MUST be documented and enforced before live preview ships. | **[PLANNED]** (`GAP-SEC-04`) |
+| PRV-7 | The preview security model (sandboxing, CSP, navigation restrictions) MUST be documented and enforced before live preview ships. | **[IMPLEMENTED]** (`docs/security/preview-isolation.md`) |
 
 **Code:** `DevServer.start` (`allowExternal`, `permittedHosts`, Origin check, `API_CORS_HEADERS`), `readJsonBody`.
 

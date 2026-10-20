@@ -1582,6 +1582,9 @@ export class WebCompiler {
 
         window.addEventListener("message", (e) => {
           if (e.origin !== window.location.origin) return;
+          // GAP-SEC-04: the preview only listens to its parent (the Studio),
+          // not to anything else that shares the origin.
+          if (window.parent && e.source !== window.parent) return;
           if (!e.data) return;
           if (e.data.type === "nova:highlight") {
             updateOverlay(e.data.id);
@@ -1690,6 +1693,8 @@ export class WebCompiler {
 
         window.addEventListener('message', (e) => {
           if (e.origin !== window.location.origin) return;
+          // GAP-SEC-04: the preview only accepts messages from its parent.
+          if (window.parent && e.source !== window.parent) return;
           if (!e.data) return;
           if (e.data.type === 'nova:set_state') {
             window.setNovaState(e.data.key, e.data.value, false, e.data.action || 'Studio Inspector');
@@ -5974,7 +5979,7 @@ export function renderStudioHtml(appName: string, entryFile: string): string {
                 <span class="notch-camera"></span>
                 <span class="notch-speaker"></span>
               </div>
-              <iframe id="preview-frame" src="/" title="Nova Preview Canvas"></iframe>
+              <iframe id="preview-frame" src="/" title="Nova Preview Canvas" sandbox="allow-scripts allow-same-origin allow-forms"></iframe>
               <div id="device-hardware-home-bar" class="device-home-bar"></div>
             </div>
           </div>
@@ -9126,6 +9131,10 @@ export function renderStudioHtml(appName: string, entryFile: string): string {
 
     window.addEventListener('message', (e) => {
       if (e.origin !== window.location.origin) return;
+      // GAP-SEC-04: only the preview frame may drive the Studio. Without the
+      // source check, any same-origin page (another tab of the app) could
+      // post messages into it.
+      if (previewFrame && e.source !== previewFrame.contentWindow) return;
       if (!e.data) return;
       if (e.data.type === 'nova:select') {
         selectNode(e.data.id);
@@ -9259,6 +9268,89 @@ const API_CORS_HEADERS: Record<string, string> = {
   "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
   "Access-Control-Allow-Headers": "Content-Type, Authorization",
 };
+
+/** The paths that serve the Studio shell. */
+const STUDIO_PATHS = new Set(["/__nova_studio", "/studio"]);
+
+/**
+ * The Content-Security-Policy of the previewed page (GAP-SEC-04, PRV-7).
+ *
+ * The compiled app needs inline scripts (the action dispatcher) and inline
+ * styles (the compiled CSS); it never evaluates code, so `unsafe-eval` is not
+ * needed. Everything else is restricted to the dev server itself, and the
+ * preview may not frame other pages or navigate the top window.
+ */
+const PREVIEW_CSP = [
+  "default-src 'self'",
+  "script-src 'self' 'unsafe-inline'",
+  "style-src 'self' 'unsafe-inline'",
+  "img-src 'self' data: blob:",
+  "media-src 'self' data: blob:",
+  "font-src 'self' data:",
+  "connect-src 'self'",
+  "frame-ancestors 'self'",
+  "object-src 'none'",
+  "base-uri 'none'",
+  "form-action 'self'",
+].join("; ");
+
+/**
+ * The security headers of the previewed page (GAP-SEC-04, PRV-7).
+ */
+const PREVIEW_HEADERS: Record<string, string> = {
+  "Content-Security-Policy": PREVIEW_CSP,
+  "X-Content-Type-Options": "nosniff",
+  "Referrer-Policy": "same-origin",
+};
+
+/**
+ * The Content-Security-Policy of the Studio shell. The Studio may not embed
+ * anything from the network and may not navigate the top window either.
+ */
+const STUDIO_CSP = [
+  "default-src 'self'",
+  "script-src 'self' 'unsafe-inline'",
+  "style-src 'self' 'unsafe-inline'",
+  "img-src 'self' data: blob:",
+  "media-src 'self' data: blob:",
+  "font-src 'self' data:",
+  "connect-src 'self'",
+  "frame-src 'self'",
+  "frame-ancestors 'self'",
+  "object-src 'none'",
+  "base-uri 'none'",
+  "form-action 'self'",
+].join("; ");
+
+/**
+ * Is this request coming from the Studio (and not from the previewed site)?
+ *
+ * The Studio and the preview share one origin, so the *origin* cannot tell
+ * them apart. Two headers can:
+ *
+ * - The `User-Agent` says whether this is a browser at all. A local tool
+ *   (the CLI, curl, a test) is not a browser and cannot be the preview.
+ * - The `Referer` says which page made the call. It is a forbidden header,
+ *   so a page cannot forge it, and a browser sends it for a same-origin
+ *   request.
+ *
+ * So: a browser request is only accepted when its Referer names the Studio.
+ * A browser request without a Referer is refused - the caller asked for it
+ * to be hidden, so it cannot be attributed to the Studio.
+ */
+export function isStudioRequest(req: http.IncomingMessage): boolean {
+  const userAgent = String(req.headers["user-agent"] ?? "");
+  const isBrowser = userAgent.includes("Mozilla/");
+  if (!isBrowser) return true;
+
+  const referer = req.headers.referer;
+  if (!referer) return false;
+  try {
+    return STUDIO_PATHS.has(new URL(referer).pathname);
+  } catch {
+    return false;
+  }
+}
 
 // Content types for project asset files served to the preview (AST-01).
 const ASSET_MIME_TYPES: Record<string, string> = {
@@ -9754,6 +9846,26 @@ export class DevServer {
           }
         }
 
+        // GAP-SEC-04: the Studio and the previewed site share one origin, so
+        // the preview could call the API just like the Studio does. The
+        // `Referer` separates them: it is a **forbidden header**, so a page
+        // cannot forge it, and a browser always sends it for a same-origin
+        // request. A browser request that does not come from the Studio is
+        // refused; a request without browser headers (the CLI, curl, a test)
+        // is not a browser request at all and stays allowed.
+        if (isApiRoute && !isStudioRequest(req)) {
+          res.writeHead(403, { "Content-Type": "application/json; charset=utf-8", ...API_CORS_HEADERS });
+          res.end(
+            JSON.stringify({
+              success: false,
+              error:
+                "Forbidden: the preview may not use Nova's API. The preview and the Studio share an origin, " +
+                "so the server only accepts API calls that come from the Studio.",
+            })
+          );
+          return;
+        }
+
         // SSE endpoint
         if (parsedUrl === "/__nova_live") {
           res.writeHead(200, {
@@ -9785,6 +9897,11 @@ export class DevServer {
           res.writeHead(200, {
             "Content-Type": "text/html; charset=utf-8",
             "Cache-Control": "no-cache",
+            // GAP-SEC-04: the Studio may not load anything from the network.
+            "Content-Security-Policy": STUDIO_CSP,
+            "X-Content-Type-Options": "nosniff",
+            "Referrer-Policy": "same-origin",
+            "X-Frame-Options": "SAMEORIGIN",
           });
           res.end(studioHtml);
           return;
@@ -11249,7 +11366,7 @@ export class DevServer {
                 res.writeHead(200, {
                   "Content-Type": "text/html; charset=utf-8",
                   "X-Nova-Status": "stale-preview",
-                });
+                ...PREVIEW_HEADERS,                });
                 res.end(staleHtml);
                 return;
               }
@@ -11263,6 +11380,11 @@ export class DevServer {
               res.writeHead(200, {
                 "Content-Type": "text/html; charset=utf-8",
                 "X-Nova-Status": "fresh",
+                // GAP-SEC-04: the preview may not load anything from the
+                // network, frame other pages or navigate the top window.
+                "Content-Security-Policy": PREVIEW_CSP,
+                "X-Content-Type-Options": "nosniff",
+                "Referrer-Policy": "same-origin",
               });
               res.end(result.html);
               return;
@@ -11276,7 +11398,7 @@ export class DevServer {
               res.writeHead(200, {
                 "Content-Type": "text/html; charset=utf-8",
                 "X-Nova-Status": "stale-preview",
-              });
+              ...PREVIEW_HEADERS,              });
               res.end(staleHtml);
               return;
             }
@@ -11337,7 +11459,7 @@ export class DevServer {
               res.writeHead(200, {
                 "Content-Type": "text/html; charset=utf-8",
                 "X-Nova-Status": "stale-preview",
-              });
+              ...PREVIEW_HEADERS,              });
               res.end(staleHtml);
               return;
             }
@@ -11394,7 +11516,7 @@ export class DevServer {
             res.writeHead(200, {
               "Content-Type": "text/html; charset=utf-8",
               "X-Nova-Status": "stale-preview",
-            });
+            ...PREVIEW_HEADERS,            });
             res.end(lastGood);
           } else {
             res.writeHead(500, { "Content-Type": "text/plain; charset=utf-8" });
