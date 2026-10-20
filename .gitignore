@@ -17,3 +17,29 @@ Thumbs.db
 .vscode/
 .idea/
 *.log
+
+# Test scratch directories (created by integration tests; cleaned up on success,
+# but a failed/timed-out run can leave them behind).
+tmp-*
+phase1-*
+rt01-*
+rt02-*
+debug*
+media-ladder-*
+assets-fix*
+assets_fixes*
+cli-fix*
+suppressions-*
+export-ladder-*
+assets-sched*
+media_fixes*
+
+# Agent orchestration scratch (BRIEFING/DISPATCH/handoff notes)
+.agents/
+
+# VS Code extension build output (rebuild with editors/vscode/package.json)
+editors/vscode/out/
+editors/vscode/*.vsix
+
+# Raw scraped research notes (kept locally, not source)
+research docs/security.txt

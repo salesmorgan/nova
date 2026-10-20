@@ -4,11 +4,16 @@ import path from "node:path";
 export default defineConfig({
   test: {
     environment: "node",
+    exclude: ["**/node_modules/**", "**/dist/**"],
+    fileParallelism: false,
   },
   resolve: {
     alias: {
       "@nova/core": path.resolve(__dirname, "./packages/core/src/index.ts"),
       "@nova/diagnostics": path.resolve(__dirname, "./packages/diagnostics/src/index.ts"),
+      "@nova/motion": path.resolve(__dirname, "./packages/motion/src/index.ts"),
+      "@nova/media": path.resolve(__dirname, "./packages/media/src/index.ts"),
+      "@nova/assets": path.resolve(__dirname, "./packages/assets/src/index.ts"),
       "@nova/project-model": path.resolve(__dirname, "./packages/project-model/src/index.ts"),
       "@nova/language": path.resolve(__dirname, "./packages/language/src/index.ts"),
       "@nova/web-engine": path.resolve(__dirname, "./packages/web-engine/src/index.ts"),
