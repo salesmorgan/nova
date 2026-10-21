@@ -1828,6 +1828,8 @@ export class WebCompiler {
           }
         };
 
+        // The capture phase, like the Studio's element picker: the picker
+        // stops the propagation, and a bubble-phase handler would never run.
         document.addEventListener('click', function(event) {
           var target = event.target;
           var link = target && target.closest ? target.closest('a[href]') : null;
@@ -1838,7 +1840,7 @@ export class WebCompiler {
           if (!document.querySelector('template[data-nova-route="' + href + '"]')) return;
           event.preventDefault();
           window.__nova_navigate(href, true);
-        });
+        }, true);
 
         // The prefetch: hovering a link warms the cache for the route, so
         // the data is already there when the route appears.
@@ -2920,7 +2922,7 @@ ${customCssBlock}${responsiveCssBlock}${motionCssBlock}  </style>
     return `<${htmlTag}${attrStr}>${content}</${htmlTag}>`;
   }
 
-  private renderNode(
+  renderNode(
     node: ElementNode,
     componentResolver?: ComponentResolver,
     expansionDepth: number = 0,
@@ -4154,6 +4156,8 @@ export class ProjectPipeline {
         treeToRender = fillSlots(layoutDefinition.root, { default: [entryRoot] });
       }
     }
+    const hasRoutes =
+      !!manifest.routes && typeof manifest.routes === "object" && Object.keys(manifest.routes).length > 0;
     const html = compiler.compileToHtml(treeToRender, {
       title: manifest.name,
       enableLiveReload: options.enableLiveReload,
@@ -4172,9 +4176,45 @@ export class ProjectPipeline {
       motion: projectMotion,
     });
 
+    // The routes: every route's markup is emitted as a template, so the
+    // runtime can switch the route without a reload. The exported app is where
+    // this matters: the Studio's preview consumes the clicks (the element
+    // picker), but the exported app is a normal page.
+    let htmlWithRoutes = html;
+    if (hasRoutes && graph) {
+      const templates: string[] = [];
+      const routeLoads: Record<string, { loads: string[] }> = {};
+      for (const [route, file] of Object.entries(manifest.routes!)) {
+        if (typeof file !== "string" || file.length === 0) continue;
+        const componentName = path.basename(file).replace(/\.nv$/i, "");
+        const routeRoot = graph.getComponent(componentName)?.root;
+        if (!routeRoot) continue;
+        const routeAbs = path.resolve(projectDir, file);
+        const routeState = ProjectPipeline.parseCache.get(routeAbs)?.parseResult.state;
+        const built = initialStateOf(routeState);
+        const routeHtml = compiler.renderNode(
+          routeRoot,
+          (name: string) => graph.getComponent(name)?.root,
+          0,
+          undefined,
+          options.enableStudioBridge === true,
+          built.state as Record<string, string | number | boolean>,
+          undefined
+        );
+        templates.push(`<template data-nova-route="${escapeHtml(route)}">${routeHtml}</template>`);
+        routeLoads[route] = { loads: Object.values(built.loads) };
+      }
+      if (templates.length > 0) {
+        const script = `<script>window.__nova_routes=${safeJsonForScript(routeLoads)};</script>`;
+        htmlWithRoutes = html.includes("</body>")
+          ? html.replace("</body>", `${templates.join("")}\n${script}\n</body>`)
+          : html + templates.join("") + script;
+      }
+    }
+
     return {
       success: true,
-      html,
+      html: htmlWithRoutes,
       manifest,
       graph,
       diagnostics,
