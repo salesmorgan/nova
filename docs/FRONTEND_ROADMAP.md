@@ -139,14 +139,25 @@ bundler, the 3D engine, the icon set) get **integrated**.
    label ✅. An unknown name is **visible** ✅ - a dashed circle with
    the name the author wrote ✅, never a silent blank ✅.
 3. **The design panel** ✅ - one panel with the **fonts** ✅, the
-   **palette** ✅ and the **gradient** ✅. The font picker lists the
-   catalog with the real family names ✅ and marks the ones the project
-   already has ✅; the palette edits the theme tokens ✅; the gradient
-   editor takes **as many stops as you like** ✅ (a linear or a radial
-   one ✅, with an angle ✅) and can put the gradient on the page
-   ✅ or straight onto the selected section ✅. The preview now
-   receives the design tokens ✅ - it used to drop them ✅, so the
-   panel changed nothing the author could see ✅.
+   **palette** ✅ and the **gradient** ✅, in **three font
+   sections** ✅:
+   - **Fonts** ✅ - the fonts the project has, each shown in **its own
+     typeface** ✅ (the sample is rendered with a real `@font-face`      against the project's own font file ✅, so the preview is the
+     truth ✅, not a name in a list ✅).
+   - **Downloading** ✅ - the catalog, searchable ✅, with a
+     **Download** button per family ✅. The download happens **in the
+     Studio** ✅: the file is fetched and self-hosted ✅, and the
+     manifest is updated ✅ - the same code the CLI uses ✅, so the
+     panel and the terminal behave the same ✅.
+   - **Downloads** ✅ - what the project has ✅, with the file it
+     came from ✅ and the font to use for the page ✅.
+
+   The palette edits the theme tokens ✅; the gradient editor takes **as
+   many stops as you like** ✅ (a linear or a radial one ✅, with an
+   angle ✅), shows a **live preview** ✅ of the gradient itself    ✅, and can put it on the page ✅ or straight onto the selected
+   section ✅. The preview now receives the design tokens ✅ - it
+   used to drop them ✅, so the panel changed nothing the author could
+   see ✅.
 4. **Gradients on the sections** ✅ - the gradient is a normal
    `background-image` style ✅, so a section, a card or any element can
    carry one ✅.

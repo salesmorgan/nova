@@ -54,6 +54,7 @@ import { classifyEdit, threeWayMerge } from "./merge.js";
 import { generateImageLadder, generateImagePlaceholder, generateVideoRenditions, readImageInfo } from "./media.js";
 import { findNovaIcon, novaIconNames } from "./icons.js";
 import { novaFontCatalog } from "./font-catalog.js";
+import { downloadFontFile, addFontToManifest } from "./font-download.js";
 import { createMediaEngine } from "@nova/media";
 import type { MediaEngine, MediaEngineStats } from "@nova/media";
 import { PipelineScheduler } from "./pipeline.scheduler.js";
@@ -3633,6 +3634,7 @@ ${customCssBlock}${responsiveCssBlock}${motionCssBlock}
 
 export { novaIconNames } from "./icons.js";
 export { novaFontCatalog, findNovaFontFamily, googleFontsCssUrl, NOVA_FONT_CATALOG } from "./font-catalog.js";
+export { downloadFontFile, addFontToManifest, fontSlug } from "./font-download.js";
 
 export const MAX_SOURCE_FILE_BYTES = 5 * 1024 * 1024; // 5 MB ceiling for single source file
 
@@ -9697,11 +9699,47 @@ export function renderStudioHtml(appName: string, entryFile: string): string {
       return wrap;
     }
 
+    /**
+     * A preview of a font, in that font. The Studio's own document needs the
+     * @font-face for it - the font file is served by the same origin as the
+     * project, so the preview needs no download of its own.
+     */
+    function fontPreviewStyle() {
+      if (document.getElementById('__nova_font_preview_faces')) return;
+      const style = document.createElement('style');
+      style.id = '__nova_font_preview_faces';
+      document.head.appendChild(style);
+    }
+
+    function ensureFontFace(family, source) {
+      fontPreviewStyle();
+      const style = document.getElementById('__nova_font_preview_faces');
+      const rule = '@font-face { font-family: "' + family + '"; src: url("/' + source + '") format("woff2"); font-display: swap; }';
+      if (style.textContent.indexOf(rule) >= 0) return;
+      style.textContent = style.textContent + '\\n' + rule;
+    }
+
+    function fontPreview(family, source, sample) {
+      if (source) ensureFontFace(family, source);
+      const box = document.createElement('div');
+      box.style.cssText = 'background:#0f172a;border:1px solid #334155;border-radius:8px;padding:8px 10px;margin-bottom:6px;';
+      const name = document.createElement('div');
+      name.textContent = family;
+      name.style.cssText = 'font-size:10px;color:#94a3b8;text-transform:uppercase;letter-spacing:0.05em;';
+      const text = document.createElement('div');
+      text.textContent = sample || 'The quick brown fox jumps over the lazy dog';
+      text.style.cssText = 'font-size:15px;color:#e2e8f0;margin-top:4px;line-height:1.3;' +
+        (family ? 'font-family: "' + family + '", sans-serif;' : '');
+      box.appendChild(name);
+      box.appendChild(text);
+      return box;
+    }
+
     async function openDesignPanel() {
       closeDesignPanel();
       const panel = document.createElement('div');
       panel.id = '__nova_design_panel';
-      panel.style.cssText = 'position:fixed;top:64px;right:16px;z-index:1000001;width:360px;max-height:78vh;display:flex;flex-direction:column;background:#1e293b;border:1px solid #334155;border-radius:12px;box-shadow:0 20px 60px rgba(0,0,0,0.6);color:#e2e8f0;font-family:-apple-system,BlinkMacSystemFont,Segoe UI,sans-serif;overflow:hidden;';
+      panel.style.cssText = 'position:fixed;top:64px;right:16px;z-index:1000001;width:380px;max-height:80vh;display:flex;flex-direction:column;background:#1e293b;border:1px solid #334155;border-radius:12px;box-shadow:0 20px 60px rgba(0,0,0,0.6);color:#e2e8f0;font-family:-apple-system,BlinkMacSystemFont,Segoe UI,sans-serif;overflow:hidden;';
 
       const header = document.createElement('div');
       header.style.cssText = 'display:flex;align-items:center;justify-content:space-between;padding:12px 14px;border-bottom:1px solid #334155;';
@@ -9732,14 +9770,28 @@ export function renderStudioHtml(appName: string, entryFile: string): string {
 
       document.body.appendChild(panel);
 
-      // ---- The fonts ----
+      const installed = currentFonts || [];
+      const installedFamilies = installed.map(function (font) { return String(font.family); });
+
+      // ---- 1. Fonts: the ones the project has, with a preview ----
       body.appendChild(designSectionTitle('Fonts'));
-      const fontSelect = document.createElement('select');
-      fontSelect.style.cssText = 'width:100%;background:#0f172a;border:1px solid #334155;border-radius:6px;color:#e2e8f0;padding:5px 8px;font-size:13px;';
-      const fontNote = document.createElement('div');
-      fontNote.style.cssText = 'font-size:11px;color:#94a3b8;margin-top:4px;';
-      body.appendChild(fontSelect);
-      body.appendChild(fontNote);
+      const fontsBox = document.createElement('div');
+      body.appendChild(fontsBox);
+
+      // ---- 2. Downloading: the catalog ----
+      body.appendChild(designSectionTitle('Downloading'));
+      const search = document.createElement('input');
+      search.type = 'text';
+      search.placeholder = 'Search the catalog...';
+      search.style.cssText = 'width:100%;background:#0f172a;border:1px solid #334155;border-radius:6px;color:#e2e8f0;padding:5px 8px;font-size:12px;margin-bottom:6px;';
+      body.appendChild(search);
+      const downloadingBox = document.createElement('div');
+      body.appendChild(downloadingBox);
+
+      // ---- 3. Downloads: what is already in the project ----
+      body.appendChild(designSectionTitle('Downloads'));
+      const downloadsBox = document.createElement('div');
+      body.appendChild(downloadsBox);
 
       // ---- The palette ----
       body.appendChild(designSectionTitle('Palette'));
@@ -9764,6 +9816,23 @@ export function renderStudioHtml(appName: string, entryFile: string): string {
       stopsBox.style.cssText = 'display:flex;flex-direction:column;gap:6px;margin-bottom:8px;';
       body.appendChild(stopsBox);
 
+      // The gradient's own preview.
+      const gradientPreview = document.createElement('div');
+      gradientPreview.style.cssText = 'height:44px;border-radius:8px;border:1px solid #334155;margin-bottom:8px;';
+      body.appendChild(gradientPreview);
+
+      function gradientValue() {
+        const stops = gradient.colors.map(function (c) { return String(c).trim(); }).filter(function (c) { return c.length > 0; });
+        if (stops.length < 2) return 'none';
+        return gradient.type === 'radial'
+          ? 'radial-gradient(circle at 50% 0%, ' + stops.join(', ') + ')'
+          : 'linear-gradient(' + (Number(gradient.angle) || 0) + 'deg, ' + stops.join(', ') + ')';
+      }
+      function renderGradientPreview() {
+        gradientPreview.style.backgroundImage = gradientValue();
+      }
+      renderGradientPreview();
+
       const gradientKind = document.createElement('select');
       gradientKind.style.cssText = 'width:100%;background:#0f172a;border:1px solid #334155;border-radius:6px;color:#e2e8f0;padding:4px 8px;font-size:12px;';
       ['linear', 'radial'].forEach(function (kind) {
@@ -9773,7 +9842,7 @@ export function renderStudioHtml(appName: string, entryFile: string): string {
         gradientKind.appendChild(opt);
       });
       gradientKind.value = gradient.type;
-      gradientKind.addEventListener('change', function () { gradient.type = gradientKind.value; });
+      gradientKind.addEventListener('change', function () { gradient.type = gradientKind.value; renderGradientPreview(); });
       body.appendChild(designRow('Type', gradientKind));
 
       const angleInput = document.createElement('input');
@@ -9782,7 +9851,7 @@ export function renderStudioHtml(appName: string, entryFile: string): string {
       angleInput.max = '360';
       angleInput.value = String(gradient.angle);
       angleInput.style.cssText = 'width:82px;background:#0f172a;border:1px solid #334155;border-radius:6px;color:#e2e8f0;padding:4px 6px;font-size:12px;';
-      angleInput.addEventListener('change', function () { gradient.angle = Number(angleInput.value) || 0; });
+      angleInput.addEventListener('change', function () { gradient.angle = Number(angleInput.value) || 0; renderGradientPreview(); });
       body.appendChild(designRow('Angle', angleInput));
 
       function renderStops() {
@@ -9790,7 +9859,7 @@ export function renderStudioHtml(appName: string, entryFile: string): string {
         gradient.colors.forEach(function (color, index) {
           const row = document.createElement('div');
           row.style.cssText = 'display:flex;align-items:center;gap:6px;';
-          const picker = designColorInput(color, function (value) { gradient.colors[index] = value; });
+          const picker = designColorInput(color, function (value) { gradient.colors[index] = value; renderGradientPreview(); });
           picker.style.flex = '1';
           const remove = document.createElement('button');
           remove.type = 'button';
@@ -9800,6 +9869,7 @@ export function renderStudioHtml(appName: string, entryFile: string): string {
             if (gradient.colors.length <= 2) { showMediaToast('A gradient needs at least two colours.', true); return; }
             gradient.colors.splice(index, 1);
             renderStops();
+            renderGradientPreview();
           });
           row.appendChild(picker);
           row.appendChild(remove);
@@ -9812,6 +9882,7 @@ export function renderStudioHtml(appName: string, entryFile: string): string {
         add.addEventListener('click', function () {
           gradient.colors.push('#ec4899');
           renderStops();
+          renderGradientPreview();
         });
         stopsBox.appendChild(add);
       }
@@ -9823,11 +9894,8 @@ export function renderStudioHtml(appName: string, entryFile: string): string {
       applyGradient.style.cssText = 'width:100%;background:transparent;border:1px solid #334155;color:#e2e8f0;border-radius:6px;padding:7px;font-size:12px;cursor:pointer;margin-top:4px;';
       applyGradient.addEventListener('click', function () {
         if (!selectedId) { showMediaToast('Select an element first.', true); return; }
-        const stops = gradient.colors.map(function (c) { return String(c).trim(); }).filter(function (c) { return c.length > 0; });
-        if (stops.length < 2) { showMediaToast('A gradient needs at least two colours.', true); return; }
-        const value = gradient.type === 'radial'
-          ? 'radial-gradient(circle at 50% 0%, ' + stops.join(', ') + ')'
-          : 'linear-gradient(' + (Number(gradient.angle) || 0) + 'deg, ' + stops.join(', ') + ')';
+        const value = gradientValue();
+        if (value === 'none') { showMediaToast('A gradient needs at least two colours.', true); return; }
         applyOp({ type: 'set_style', targetId: selectedId, property: 'background-image', value: value });
         applyOp({ type: 'set_style', targetId: selectedId, property: 'background-size', value: 'cover' });
         showMediaToast('The gradient is on the selected element.');
@@ -9843,40 +9911,132 @@ export function renderStudioHtml(appName: string, entryFile: string): string {
       } catch (err) {
         families = [];
       }
-      const installed = currentFonts || [];
-      const installedFamily = installed.length > 0 ? installed[0].family : '';
-      fontSelect.innerHTML = '';
-      families.forEach(function (font) {
-        const opt = document.createElement('option');
-        opt.value = font.family;
-        opt.textContent = font.family + (font.installed ? '  (installed)' : '');
-        fontSelect.appendChild(opt);
-      });
-      if (installedFamily) {
-        for (let i = 0; i < fontSelect.options.length; i++) {
-          if (fontSelect.options[i].value === installedFamily) { fontSelect.selectedIndex = i; break; }
-        }
-      }
-      fontNote.textContent = installedFamily
-        ? 'The page uses ' + installedFamily + '. Add another with: nova fonts add "<family>"'
-        : 'No font is installed yet. Add one with: nova fonts add "<family>"';
 
-      fontSelect.addEventListener('change', function () {
-        const family = fontSelect.value;
-        const entry = installed.filter(function (f) { return f.family === family; })[0];
-        if (!entry) {
-          fontNote.textContent = family + ' is not in this project yet. Run: nova fonts add "' + family + '"';
+      function renderFonts() {
+        fontsBox.innerHTML = '';
+        if (!installed.length) {
+          const empty = document.createElement('div');
+          empty.textContent = 'No font is in this project yet. Download one below.';
+          empty.style.cssText = 'font-size:12px;color:#94a3b8;';
+          fontsBox.appendChild(empty);
           return;
         }
-        fontNote.textContent = 'The page will use ' + family + '.';
-      });
+        installed.forEach(function (font) {
+          const box = fontPreview(font.family, font.source);
+          const use = document.createElement('button');
+          use.type = 'button';
+          use.textContent = installedFamilies[0] === font.family ? 'The page uses this font' : 'Use for the page';
+          use.style.cssText = 'width:100%;background:transparent;border:1px solid #334155;color:#e2e8f0;border-radius:6px;padding:5px;font-size:11px;cursor:pointer;margin-bottom:10px;' +
+            (installedFamilies[0] === font.family ? 'opacity:0.5;cursor:default;' : '');
+          if (installedFamilies[0] !== font.family) {
+            use.addEventListener('click', function () {
+              chosenFont = font;
+              renderFonts();
+              saveBtn.textContent = 'Save the font';
+            });
+          }
+          box.appendChild(use);
+          fontsBox.appendChild(box);
+        });
+      }
+
+      function renderDownloads() {
+        downloadsBox.innerHTML = '';
+        if (!installed.length) {
+          const empty = document.createElement('div');
+          empty.textContent = 'Nothing downloaded yet.';
+          empty.style.cssText = 'font-size:12px;color:#94a3b8;';
+          downloadsBox.appendChild(empty);
+          return;
+        }
+        installed.forEach(function (font) {
+          const row = document.createElement('div');
+          row.style.cssText = 'display:flex;align-items:center;gap:8px;padding:5px 0;border-bottom:1px solid #1e293b;font-size:12px;';
+          const name = document.createElement('span');
+          name.textContent = font.family;
+          name.style.cssText = 'flex:1;color:#e2e8f0;';
+          const source = document.createElement('span');
+          source.textContent = font.source || '';
+          source.style.cssText = 'color:#64748b;font-size:10px;';
+          row.appendChild(name);
+          row.appendChild(source);
+          downloadsBox.appendChild(row);
+        });
+      }
+
+      function renderDownloading() {
+        downloadingBox.innerHTML = '';
+        const wanted = String(search.value || '').trim().toLowerCase();
+        const list = families.filter(function (font) {
+          if (!wanted) return true;
+          return String(font.family).toLowerCase().indexOf(wanted) >= 0;
+        }).slice(0, 40);
+        if (!list.length) {
+          const empty = document.createElement('div');
+          empty.textContent = 'No family matches that search.';
+          empty.style.cssText = 'font-size:12px;color:#94a3b8;';
+          downloadingBox.appendChild(empty);
+          return;
+        }
+        list.forEach(function (font) {
+          const row = document.createElement('div');
+          row.style.cssText = 'display:flex;align-items:center;gap:8px;padding:4px 0;font-size:12px;';
+          const name = document.createElement('span');
+          name.textContent = font.family;
+          name.style.cssText = 'flex:1;color:#e2e8f0;';
+          const category = document.createElement('span');
+          category.textContent = font.category;
+          category.style.cssText = 'color:#64748b;font-size:10px;';
+          const button = document.createElement('button');
+          button.type = 'button';
+          button.textContent = font.installed ? 'Downloaded' : 'Download';
+          button.style.cssText = 'background:' + (font.installed ? 'transparent' : '#2563eb') + ';border:1px solid #334155;color:' + (font.installed ? '#64748b' : '#fff') + ';border-radius:6px;padding:3px 8px;font-size:11px;cursor:' + (font.installed ? 'default' : 'pointer') + ';';
+          if (!font.installed) {
+            button.addEventListener('click', function () {
+              button.textContent = 'Downloading...';
+              button.disabled = true;
+              fetch('/__nova_api/fonts/add', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ family: font.family })
+              })
+                .then(function (res) { return res.json(); })
+                .then(function (data) {
+                  if (!data || !data.success) {
+                    button.textContent = 'Download';
+                    button.disabled = false;
+                    showMediaToast('Could not download: ' + ((data && data.error) || 'unknown error'), true);
+                    return;
+                  }
+                  currentFonts = data.fonts || [];
+                  showMediaToast('Downloaded ' + data.family + ' (' + Math.round((data.bytes || 0) / 1024) + ' kB).');
+                  openDesignPanel();
+                })
+                .catch(function (err) {
+                  button.textContent = 'Download';
+                  button.disabled = false;
+                  showMediaToast('Could not download: ' + (err && err.message ? err.message : String(err)), true);
+                });
+            });
+          }
+          row.appendChild(name);
+          row.appendChild(category);
+          row.appendChild(button);
+          downloadingBox.appendChild(row);
+        });
+      }
+
+      search.addEventListener('input', renderDownloading);
+      renderFonts();
+      renderDownloads();
+      renderDownloading();
 
       // ---- Saving ----
+      let chosenFont = installed.length > 0 ? installed[0] : null;
       saveBtn.addEventListener('click', async function () {
         saveBtn.textContent = 'Saving...';
         tokens.gradient = { type: gradient.type, angle: Number(gradient.angle) || 0, colors: gradient.colors.slice() };
-        const chosen = fontSelect.value;
-        const entry = installed.filter(function (f) { return f.family === chosen; })[0];
+        const fonts = chosenFont ? [chosenFont] : installed;
         try {
           const res = await fetch('/__nova_api/theme', {
             method: 'POST',
@@ -9884,12 +10044,13 @@ export function renderStudioHtml(appName: string, entryFile: string): string {
             body: JSON.stringify({
               theme: currentTheme,
               themeTokens: tokens,
-              fonts: entry ? [entry] : undefined
+              fonts: fonts
             })
           });
           const data = await res.json();
           if (data.success) {
             currentThemeTokens = data.themeTokens || tokens;
+            if (Array.isArray(data.fonts)) currentFonts = data.fonts;
             saveBtn.textContent = 'Saved';
             if (previewFrame) previewFrame.src = previewFrame.src;
             setTimeout(function () { saveBtn.textContent = 'Save to project'; }, 1200);
@@ -10877,6 +11038,11 @@ export class DevServer {
   private lastGoodHtmlByRoute = new Map<string, string>();
   private boundPort = 0;
   public readonly host = "127.0.0.1";
+  /**
+   * The fetch the font downloader uses. It is a seam for the tests: no test
+   * ever touches the network.
+   */
+  public fontFetchImpl?: typeof fetch;
 
   private getLastGoodHtml(routeKey: string): string | undefined {
     return this.lastGoodHtmlByRoute.get(routeKey);
@@ -12734,6 +12900,61 @@ export class DevServer {
               families: novaFontCatalog().map((font) => ({ ...font, installed: installed.has(font.family) })),
             })
           );
+          return;
+        }
+
+        // Studio API: download a font and self-host it. The same code the
+        // CLI uses, so the design panel and the terminal behave the same.
+        if (parsedUrl === "/__nova_api/fonts/add" && req.method === "POST") {
+          let fontBody: any = undefined;
+          try {
+            fontBody = (await readJsonBody(req)) as any;
+            const body = fontBody;
+            if (!this.projectDir) {
+              res.writeHead(400, { "Content-Type": "application/json; charset=utf-8", ...API_CORS_HEADERS });
+              res.end(JSON.stringify({ success: false, error: "No project directory available" }));
+              return;
+            }
+            if (!body || typeof body.family !== "string" || body.family.trim().length === 0) {
+              res.writeHead(400, { "Content-Type": "application/json; charset=utf-8", ...API_CORS_HEADERS });
+              res.end(JSON.stringify({ success: false, error: "family is required" }));
+              return;
+            }
+            const weight = typeof body.weight === "number" && body.weight > 0 ? body.weight : undefined;
+            const downloaded = await downloadFontFile({
+              family: body.family,
+              weight,
+              projectDir: this.projectDir,
+              fetchImpl: this.fontFetchImpl,
+            });
+            if (!downloaded.ok) {
+              res.writeHead(400, { "Content-Type": "application/json; charset=utf-8", ...API_CORS_HEADERS });
+              res.end(JSON.stringify({ success: false, error: downloaded.error }));
+              return;
+            }
+            const added = addFontToManifest(this.projectDir, downloaded.family, downloaded.source, [weight ?? 400]);
+            if (!added.ok) {
+              res.writeHead(400, { "Content-Type": "application/json; charset=utf-8", ...API_CORS_HEADERS });
+              res.end(JSON.stringify({ success: false, error: added.error }));
+              return;
+            }
+            this.manifest = JSON.parse(fs.readFileSync(path.join(this.projectDir, "nova.project.json"), "utf-8"));
+            ProjectPipeline.invalidateProject();
+            this.notifyUpdate(path.join(this.projectDir, "nova.project.json"), true);
+            res.writeHead(200, { "Content-Type": "application/json; charset=utf-8", ...API_CORS_HEADERS });
+            res.end(
+              JSON.stringify({
+                success: true,
+                family: downloaded.family,
+                source: downloaded.source,
+                bytes: downloaded.bytes,
+                fonts: this.manifest?.settings?.fonts || [],
+              })
+            );
+          } catch (err: any) {
+            res.writeHead(400, { "Content-Type": "application/json; charset=utf-8", ...API_CORS_HEADERS });
+            res.end(JSON.stringify({ success: false, error: err?.message || String(err) }));
+          }
           return;
         }
 

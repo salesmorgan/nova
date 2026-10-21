@@ -1,6 +1,14 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { novaFontCatalog, findNovaFontFamily, googleFontsCssUrl } from "@nova/web-engine";
+import {
+  novaFontCatalog,
+  findNovaFontFamily,
+  downloadFontFile,
+  addFontToManifest,
+  fontSlug,
+} from "@nova/web-engine";
+
+export { fontSlug };
 
 /**
  * The font commands (F-40).
@@ -36,14 +44,6 @@ function readManifest(cwd: string): any {
   }
 }
 
-/** A file-safe name for a family: "Playfair Display" -> "playfair-display". */
-export function fontSlug(family: string): string {
-  return String(family || "")
-    .trim()
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, "-")
-    .replace(/^-+|-+$/g, "");
-}
 
 /** `nova fonts list` */
 export function fontsListResult(cwd: string, options: { json?: boolean } = {}): FontsListResult {
@@ -90,35 +90,6 @@ export function fontsListResult(cwd: string, options: { json?: boolean } = {}): 
   return { ok: true, exitCode: 0, output: lines.join("\n").trimEnd() };
 }
 
-/**
- * The woff2 URLs in a Google Fonts stylesheet.
- *
- * The stylesheet is CSS with one `@font-face` per weight and per style; the
- * `latin` subset is the one a product page wants.
- */
-export function parseFontFaceUrls(css: string): { url: string; weight: string; style: string }[] {
-  const faces: { url: string; weight: string; style: string }[] = [];
-  const blocks = css.split("@font-face").slice(1);
-  for (const block of blocks) {
-    const url = block.match(/url\((https:\/\/[^)]+\.woff2)\)/);
-    if (!url) continue;
-    const weight = block.match(/font-weight:\s*([0-9 ]+)/);
-    const style = block.match(/font-style:\s*(\w+)/);
-    faces.push({
-      url: url[1],
-      weight: weight ? weight[1].trim().split(/\s+/).pop() || "400" : "400",
-      style: style ? style[1] : "normal",
-    });
-  }
-  return faces;
-}
-
-/** The family name in a Google Fonts stylesheet. */
-export function parseFontFamily(css: string): string {
-  const match = css.match(/font-family:\s*'([^']+)'/);
-  return match ? match[1] : "";
-}
-
 export interface FontAddOptions {
   family: string;
   /** The weight to self-host. Defaults to the family's regular (400). */
@@ -152,97 +123,26 @@ export async function fontAddResult(
   const weight = options.weight && options.weight > 0 ? options.weight : 400;
   const styles = known ? known.styles : ["normal" as const];
 
-  const doFetch = options.fetchImpl ?? (globalThis.fetch as typeof fetch);
-  let css: string;
-  try {
-    const cssUrl = googleFontsCssUrl(known ? known.family : family, [weight], styles as any);
-    const res = await doFetch(cssUrl, {
-      headers: {
-        // A modern UA, so the API answers with woff2 rather than ttf.
-        "User-Agent":
-          "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36",
-      },
-    });
-    if (!res.ok) {
-      return {
-        ok: false,
-        exitCode: 1,
-        output: "",
-        error: `Could not fetch the font '${family}' (HTTP ${res.status}).`,
-      };
-    }
-    css = await res.text();
-  } catch (err: any) {
-    return {
-      ok: false,
-      exitCode: 1,
-      output: "",
-      error: `Could not fetch the font '${family}': ${err?.message || String(err)}`,
-    };
+  const downloaded = await downloadFontFile({
+    family,
+    weight: options.weight,
+    projectDir: cwd,
+    fetchImpl: options.fetchImpl,
+  });
+  if (!downloaded.ok) {
+    return { ok: false, exitCode: 1, output: "", error: downloaded.error || "Could not add the font." };
   }
-
-  const realFamily = parseFontFamily(css) || (known ? known.family : family);
-  const faces = parseFontFaceUrls(css);
-  const face = faces.find((f) => f.style === "normal" && f.weight === String(weight)) ?? faces[0];
-  if (!face) {
-    return {
-      ok: false,
-      exitCode: 1,
-      output: "",
-      error: `The font '${family}' was found, but it has no downloadable file.`,
-    };
+  const added = addFontToManifest(cwd, downloaded.family, downloaded.source, [options.weight ?? 400]);
+  if (!added.ok) {
+    return { ok: false, exitCode: 1, output: "", error: added.error || "Could not update the manifest." };
   }
-
-  let bytes: Uint8Array;
-  try {
-    const res = await doFetch(face.url, { headers: { "User-Agent": "Mozilla/5.0" } });
-    if (!res.ok) {
-      return {
-        ok: false,
-        exitCode: 1,
-        output: "",
-        error: `Could not download the font file (HTTP ${res.status}).`,
-      };
-    }
-    bytes = new Uint8Array(await res.arrayBuffer());
-  } catch (err: any) {
-    return {
-      ok: false,
-      exitCode: 1,
-      output: "",
-      error: `Could not download the font file: ${err?.message || String(err)}`,
-    };
-  }
-  if (bytes.byteLength === 0) {
-    return { ok: false, exitCode: 1, output: "", error: "The downloaded font file was empty." };
-  }
-
-  // The font is self-hosted: the file lives in the project's assets.
-  const assetsDir = path.join(cwd, "assets", "fonts");
-  fs.mkdirSync(assetsDir, { recursive: true });
-  const fileName = `${fontSlug(realFamily)}-${weight}.woff2`;
-  const absPath = path.join(assetsDir, fileName);
-  fs.writeFileSync(absPath, bytes);
-  const relative = `assets/fonts/${fileName}`;
-
-  // The manifest points at it.
-  manifest.settings = manifest.settings || {};
-  const fonts = Array.isArray(manifest.settings.fonts) ? manifest.settings.fonts : [];
-  const existing = fonts.findIndex((font: any) => String(font?.family) === realFamily);
-  const entry = {
-    family: realFamily,
-    source: relative,
-    weights: [weight],
-    style: "normal",
-    display: "swap",
-  };
-  if (existing >= 0) fonts[existing] = { ...fonts[existing], ...entry };
-  else fonts.push(entry);
-  manifest.settings.fonts = fonts;
-  fs.writeFileSync(path.join(cwd, MANIFEST), JSON.stringify(manifest, null, 2) + "\n", "utf-8");
 
   const output = options.json
-    ? JSON.stringify({ success: true, family: realFamily, source: relative, bytes: bytes.byteLength }, null, 2)
-    : `Added ${realFamily} (${weight}) as ${relative} (${Math.round(bytes.byteLength / 1024)} kB).\nIt is self-hosted: the page never calls out to a font CDN.`;
+    ? JSON.stringify(
+        { success: true, family: downloaded.family, source: downloaded.source, bytes: downloaded.bytes },
+        null,
+        2
+      )
+    : `Added ${downloaded.family} (${weight}) as ${downloaded.source} (${Math.round(downloaded.bytes / 1024)} kB).\nIt is self-hosted: the page never calls out to a font CDN.`;
   return { ok: true, exitCode: 0, output };
 }
