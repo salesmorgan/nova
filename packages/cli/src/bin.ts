@@ -28,6 +28,7 @@ import {
   addPackageResult,
   listPackagesResult,
   removePackageResult,
+  packagesPermissionsResult,
   mediaProject,
   mediaStreamProject,
   mediaSpriteProject,
@@ -56,6 +57,7 @@ Commands:
   security          Scan for secrets and dependency risks (see Security options)
   add <package>     Install a package into the project (never runs install scripts)
   packages          List or remove the packages of the project
+                    (list, remove, permissions)
   deploy            Publish the project (see Deploy options)
   lsp               Start the Nova language server on stdio (JSON-RPC for editors)
   build             Compile .nv component into HTML/CSS (--minify, --optimize-assets)
@@ -724,10 +726,16 @@ switch (command) {
     break;
   }
   case "packages": {
-    // `nova packages list` / `nova packages remove <pkg>`
+    // `nova packages list` / `nova packages remove <pkg>` / `nova packages permissions`
     const sub = args[1];
     if (sub === "list" || sub === undefined) {
       const result = listPackagesResult(process.cwd(), { json: args.includes("--json") });
+      process.stdout.write(result.output.endsWith("\n") ? result.output : `${result.output}\n`);
+      if (!result.ok) process.exit(result.exitCode);
+      break;
+    }
+    if (sub === "permissions") {
+      const result = packagesPermissionsResult(process.cwd(), { json: args.includes("--json") });
       process.stdout.write(result.output.endsWith("\n") ? result.output : `${result.output}\n`);
       if (!result.ok) process.exit(result.exitCode);
       break;

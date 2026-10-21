@@ -76,6 +76,16 @@ import {
   writeManifest,
 } from "./packages.js";
 import type { ProjectPackage } from "./packages.js";
+import {
+  CAPABILITY_INSTALL_SCRIPT,
+  PERMISSION_CONFIG_FILE,
+  grantsFor,
+  isGranted,
+  loadPermissions,
+  readDeclaredCapabilities,
+  readInstallScripts,
+  runPackageScript,
+} from "./permissions.js";
 
 export function initProjectResult(projectDir: string, projectName: string): CommandResult {
   try {
@@ -1832,6 +1842,27 @@ export function addPackageResult(
   manifest.packages = packages;
   writeManifest(root, manifest);
 
+  // The install script of the package did **not** run (PERM-2). If the
+  // project granted it explicitly, run it now - and only for this package.
+  const packageDir = path.join(root, "node_modules", ...installedName.split("/"));
+  const scripts = readInstallScripts(packageDir);
+  const store = loadPermissions(root);
+  const scriptApproved =
+    scripts.length > 0 && isGranted(store, installedName, CAPABILITY_INSTALL_SCRIPT);
+  let scriptRan = false;
+  let scriptError: string | undefined;
+  if (scripts.length > 0 && scriptApproved) {
+    try {
+      // The scripts the package actually declares, in the lifecycle order.
+      for (const script of scripts) {
+        runPackageScript(packageDir, script);
+      }
+      scriptRan = true;
+    } catch (err) {
+      scriptError = err instanceof Error ? err.message : String(err);
+    }
+  }
+
   const installed = readProjectPackages(root);
   if (options.json === true) {
     return {
@@ -1846,6 +1877,26 @@ export function addPackageResult(
   const lines: string[] = ["", `Added ${installedName}`];
   lines.push(`  Version: ${entry?.installed ?? packages[installedName]}`);
   lines.push(`  Manifest: ${MANIFEST_FILE}`);
+  if (scripts.length > 0) {
+    if (scriptApproved) {
+      lines.push(
+        scriptRan
+          ? `  Install script: ran (approved in ${PERMISSION_CONFIG_FILE})`
+          : `  Install script: FAILED - ${scriptError ?? "unknown error"}`
+      );
+    } else {
+      lines.push(
+        `  Install script: NOT run - ${installedName} declares ${scripts.join(", ")}`
+      );
+      lines.push(
+        `    Grant it in ${PERMISSION_CONFIG_FILE} if the package really needs it:`
+      );
+      lines.push(`      [[permissions]]`);
+      lines.push(`      package = "${installedName}"`);
+      lines.push(`      capability = "${CAPABILITY_INSTALL_SCRIPT}"`);
+      lines.push(`      reason = "why the package needs it"`);
+    }
+  }
   lines.push("");
   return { exitCode: 0, ok: true, output: lines.join("\n"), packages: installed };
 }
@@ -1937,12 +1988,119 @@ export function listPackagesResult(
   if (packages.length === 0) {
     lines.push("  (the project has no packages)");
   }
+  const store = loadPermissions(path.resolve(projectDir));
   for (const pkg of packages) {
     const installed = pkg.installed_ ? pkg.installed : "not installed";
-    lines.push(`  ${pkg.name}  ${pkg.spec}  (${installed})`);
+    const packageDir = path.join(
+      path.resolve(projectDir),
+      "node_modules",
+      ...pkg.name.split("/")
+    );
+    const scripts = pkg.installed_ ? readInstallScripts(packageDir) : [];
+    const note =
+      scripts.length > 0
+        ? isGranted(store, pkg.name, CAPABILITY_INSTALL_SCRIPT)
+          ? " (install script granted)"
+          : " (install script did NOT run - not granted)"
+        : "";
+    lines.push(`  ${pkg.name}  ${pkg.spec}  (${installed})${note}`);
   }
   lines.push("");
   return { exitCode: 0, ok: true, output: lines.join("\n"), packages };
+}
+
+/**
+ * `nova packages permissions` - what the installed packages ask for, and what
+ * the project has granted.
+ *
+ * Nothing is granted by default: a capability that is not listed here is
+ * denied.
+ */
+export function packagesPermissionsResult(
+  projectDir: string,
+  options: { json?: boolean } = {}
+): PackageCommandResult {
+  const root = path.resolve(projectDir);
+  const store = loadPermissions(root);
+  const packages = readProjectPackages(root);
+
+  const rows: Array<{
+    package: string;
+    scripts: string[];
+    scriptGranted: boolean;
+    fs: string[];
+    network: string[];
+    fsGranted: string[];
+    networkGranted: string[];
+  }> = [];
+
+  for (const pkg of packages) {
+    const packageDir = path.join(root, "node_modules", ...pkg.name.split("/"));
+    if (!fs.existsSync(packageDir)) continue;
+    const scripts = readInstallScripts(packageDir);
+    const declared = readDeclaredCapabilities(packageDir);
+    rows.push({
+      package: pkg.name,
+      scripts,
+      scriptGranted: isGranted(store, pkg.name, CAPABILITY_INSTALL_SCRIPT),
+      fs: declared.fs,
+      network: declared.network,
+      fsGranted: declared.fs.filter((scope) => isGranted(store, pkg.name, `fs:${scope}`)),
+      networkGranted: declared.network.filter((host) => isGranted(store, pkg.name, `network:${host}`)),
+    });
+  }
+
+  if (options.json === true) {
+    return {
+      exitCode: 0,
+      ok: true,
+      output:
+        JSON.stringify(
+          { schemaVersion: 1, grants: store.grants, problems: store.problems, packages: rows },
+          null,
+          2
+        ) + "\n",
+    };
+  }
+
+  const lines: string[] = ["", "Nova package permissions", ""];
+  lines.push("  Nothing is granted by default: a capability that is not listed is denied.");
+  lines.push("");
+  if (rows.length === 0) {
+    lines.push("  (the project has no installed packages)");
+  }
+  for (const row of rows) {
+    lines.push(`  ${row.package}`);
+    if (row.scripts.length > 0) {
+      lines.push(
+        `    install script (${row.scripts.join(", ")}): ${
+          row.scriptGranted ? "granted" : "DENIED - the script did not run"
+        }`
+      );
+    }
+    for (const scope of row.fs) {
+      lines.push(
+        `    filesystem ${scope}: ${
+          row.fsGranted.includes(scope) ? "granted" : "denied"
+        }`
+      );
+    }
+    for (const host of row.network) {
+      lines.push(
+        `    network ${host}: ${
+          row.networkGranted.includes(host) ? "granted" : "denied"
+        }`
+      );
+    }
+    if (row.scripts.length === 0 && row.fs.length === 0 && row.network.length === 0) {
+      lines.push("    (declares no capabilities)");
+    }
+  }
+  lines.push("");
+  for (const problem of store.problems) {
+    lines.push(`  ${problem}`);
+  }
+  return { exitCode: 0, ok: true, output: lines.join("\n") };
 }
 
 export interface DevServerHandle {  server: DevServer;
@@ -2947,3 +3105,4 @@ export * from "./lsp.js";
 export * from "./security.js";
 export * from "./deploy.js";
 export * from "./packages.js";
+export * from "./permissions.js";
