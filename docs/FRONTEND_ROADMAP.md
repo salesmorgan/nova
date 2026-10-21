@@ -125,12 +125,13 @@ bundler, the 3D engine, the icon set) get **integrated**.
 
 **To do**
 1. **A component kit** - the common blocks (a card, a table, a form field, a
-   dialog) as first-class elements, not as copy-paste snippets. **Slice 1 is
+   dialog) as first-class elements, not as copy-paste snippets. **The kit is
    done** 🟢: `card` 🟢, `field` 🟢, `stat` 🟢 and `badge` 🟢 are
-   real elements 🟢 - they compile to structure 🟢 (the card becomes a
+   structural 🟢 - they compile to structure 🟢 (the card becomes a
    header + a body + a footer 🟢), the stylesheet ships with the page 🟢, and
-   they need no runtime JavaScript 🟢. **Left:** `dialog` 🟢 (it needs
-   behavior 🟢), the table's sort and filter 🟢, the icons 🟢, the fonts 🟢.
+   they need no runtime JavaScript 🟢. `dialog` 🟢 is the first one that
+   carries behaviour 🟢: it opens, it closes, it takes the focus, and it
+   answers the Escape key 🟢. **Left:** the table's sort and filter 🟢.
 2. ~~**An icon set**~~ ✅ - 24 icons ✅, drawn on one 24x24 grid with a
    2px stroke ✅ so they read as one family ✅. `icon(name: "check")`
    inlines the SVG ✅: an icon is not a request ✅, and an icon that

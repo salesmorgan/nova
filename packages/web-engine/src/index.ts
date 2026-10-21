@@ -1069,7 +1069,7 @@ function initialStateOf(
  * no runtime JavaScript and they work in the exported page, in the Studio
  * preview and in the server-rendered output alike.
  */
-const NOVA_COMPONENT_TAGS = new Set(["card", "field", "stat", "badge", "icon"]);
+const NOVA_COMPONENT_TAGS = new Set(["card", "field", "stat", "badge", "icon", "dialog"]);
 const NOVA_BADGE_TONES = new Set(["success", "warning", "danger", "info", "neutral"]);
 const NOVA_DELTA_TONES = new Set(["up", "down"]);
 
@@ -1120,6 +1120,35 @@ function renderNovaComponent(
     if (names.length === 0) return "";
     return ' ' + MOTION_ATTR + '="' + escapeHtml(names.join(" ")) + '"';
   };
+
+  if (tag === "dialog") {
+    // A dialog is the first component that carries behaviour: it opens, it
+    // closes, it takes the focus and it answers the Escape key. The runtime
+    // does the work; the markup only says what it is.
+    const dialogId = raw("id").trim();
+    const title = raw("title").trim();
+    const titleId = dialogId ? dialogId + "-title" : "";
+    const open = String(raw("open")).trim().toLowerCase() === "true";
+    const label = title || raw("label").trim();
+    return (
+      "<div" + idAttr() + bridgeAttr() + motionAttr() +
+      ' class="' + classAttr("nova-dialog") + '" data-nova-component="dialog"' +
+      (dialogId ? ' data-nova-dialog="' + escapeHtml(dialogId) + '"' : "") +
+      (open ? ' data-nova-dialog-open="true"' : "") +
+      ' role="dialog" aria-modal="true"' +
+      (titleId ? ' aria-labelledby="' + escapeHtml(titleId) + '"' : "") +
+      (open ? "" : " hidden") + ">" +
+      '<div class="nova-dialog-backdrop" data-nova-dialog-backdrop></div>' +
+      '<div class="nova-dialog-panel">' +
+      '<div class="nova-dialog-header">' +
+      (titleId ? '<h3 class="nova-dialog-title" id="' + escapeHtml(titleId) + '">' + escapeHtml(label) + "</h3>" : "") +
+      '<button type="button" class="nova-dialog-close" data-nova-dialog-close aria-label="Close">\u00d7</button>' +
+      "</div>" +
+      '<div class="nova-dialog-body">' + innerHtml + "</div>" +
+      "</div>" +
+      "</div>"
+    );
+  }
 
   if (tag === "icon") {
     const name = raw("name").trim().toLowerCase();
@@ -1385,6 +1414,74 @@ export class WebCompiler {
   }
 
   private wrapHtml(title: string, bodyHtml: string, options: CompileOptions): string {
+    // The dialog runtime: a dialog opens, it closes, it takes the focus
+    // and it answers the Escape key.
+    const dialogRuntime = bodyHtml.indexOf('data-nova-component="dialog"') >= 0
+      ? `
+    <script id="__nova_dialog_runtime">
+      (() => {
+        function __novaDialogs() {
+          return Array.prototype.slice.call(document.querySelectorAll('[data-nova-dialog]'));
+        }
+        function __novaOpenDialog(id) {
+          var el = document.querySelector('[data-nova-dialog="' + id + '"]');
+          if (!el) return false;
+          el.removeAttribute('hidden');
+          el.setAttribute('data-nova-dialog-open', 'true');
+          var focusable = el.querySelector('[data-nova-dialog-focus]');
+          if (focusable && focusable.focus) {
+            try { focusable.focus(); } catch (err) {}
+          }
+          return true;
+        }
+        function __novaCloseDialog(el) {
+          if (!el) return;
+          el.setAttribute('hidden', '');
+          el.removeAttribute('data-nova-dialog-open');
+        }
+        // The actions: 'openDialog:<id>' and 'closeDialog:<id>'.
+        // The dispatcher fires 'nova:action' on the window, so the listener
+        // has to be there too - an event dispatched on the window does not
+        // travel down to the document.
+        window.addEventListener('nova:action', function (ev) {
+          var action = ev && ev.detail ? ev.detail.action : null;
+          if (!action || typeof action !== 'string') return;
+          if (action.indexOf('openDialog:') === 0) {
+            __novaOpenDialog(action.slice('openDialog:'.length));
+          } else if (action.indexOf('closeDialog:') === 0) {
+            var id = action.slice('closeDialog:'.length);
+            var target = document.querySelector('[data-nova-dialog="' + id + '"]');
+            __novaCloseDialog(target);
+          }
+        });
+        // The close button and the backdrop.
+        document.addEventListener('click', function (ev) {
+          var closer = ev.target ? ev.target.closest('[data-nova-dialog-close]') : null;
+          if (closer) {
+            __novaCloseDialog(closer.closest('[data-nova-dialog]'));
+            return;
+          }
+          var backdrop = ev.target ? ev.target.closest('[data-nova-dialog-backdrop]') : null;
+          if (backdrop) {
+            __novaCloseDialog(backdrop.closest('[data-nova-dialog]'));
+          }
+        });
+        // The Escape key closes the open dialog.
+        document.addEventListener('keydown', function (ev) {
+          if (ev.key !== 'Escape') return;
+          var open = document.querySelector('[data-nova-dialog-open]');
+          if (open) __novaCloseDialog(open);
+        });
+        // A dialog that starts open.
+        __novaDialogs().forEach(function (el) {
+          if (el.getAttribute('data-nova-dialog-open') === 'true') {
+            el.removeAttribute('hidden');
+          }
+        });
+      })();
+    </script>`
+      : "";
+
     const liveReloadScript = options.enableLiveReload
       ? `
     <script id="__nova_live_reload">
@@ -1671,6 +1768,11 @@ export class WebCompiler {
           while (curr && curr !== document.body && curr !== document.documentElement) {
             const id = curr.getAttribute("data-nova-id");
             if (id) {
+              // An element that carries an action is a button, not a thing to
+              // select: the author clicks it to see what it does. This handler runs
+              // in the capture phase, so swallowing the click here would stop the
+              // action before it ever fires.
+              if (curr.hasAttribute("data-nova-action") || curr.hasAttribute("data-nova-submit")) return;
               e.preventDefault();
               e.stopPropagation();
               updateOverlay(id);
@@ -1710,9 +1812,11 @@ export class WebCompiler {
         function initDraggableElements() {
           const rootEl = document.body.firstElementChild;
           document.querySelectorAll("[data-nova-id]").forEach((el) => {
-            if (el !== rootEl) {
-              el.setAttribute("draggable", "true");
-            }
+            if (el === rootEl) return;
+            // An element that carries an action is a button, not a thing to
+            // drag: the author clicks it in the Studio to see what it does.
+            if (el.hasAttribute("data-nova-action") || el.hasAttribute("data-nova-submit")) return;
+            el.setAttribute("draggable", "true");
           });
         }
         if (document.readyState === "loading") {
@@ -2789,6 +2893,15 @@ ${customCssBlock}${responsiveCssBlock}${motionCssBlock}
     .nova-stat-delta { font-size: .8rem; font-weight: 600; color: var(--nova-muted, #64748b); }
     .nova-stat-delta--up { color: #16a34a; }
     .nova-stat-delta--down { color: #dc2626; }
+    .nova-dialog { position: fixed; inset: 0; z-index: 1000; display: flex; align-items: center; justify-content: center; }
+    .nova-dialog[hidden] { display: none; }
+    .nova-dialog-backdrop { position: absolute; inset: 0; background: rgba(2, 6, 23, 0.6); }
+    .nova-dialog-panel { position: relative; z-index: 1; width: min(560px, 92vw); max-height: 86vh; overflow: auto; background: var(--nova-surface, #ffffff); color: var(--nova-text); border-radius: calc(var(--nova-radius) * 1.5); box-shadow: 0 24px 64px rgba(0, 0, 0, 0.45); }
+    .nova-dialog-header { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 1rem 1.25rem; border-bottom: 1px solid var(--nova-border, #e2e8f0); }
+    .nova-dialog-title { font-size: 1.05rem; font-weight: 650; }
+    .nova-dialog-close { background: transparent; border: none; color: var(--nova-muted, #64748b); font-size: 1.35rem; line-height: 1; cursor: pointer; padding: 0 4px; }
+    .nova-dialog-close:hover { color: var(--nova-text); }
+    .nova-dialog-body { padding: 1.25rem; font-size: 0.95rem; line-height: 1.55; }
     .nova-icon { display: inline-block; vertical-align: middle; flex: none; }
     .nova-icon--unknown { color: #dc2626; }
     .nova-badge { display: inline-flex; align-items: center; gap: .3rem; padding: .15rem .5rem; border-radius: 999px; font-size: .75rem; font-weight: 600; background: #e2e8f0; color: #334155; }
@@ -2804,6 +2917,7 @@ ${customCssBlock}${responsiveCssBlock}${motionCssBlock}
   ${actionDispatcherScript}
   ${studioBridgeScript}
   ${motionRuntimeScript}
+  ${dialogRuntime}
   ${liveReloadScript}
 </body>
 </html>`;

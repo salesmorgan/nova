@@ -31,7 +31,7 @@ to build a real product in Nova and not in a framework next to Nova.
 | F-03 | Route layouts (`routeLayouts` + `data_nova_slot`) | ✅ |
 | F-04 | A dev server with SSE + keyed-morph reload | ✅ |
 | F-05 | A typed language (the manifest, the catalog) | ✅ |
-| F-06 | **A component kit** - the components as *first-class elements*, not copy-paste snippets. **Done (slice 1):** `card`, `field`, `stat`, `badge` - each one compiles to real structure, with the stylesheet shipped with the page. **Left:** `dialog` (it needs behavior), the table's `sort`/`filter`, the icon set (F-39) | 🔨 |
+| F-06 | **A component kit** - the components as *first-class elements*, not copy-paste snippets. **Done:** `card`, `field`, `stat`, `badge` (structural 🟢) and `dialog` (the first one with behaviour 🟢 - it opens, it closes, it takes the focus, it answers the Escape key 🟢). **Left:** the table's `sort`/`filter` | 🟢 |
 | F-07 | Route-level code splitting - the compiler knows the route graph | ⬜ |
 | F-08 | Chunked assets and a manifest - the deploy uploads the hashed chunks | ⬜ |
 | F-09 | A linter and a formatter for `.nv` (the serializer exists) | ⬜ |
@@ -86,6 +86,7 @@ to build a real product in Nova and not in a framework next to Nova.
 | F-77 | **The design panel** - the fonts, the palette and the gradient, in the Studio, with a **preview** of every font and of the gradient | ✅ |
 | F-78 | **Gradients** - a gradient with as many stops as the designer wants, for the page and for any section | ✅ |
 | F-79 | **Animate from the right-click menu** - the text and the sections | ✅ |
+| F-80 | **The dialog component** - a real modal: the backdrop, the close button, the focus, the Escape key, and the `openDialog:`/`closeDialog:` actions | ✅ |
 | F-42 | Component testing (Testing Library) | ⬜ |
 
 ### 5. Media and assets
@@ -195,13 +196,17 @@ governor ✅).
 
 ## What is in flight
 
-- **F-06, the component kit** - 🔨 **slice 1 is done:** `card`, `field`,
-  `stat` and `badge` are first-class elements 🟢. They are
-  *structural* 🟢: each one compiles to more than one HTML node 🟢 (the
-  card becomes a header + a body + a footer 🟢, the field becomes a label +
-  a control + a help + an error 🟢), the author's children become the
-  body 🟢, and the stylesheet ships with the page 🟢 - so a
-  component works in the Studio preview and in the exported page alike 🟢,
-  with no runtime JavaScript 🟢. **Next:** `dialog` (it needs behavior 🟢),
-  the table's sort and filter 🟢, the icon set 🟢, the fonts 🟢.
-- **F-49, the image menu at parity** - queued right after the component kit.
+- **F-06, the component kit** - ✅ **done:** `card`, `field`, `stat` and
+  `badge` are first-class elements 🟢. They are *structural* 🟢: each one
+  compiles to more than one HTML node 🟢 (the card becomes a header + a
+  body + a footer 🟢, the field becomes a label + a control + a help + an
+  error 🟢), the author's children become the body 🟢, and the
+  stylesheet ships with the page 🟢 - so a component works in the Studio
+  preview and in the exported page alike 🟢, with no runtime JavaScript
+  🟢. `dialog` 🟢 is the first one that carries *behaviour* 🟢: it
+  opens, it closes, it takes the focus, and it answers the Escape key 🟢.
+  **Left:** the table's sort and filter 🟢.
+- **F-49, the image menu at parity** - ✅ done.
+- **The next thing:** the table's sort and filter 🟢, then order item 4 🟢 -
+  **EXT-01 Phase 2b + SEC-04 Phase B** 🟢 (the sandbox and the capability
+  token 🟢), then the MCP server 🟢.

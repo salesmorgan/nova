@@ -90,6 +90,7 @@ export const NOVA_ELEMENT_CATALOG: Record<string, NovaElementSpec> = {
   // the compiler turns them into more than one HTML node.
   field: { html: "div", void: false },
   icon: { html: "svg", void: false },
+  dialog: { html: "div", void: false },
   stat: { html: "div", void: false },
   badge: { html: "span", void: false },
   // Tables
