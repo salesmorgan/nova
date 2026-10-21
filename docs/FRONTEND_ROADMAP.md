@@ -143,6 +143,19 @@ bundler, the 3D engine, the icon set) get **integrated**.
 | Audio | - | ❌ |
 | 3D assets | glTF/GLB, Draco, KTX2 | ❌ |
 
+**The Studio's media menu** ✅ - the right-click menu is the same for
+every element ✅ (Duplicate ✅, Delete ✅, Copy ID ✅) and it has media
+specific entries ✅:
+- **A video** ✅: "Extract frame as image @ 12.34s" ✅ (the frame lands in
+  the assets ✅) and "Trim / Crop / Convert..." ✅ (the media dialog ✅).
+- **An image** ✅: "Optimize image (WebP + srcset)" ✅ and "Convert to AVIF"
+  ✅. Both call `POST /__nova_api/media/image-ladder` ✅, which builds the
+  responsive ladder ✅ and answers with the variants ✅, the `srcset` ✅, the
+  `<picture>` markup ✅, the LQIP ✅ and the dominant colour ✅. The Studio
+  then points the element at the new variant ✅, sets the `srcset` and the
+  `sizes` ✅, and uses the LQIP as the placeholder background ✅ - so the
+  image becomes a blur-up, responsive image ✅ without leaving the Studio ✅.
+
 **To do**
 1. **Fonts** - with the metrics-based fallback (no layout shift) ✓.
 2. **Audio** - a small element and the same pipeline the video uses ✓.

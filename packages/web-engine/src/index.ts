@@ -8859,6 +8859,16 @@ export function renderStudioHtml(appName: string, entryFile: string): string {
       title.style.cssText = 'padding:4px 16px 8px;color:#94a3b8;font-size:11px;text-transform:uppercase;letter-spacing:0.04em;border-bottom:1px solid #334155;margin-bottom:4px;';
       menu.appendChild(title);
 
+      if (tag === 'image') {
+        menu.appendChild(mediaMenuButton(src ? 'Optimize image (WebP + srcset)' : 'Optimize image (no source)', function () {
+          optimizeImage(nodeId, src, 'webp');
+        }, !src));
+        menu.appendChild(mediaMenuButton(src ? 'Convert to AVIF' : 'Convert to AVIF (no source)', function () {
+          optimizeImage(nodeId, src, 'avif');
+        }, !src));
+        menu.appendChild(mediaMenuDivider());
+      }
+
       if (tag === 'video') {
         const at = meta && typeof meta.currentTime === 'number' ? meta.currentTime : 0;
         menu.appendChild(mediaMenuButton(src ? ('Extract frame as image @ ' + at.toFixed(2) + 's') : 'Extract frame as image (no source)', function () {
@@ -8938,6 +8948,37 @@ export function renderStudioHtml(appName: string, entryFile: string): string {
         showMediaToast('Saved ' + asset.path);
       } catch (err) {
         showMediaToast('Extract failed: ' + (err && err.message ? err.message : String(err)), true);
+      }
+    }
+
+    async function optimizeImage(nodeId, src, format) {
+      if (!src) { showMediaToast('This image has no source path.', true); return; }
+      showMediaToast('Optimizing image (' + format + ')...');
+      try {
+        const res = await fetch('/__nova_api/media/image-ladder', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ sourcePath: src, format: format })
+        });
+        const data = await res.json();
+        if (!data || !data.success) { showMediaToast('Optimize failed: ' + ((data && data.error) || 'unknown error'), true); return; }
+        const ladder = data.ladder || {};
+        const variants = (ladder.variants || []).filter(function (v) { return v && v.format === format; });
+        if (!variants.length) { showMediaToast('No variant was produced.', true); return; }
+        variants.sort(function (a, b) { return b.width - a.width; });
+        const best = variants[0];
+        applyOp({ type: 'set_attribute', targetId: nodeId, key: 'src', value: best.path });
+        const srcset = ladder.srcset ? ladder.srcset[format] : '';
+        if (srcset) applyOp({ type: 'set_attribute', targetId: nodeId, key: 'srcset', value: srcset });
+        applyOp({ type: 'set_attribute', targetId: nodeId, key: 'sizes', value: '100vw' });
+        if (ladder.lqip) {
+          applyOp({ type: 'set_style', targetId: nodeId, property: 'background-image', value: 'url(' + ladder.lqip + ')' });
+          applyOp({ type: 'set_style', targetId: nodeId, property: 'background-size', value: 'cover' });
+        }
+        const total = variants.reduce(function (sum, v) { return sum + (v.bytes || 0); }, 0);
+        showMediaToast('Optimized to ' + format + ': ' + best.path + ' (' + Math.round(total / 1024) + ' kB, ' + ladder.width + 'x' + ladder.height + ')');
+      } catch (err) {
+        showMediaToast('Optimize failed: ' + (err && err.message ? err.message : String(err)), true);
       }
     }
 
@@ -11785,6 +11826,69 @@ export class DevServer {
             });
             res.writeHead(200, { "Content-Type": "application/json; charset=utf-8", ...API_CORS_HEADERS });
             res.end(JSON.stringify({ success: true, stream }));
+          } catch (err: any) {
+            res.writeHead(400, { "Content-Type": "application/json; charset=utf-8", ...API_CORS_HEADERS });
+            res.end(
+              JSON.stringify({
+                success: false,
+                error: err?.message || String(err),
+                diagnostics: [this.makeMediaDiagnostic(err, mediaBody?.sourcePath)],
+              })
+            );
+          }
+          return;
+        }
+
+        // Studio API: optimize an image (the responsive ladder + the LQIP).
+        // This is the image counterpart of the video endpoints: the Studio's
+        // right-click menu on an image calls it.
+        if (parsedUrl === "/__nova_api/media/image-ladder" && req.method === "POST") {
+          let mediaBody: any = undefined;
+          try {
+            mediaBody = (await readJsonBody(req)) as any;
+            const body = mediaBody;
+            if (!this.projectDir) {
+              res.writeHead(400, { "Content-Type": "application/json; charset=utf-8", ...API_CORS_HEADERS });
+              res.end(JSON.stringify({ success: false, error: "No project directory available" }));
+              return;
+            }
+            if (!body || typeof body.sourcePath !== "string" || body.sourcePath.length === 0) {
+              res.writeHead(400, { "Content-Type": "application/json; charset=utf-8", ...API_CORS_HEADERS });
+              res.end(JSON.stringify({ success: false, error: "sourcePath is required" }));
+              return;
+            }
+            const format =
+              body.format === "avif" || body.format === "jpeg" || body.format === "png"
+                ? body.format
+                : "webp";
+            const widths = Array.isArray(body.widths)
+              ? body.widths.map((w: unknown) => Number(w)).filter((w: number) => Number.isInteger(w) && w > 0)
+              : undefined;
+
+            const ladder = await generateImageLadder({
+              projectDir: this.projectDir,
+              sourcePath: body.sourcePath,
+              formats: [format === "jpeg" ? "jpeg" : (format as "avif" | "webp" | "png")],
+              widths,
+              quality: typeof body.quality === "number" ? body.quality : undefined,
+            });
+
+            res.writeHead(200, { "Content-Type": "application/json; charset=utf-8", ...API_CORS_HEADERS });
+            res.end(
+              JSON.stringify({
+                success: true,
+                ladder: {
+                  sourcePath: ladder.sourcePath,
+                  width: ladder.width,
+                  height: ladder.height,
+                  lqip: ladder.lqip,
+                  dominantColor: ladder.dominantColor,
+                  srcset: ladder.srcset,
+                  pictureHtml: ladder.pictureHtml,
+                  variants: ladder.variants,
+                },
+              })
+            );
           } catch (err: any) {
             res.writeHead(400, { "Content-Type": "application/json; charset=utf-8", ...API_CORS_HEADERS });
             res.end(
