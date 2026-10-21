@@ -1672,28 +1672,101 @@ export class WebCompiler {
         // when the page starts and kept as { loading, data, error }. The
         // page can therefore show a loading state, the data and an error
         // without the page being rebuilt.
-        window.__nova_load = function(url, key) {
-          var refresh = function() {
-            window.setNovaState(key, { loading: true, data: null, error: null }, true, 'load ' + url);
-            return fetch(url, { headers: { accept: 'application/json' }, credentials: 'same-origin' })
-              .then(function(res) {
-                if (!res.ok) {
-                  var err = new Error('The request to ' + url + ' failed with status ' + res.status + '.');
-                  err.status = res.status;
-                  throw err;
-                }
-                return res.json();
-              })
-              .then(function(data) {
-                window.setNovaState(key, { loading: false, data: data, error: null, refresh: refresh }, true, 'load ' + url);
-              })
-              .catch(function(err) {
-                window.setNovaState(key, { loading: false, data: null, error: err && err.message ? err.message : String(err), refresh: refresh }, true, 'load ' + url);
-              });
+        // ------------------------------------------------------------------
+        // The query cache
+        // ------------------------------------------------------------------
+        // A data source is cached by its URL: two states that load the same
+        // URL share one request, a cached value is served at once and
+        // refreshed in the background, a request is cancelled when it is
+        // replaced, and a failed request is retried with a backoff.
+        var __novaCache = {};
+        var __novaRetryLimit = 3;
+        var __novaStaleMs = 30000;
+
+        function __novaCacheEntry(url) {
+          var entry = __novaCache[url];
+          if (!entry) {
+            entry = __novaCache[url] = { data: undefined, error: null, at: 0, promise: null, controller: null, keys: {} };
+          }
+          return entry;
+        }
+
+        function __novaStateOf(url, key, loading, data, error) {
+          return {
+            loading: loading,
+            data: data,
+            error: error,
+            refresh: function() { __novaFetch(url, key, 0, true); },
           };
-          var state = { loading: true, data: null, error: null, refresh: refresh };
-          refresh();
-          return state;
+        }
+
+        // Every state that uses the URL is updated together.
+        function __novaPublish(url, loading, data, error) {
+          var entry = __novaCacheEntry(url);
+          entry.data = data;
+          entry.error = error;
+          entry.at = Date.now();
+          for (var key in entry.keys) {
+            window.setNovaState(key, __novaStateOf(url, key, loading, data, error), true, 'load ' + url);
+          }
+        }
+
+        function __novaFetch(url, key, attempt, force) {
+          var entry = __novaCacheEntry(url);
+          entry.keys[key] = true;
+
+          // A request that is replaced is cancelled.
+          if (entry.controller) {
+            try { entry.controller.abort(); } catch (e) {}
+          }
+          var controller = typeof AbortController === 'function' ? new AbortController() : null;
+          entry.controller = controller;
+
+          if (attempt === 0) {
+            __novaPublish(url, true, entry.data === undefined ? null : entry.data, null);
+          }
+
+          var options = { headers: { accept: 'application/json' }, credentials: 'same-origin' };
+          if (controller) options.signal = controller.signal;
+
+          entry.promise = fetch(url, options)
+            .then(function(res) {
+              if (!res.ok) {
+                var err = new Error('The request to ' + url + ' failed with status ' + res.status + '.');
+                err.status = res.status;
+                // A server error is worth retrying; a client error is not.
+                err.retryable = res.status >= 500;
+                throw err;
+              }
+              return res.json();
+            })
+            .then(function(data) {
+              __novaPublish(url, false, data, null);
+            })
+            .catch(function(err) {
+              if (err && err.name === 'AbortError') return;
+              if (err && err.retryable && attempt < __novaRetryLimit) {
+                var delay = Math.min(8000, 300 * Math.pow(2, attempt));
+                setTimeout(function() { __novaFetch(url, key, attempt + 1, force); }, delay);
+                return;
+              }
+              __novaPublish(url, false, null, err && err.message ? err.message : String(err));
+            });
+          return entry.promise;
+        }
+
+        window.__nova_load = function(url, key) {
+          var entry = __novaCacheEntry(url);
+          entry.keys[key] = true;
+
+          // A cached value is served at once; it is refreshed in the
+          // background when it has gone stale.
+          var hasData = entry.data !== undefined;
+          var stale = !hasData || (Date.now() - entry.at) > __novaStaleMs;
+          if (stale) {
+            __novaFetch(url, key, 0, false);
+          }
+          return __novaStateOf(url, key, !hasData, hasData ? entry.data : null, entry.error);
         };
 
         // The data sources the compiler found in the project.
@@ -1876,6 +1949,27 @@ export class WebCompiler {
         // and an app can use the evaluator for its own conditions.
         window.__nova_eval = __novaEvalCondition;
         window.__nova_apply_parts = __novaApplyRuntimeParts;
+
+        // The error boundary: an unexpected error in the runtime must not
+        // take the rest of the page with it. The data sources are isolated per
+        // state already; this catches everything else.
+        window.addEventListener('error', function(event) {
+          try {
+            window.dispatchEvent(new CustomEvent('nova:runtime-error', {
+              detail: { message: event && event.message ? event.message : 'unknown error' },
+              bubbles: true
+            }));
+          } catch (e) {}
+        });
+        window.addEventListener('unhandledrejection', function(event) {
+          try {
+            var reason = event && event.reason;
+            window.dispatchEvent(new CustomEvent('nova:runtime-error', {
+              detail: { message: reason && reason.message ? reason.message : String(reason || 'unknown rejection') },
+              bubbles: true
+            }));
+          } catch (e) {}
+        });
 
         window.setNovaState = function(key, val, skipPost, actionName) {
           const oldVal = window.__nova_state[key];

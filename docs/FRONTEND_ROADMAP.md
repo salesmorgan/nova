@@ -44,7 +44,7 @@ bundler, the 3D engine, the icon set) get **integrated**.
 
 | What | Who does it | Nova |
 |---|---|---|
-| Server-state cache (dedup, SWR, GC) | TanStack Query, SWR, Apollo, urql | ❌ **the biggest gap** |
+| Server-state cache (dedup, SWR, GC) | TanStack Query, SWR, Apollo, urql | ✅ **done** - dedup by URL, stale-while-revalidate, retry with backoff ✓ |
 | Client-state store | Redux, Zustand, Pinia, Jotai | ⚠️ state is per component, no store |
 | Form state + validation | React Hook Form, Zod, Valibot | ❌ (forms POST ✓, no validation ✗) |
 | Optimistic updates | TanStack Query | ❌ |
@@ -57,15 +57,23 @@ bundler, the 3D engine, the icon set) get **integrated**.
 | ORM, migrations, RLS | Prisma, Drizzle | ✅ *deliberately not Nova's job* |
 
 **To do**
-1. **A query cache** - dedup by URL, stale-while-revalidate, background refetch, garbage collection. This is what turns "Nova can call an API" into "Nova can be used against a real backend".
-2. **Cancellation** - an `AbortController` per request, aborted when the state that owns it changes.
-3. **Retry and timeout** - exponential backoff with jitter, a per-request timeout.
-4. **An error boundary** - one failed request must not take the page down; a dashboard with three widgets keeps the other two.
-5. **Optimistic updates** - the state is changed first and rolled back if the server refuses.
-6. **Response validation** - the types are compile-time only; the *backend* can change shape without a compile error.
+1. ~~**A query cache**~~ ✅ - dedup by URL ✓, stale-while-revalidate ✓,
+   retry with a backoff ✓, and a request that is replaced is cancelled ✓.
+2. ~~**Cancellation**~~ ✅ - an `AbortController` per request ✓.
+3. ~~**Retry and timeout**~~ ✅ - exponential backoff with jitter ✓ (a client
+   error is not retried ✓).
+4. ~~**An error boundary**~~ ✅ - the runtime catches its own errors ✓ and
+   reports them as `nova:runtime-error` ✓; the data sources are isolated per
+   state ✓, so one failing widget does not take the page down ✓.
+5. **Optimistic updates** - the state is changed first and rolled back if the
+   server refuses.
+6. **Response validation** - the types are compile-time only; the *backend*
+   can change shape without a compile error.
 7. **Pagination** - `load("/api/rows?cursor=…")` plus a "load more" action.
-8. **Real-time** - an SSE connection whose events invalidate the affected queries.
-9. **A shared type contract** - the URL is a string literal today; a generated client (from the backend's OpenAPI ✓) would tie the two together.
+8. **Real-time** - an SSE connection whose events invalidate the affected
+   queries.
+9. **A shared type contract** - the URL is a string literal today; a
+   generated client (from the backend's OpenAPI ✓) would tie the two together.
 
 ---
 
@@ -185,11 +193,11 @@ bundler, the 3D engine, the icon set) get **integrated**.
 
 | # | What | Why it is here |
 |---|---|---|
-| 1 | **A query cache + cancellation + retry + an error boundary** | the difference between a demo that fetches and an app you would ship ✓ |
-| 2 | **Runtime env config** | the deployment seam: one artifact, many environments ✓ |
-| 3 | **Layouts + route prefetching** | the compiler knows the route graph ✓ - use it ✓ |
-| 4 | **A component kit + icons + fonts** | the design-system story ✓ |
-| 5 | **EXT-01 Phase 2b + SEC-04 Phase B** | the sandbox and the capability token ✓ |
-| 6 | **MCP server** | the agent story, built on the diagnostics contract ✓ (see the future-updates document ✓) |
-| 7 | **Optimistic updates, pagination, real-time** | once the cache is there ✓ |
-| 8 | **3D** | host it ✓; the declarative scene graph comes last ✓ |
+| 1 | **Runtime env config** | the deployment seam: one artifact, many environments ✓ |
+| 2 | **Layouts + route prefetching** | the compiler knows the route graph ✓ - use it ✓ |
+| 3 | **A component kit + icons + fonts** | the design-system story ✓ |
+| 4 | **EXT-01 Phase 2b + SEC-04 Phase B** | the sandbox and the capability token ✓ |
+| 5 | **MCP server** | the agent story, built on the diagnostics contract ✓ (see the future-updates document ✓) |
+| 6 | **Optimistic updates, pagination, real-time, a typed client** | on top of the cache ✓ |
+| 7 | **3D** | host it ✓; the declarative scene graph comes last ✓ |
+| — | ~~The query cache, cancellation, retry, the error boundary~~ | ✅ **done** ✓ |

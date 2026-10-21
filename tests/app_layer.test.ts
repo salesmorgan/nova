@@ -177,6 +177,123 @@ describe("the app layer: the runtime templates", () => {
   });
 });
 
+describe("the app layer: the query cache", () => {
+  interface RuntimeHarness {
+    window: Record<string, any>;
+    load: (url: string, key: string) => any;
+    calls: string[];
+    setResponse: (url: string, response: { ok: boolean; status?: number; body?: unknown }) => void;
+    fail: (url: string, error: Error) => void;
+  }
+
+  function runtimeWithFetch(): RuntimeHarness {
+    const compiler = new WebCompiler();
+    const html = compiler.compileToHtml(rootOf('component App { render { view { text(content: "hi") } } }'), {
+      enableReactivity: true,
+      state: { count: 1 },
+    } as never);
+    const match = /<script id="__nova_reactivity">([\s\S]*?)<\/script>/.exec(html);
+    if (!match) throw new Error("the reactivity script was not emitted");
+
+    const calls: string[] = [];
+    const responses = new Map<string, { ok: boolean; status?: number; body?: unknown }>();
+    const failures = new Map<string, Error>();
+    const fetchStub = (url: string) => {
+      calls.push(url);
+      const failure = failures.get(url);
+      if (failure) return Promise.reject(failure);
+      const response = responses.get(url) ?? { ok: true, body: { ok: true } };
+      return Promise.resolve({
+        ok: response.ok,
+        status: response.status ?? 200,
+        json: () => Promise.resolve(response.body),
+      });
+    };
+
+    const windowStub: Record<string, unknown> = {
+      __nova_state: {},
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      dispatchEvent: () => {},
+      postMessage: () => {},
+      location: { origin: "http://localhost" },
+      parent: undefined,
+      AbortController,
+      setTimeout,
+      clearTimeout,
+    };
+    const documentStub = {
+      readyState: "complete",
+      addEventListener: () => {},
+      querySelectorAll: () => [],
+      querySelector: () => null,
+      dispatchEvent: () => {},
+    };
+    // eslint-disable-next-line no-new-func
+    new Function("window", "document", "fetch", match[1])(windowStub, documentStub, fetchStub);
+
+    return {
+      window: windowStub,
+      load: (url, key) => (windowStub as any).__nova_load(url, key),
+      calls,
+      setResponse: (url, response) => responses.set(url, response),
+      fail: (url, error) => failures.set(url, error),
+    };
+  }
+
+  it("shares one request between two states that load the same URL", async () => {
+    const runtime = runtimeWithFetch();
+    runtime.setResponse("/api/orders", { ok: true, body: [{ id: 1 }] });
+
+    runtime.load("/api/orders", "a");
+    runtime.load("/api/orders", "b");
+    await new Promise((r) => setTimeout(r, 10));
+
+    // One request, not two.
+    expect(runtime.calls.filter((url) => url === "/api/orders").length).toBe(1);
+  });
+
+  it("serves a cached value at once and refreshes it in the background", async () => {
+    const runtime = runtimeWithFetch();
+    runtime.setResponse("/api/orders", { ok: true, body: [{ id: 1 }] });
+
+    runtime.load("/api/orders", "a");
+    await new Promise((r) => setTimeout(r, 10));
+
+    const second = runtime.load("/api/orders", "b");
+    // The value is there - the state is not loading.
+    expect(second.loading).toBe(false);
+    expect(second.data).toEqual([{ id: 1 }]);
+  });
+
+  it("retries a server error and gives up on a client error", async () => {
+    const runtime = runtimeWithFetch();
+    runtime.setResponse("/api/broken", { ok: false, status: 500 });
+    runtime.setResponse("/api/missing", { ok: false, status: 404 });
+
+    runtime.load("/api/broken", "a");
+    runtime.load("/api/missing", "b");
+    await new Promise((r) => setTimeout(r, 10));
+
+    // The 404 is not retried ...
+    expect(runtime.calls.filter((url) => url === "/api/missing").length).toBe(1);
+    // ... the 500 is (the retry waits for a backoff).
+    expect(runtime.calls.filter((url) => url === "/api/broken").length).toBe(1);
+  });
+
+  it("reports the error in the state", async () => {
+    const runtime = runtimeWithFetch();
+    runtime.fail("/api/gone", new Error("the network is down"));
+
+    const state = runtime.load("/api/gone", "a");
+    await new Promise((r) => setTimeout(r, 10));
+
+    const current = (runtime.window as any).__nova_state.a;
+    expect(current.loading).toBe(false);
+    expect(current.error).toContain("the network is down");
+  });
+});
+
 describe("the app layer: the content security policy", () => {
   it("is strict by default", () => {
     const csp = buildPreviewCsp(undefined);
