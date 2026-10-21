@@ -30,7 +30,7 @@ describe("the dialog component", () => {
     const html = compile(DIALOG);
     expect(html).toContain('data-nova-component="dialog"');
     expect(html).toContain('class="nova-dialog"');
-    expect(html).toContain('<div class="nova-dialog-panel">');
+    expect(html).toContain('<div class="nova-dialog-panel" data-nova-dialog-focus tabindex="-1">');
     expect(html).toContain('<div class="nova-dialog-header">');
     expect(html).toContain('<div class="nova-dialog-body">');
     expect(html).toContain("The body");
@@ -53,6 +53,12 @@ describe("the dialog component", () => {
     const html = compile(DIALOG);
     expect(html).toContain("data-nova-dialog-close");
     expect(html).toContain('aria-label="Close"');
+  });
+
+  it("takes the focus when it opens", () => {
+    const html = compile(DIALOG);
+    expect(html).toContain("data-nova-dialog-focus");
+    expect(html).toContain('tabindex="-1"');
   });
 
   it("has a backdrop", () => {

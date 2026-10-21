@@ -1139,7 +1139,7 @@ function renderNovaComponent(
       (titleId ? ' aria-labelledby="' + escapeHtml(titleId) + '"' : "") +
       (open ? "" : " hidden") + ">" +
       '<div class="nova-dialog-backdrop" data-nova-dialog-backdrop></div>' +
-      '<div class="nova-dialog-panel">' +
+      '<div class="nova-dialog-panel" data-nova-dialog-focus tabindex="-1">' +
       '<div class="nova-dialog-header">' +
       (titleId ? '<h3 class="nova-dialog-title" id="' + escapeHtml(titleId) + '">' + escapeHtml(label) + "</h3>" : "") +
       '<button type="button" class="nova-dialog-close" data-nova-dialog-close aria-label="Close">\u00d7</button>' +

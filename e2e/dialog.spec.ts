@@ -75,6 +75,11 @@ test("a dialog opens, closes and answers the Escape key", async ({ page }) => {
     await page.getByRole("button", { name: "Open the settings" }).click();
     await expect(dialog).toBeVisible();
     await expect(body).toContainText("The dialog body");
+    // The focus moved into the dialog: a dialog that opens without moving
+    // the focus leaves the screen reader on the page behind it.
+    await expect
+      .poll(async () => dialog.evaluate((el) => el.contains(document.activeElement)))
+      .toBe(true);
 
     // The close button closes it.
     await page.getByRole("button", { name: "Close it" }).click();
