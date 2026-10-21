@@ -93,6 +93,83 @@ test("the preview shows the project and the Studio can edit it", async ({ page }
   await expect(page.locator("#mem-badge")).toBeVisible();
 });
 
+test.fixme("the client-side navigation is not wired up in the browser yet", async ({ page }) => {
+  const fs = await import("node:fs");
+  const os = await import("node:os");
+  const http = await import("node:http");
+  const nodePath = await import("node:path");
+
+  // The app's own backend - not Nova's API (the preview may not use that: it
+  // is privileged, see GAP-SEC-04).
+  let requests = 0;
+  const backend = http.createServer((_req, res) => {
+    requests++;
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ version: "1.0.0" }));
+  });
+  await new Promise<void>((resolve) => backend.listen(3498, "127.0.0.1", resolve));
+  const api = "http://127.0.0.1:3498/orders";
+
+  const dir = fs.mkdtempSync(nodePath.join(os.tmpdir(), "nova-e2e-routes-"));
+  fs.mkdirSync(nodePath.join(dir, "src"), { recursive: true });
+  fs.writeFileSync(
+    nodePath.join(dir, "nova.project.json"),
+    JSON.stringify({
+      name: "E2ERoutes",
+      version: "0.1.0",
+      schemaVersion: 1,
+      entry: "src/Home.nv",
+      routes: { "/": "src/Home.nv", "/about": "src/About.nv" },
+      // The origin the page is allowed to talk to.
+      settings: { csp: { connectSrc: [api] } },
+    })
+  );
+  // Both routes load the same data - so the request count tells us whether the
+  // navigation reloaded the page.
+  fs.writeFileSync(
+    nodePath.join(dir, "src", "Home.nv"),
+    `component Home { state info = load("${api}") render { view { text(content: "Home") link(href: "/about", label: "About") } } }`
+  );
+  fs.writeFileSync(
+    nodePath.join(dir, "src", "About.nv"),
+    `component About { state info = load("${api}") render { view { text(content: "About page") } } }`
+  );
+
+  const second = spawn(process.execPath, [CLI, "dev", "3499"], { cwd: dir, stdio: "ignore" });
+  try {
+    const deadline = Date.now() + 30_000;
+    for (;;) {
+      try {
+        const res = await fetch("http://127.0.0.1:3499/__nova_api/status");
+        if (res.ok) break;
+      } catch {
+        // not up yet
+      }
+      if (Date.now() > deadline) throw new Error("the dev server did not start");
+      await new Promise((r) => setTimeout(r, 250));
+    }
+
+    await page.goto("http://127.0.0.1:3499/", { waitUntil: "domcontentloaded" });
+    await expect(page.locator("text=Home")).toBeVisible({ timeout: 20_000 });
+    await page.waitForTimeout(800);
+    const afterLoad = requests;
+
+    // The link to the other route.
+    await page.locator('a[href="/about"]').click();
+    await expect(page.locator("text=About page")).toBeVisible({ timeout: 20_000 });
+    // The URL changed without a reload.
+    expect(page.url()).toContain("/about");
+    // And the data was not fetched again: the cache survived the navigation.
+    await page.waitForTimeout(800);
+    expect(requests).toBe(afterLoad);
+  } finally {
+    second.kill("SIGTERM");
+    await new Promise((r) => setTimeout(r, 300));
+    fs.rmSync(dir, { recursive: true, force: true });
+    backend.close();
+  }
+});
+
 test("a page that fetches its own API renders the data", async ({ page }) => {
   // A project whose state loads from the dev server itself.
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "nova-e2e-data-"));

@@ -1829,7 +1829,8 @@ export class WebCompiler {
         };
 
         document.addEventListener('click', function(event) {
-          var link = event.target ? event.target.closest('a[href]') : null;
+          var target = event.target;
+          var link = target && target.closest ? target.closest('a[href]') : null;
           if (!link) return;
           if (link.getAttribute('target')) return;
           var href = link.getAttribute('href') || '';
@@ -1839,17 +1840,37 @@ export class WebCompiler {
           window.__nova_navigate(href, true);
         });
 
+        // The prefetch: hovering a link warms the cache for the route, so
+        // the data is already there when the route appears.
+        document.addEventListener('pointerover', function(event) {
+          var target = event.target;
+          var link = target && target.closest ? target.closest('a[href]') : null;
+          if (!link) return;
+          var href = link.getAttribute('href') || '';
+          if (href.charAt(0) !== '/') return;
+          var info = (window.__nova_routes || {})[href];
+          if (!info || !info.loads) return;
+          for (var i = 0; i < info.loads.length; i++) {
+            window.__nova_prefetch(info.loads[i]);
+          }
+        }, { passive: true });
+
+        document.addEventListener('focusin', function(event) {
+          var target = event.target;
+          var link = target && target.closest ? target.closest('a[href]') : null;
+          if (!link) return;
+          var href = link.getAttribute('href') || '';
+          if (href.charAt(0) !== '/') return;
+          var info = (window.__nova_routes || {})[href];
+          if (!info || !info.loads) return;
+          for (var j = 0; j < info.loads.length; j++) {
+            window.__nova_prefetch(info.loads[j]);
+          }
+        }, { passive: true });
+
         window.addEventListener('popstate', function() {
           window.__nova_navigate(window.location.pathname, false);
         });
-
-        // The data sources the compiler found in the project.
-        (function() {
-          var loads = ${safeJsonForScript(options.loads || {})};
-          for (var key in loads) {
-            window.__nova_state[key] = window.__nova_load(loads[key], key);
-          }
-        })();
 
         // Warm the cache for a URL without a state of its own - the route
         // prefetching uses it.
@@ -2255,6 +2276,14 @@ export class WebCompiler {
         } else {
           try { __novaInitModels(); } catch (e) {}
         }
+        // The data sources are fetched last: the runtime has to exist before
+        // the first one publishes its state.
+        (function() {
+          var loads = ${safeJsonForScript(options.loads || {})};
+          for (var key in loads) {
+            window.__nova_state[key] = window.__nova_load(loads[key], key);
+          }
+        })();
         // The conditions and the repeats are applied once the page is there.
         if (document.readyState === 'loading') {
           document.addEventListener('DOMContentLoaded', function () {
@@ -4449,11 +4478,15 @@ export class ProjectPipeline {
         treeToRender = fillSlots(layoutDefinition.root, { default: [entryRoot] });
       }
     }
+    const hasRoutes =
+      !!manifest.routes && typeof manifest.routes === "object" && Object.keys(manifest.routes).length > 0;
     const html = await compiler.compileToHtmlAsync(treeToRender, {
       title: manifest.name,
       enableLiveReload: options.enableLiveReload,
       enableStudioBridge: options.enableStudioBridge,
-      enableReactivity: entryState !== undefined || options.enableReactivity,
+      // The routing lives in the reactivity script, so it has to be emitted
+      // whenever the project has routes.
+      enableReactivity: entryState !== undefined || options.enableReactivity || hasRoutes,
       state: entryState,
       loads: entryLoads,
       theme: effectiveTheme,
@@ -4473,7 +4506,7 @@ export class ProjectPipeline {
     let htmlWithRoutes = html;
     if (manifest.routes && typeof manifest.routes === "object" && graph) {
       const templates: string[] = [];
-      const routeLoads: Record<string, string[]> = {};
+      const routeLoads: Record<string, { loads: string[] }> = {};
       for (const [route, file] of Object.entries(manifest.routes)) {
         if (typeof file !== "string" || file.length === 0) continue;
         const componentName = path.basename(file).replace(/\.nv$/i, "");
@@ -4493,7 +4526,7 @@ export class ProjectPipeline {
           undefined
         );
         templates.push(`<template data-nova-route="${escapeHtml(route)}">${routeHtml}</template>`);
-        routeLoads[route] = Object.values(built.loads);
+        routeLoads[route] = { loads: Object.values(built.loads) };
       }
       if (templates.length > 0) {
         const script = `<script>window.__nova_routes=${safeJsonForScript(routeLoads)};</script>`;

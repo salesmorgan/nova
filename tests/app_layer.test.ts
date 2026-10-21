@@ -386,6 +386,8 @@ describe("the app layer: client-side routing", () => {
       expect(html).toContain("/api/orders");
       // The navigation is client side.
       expect(html).toContain("__nova_navigate");
+      // The prefetch on hover.
+      expect(html).toContain("__nova_prefetch");
     } finally {
       await server.stop();
       fs.rmSync(dir, { recursive: true, force: true });
