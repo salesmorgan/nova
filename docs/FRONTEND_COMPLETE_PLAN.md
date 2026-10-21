@@ -80,7 +80,7 @@ to build a real product in Nova and not in a framework next to Nova.
 | F-36 | Design tokens - `themeTokens` in the manifest | ✅ |
 | F-37 | The ARIA model, the roles, `lang` | ✅ |
 | F-38 | Theming and dark mode | ⬜ |
-| F-39 | **An icon set** - a small, curated SVG set in the catalog | ⬜ |
+| F-39 | **An icon set** - a small, curated SVG set, inlined into the page | ✅ |
 | F-40 | **Fonts** - a font stack in the manifest, self-hosted and subset | ⬜ |
 | F-41 | **An automated a11y audit** - the rules the compiler knows, checked in CI | ⬜ |
 | F-42 | Component testing (Testing Library) | ⬜ |

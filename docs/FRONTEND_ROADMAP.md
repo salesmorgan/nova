@@ -131,7 +131,13 @@ bundler, the 3D engine, the icon set) get **integrated**.
    header + a body + a footer 🟢), the stylesheet ships with the page 🟢, and
    they need no runtime JavaScript 🟢. **Left:** `dialog` 🟢 (it needs
    behavior 🟢), the table's sort and filter 🟢, the icons 🟢, the fonts 🟢.
-2. **An icon set** - a small, curated SVG set in the catalog.
+2. ~~**An icon set**~~ ✅ - 24 icons ✅, drawn on one 24x24 grid with a
+   2px stroke ✅ so they read as one family ✅. `icon(name: "check")`
+   inlines the SVG ✅: an icon is not a request ✅, and an icon that
+   arrives before the CSS does not flicker ✅. The icon is hidden from the
+   screen readers by default ✅ and announced when the author gives it a
+   label ✅. An unknown name is **visible** ✅ - a dashed circle with
+   the name the author wrote ✅, never a silent blank ✅.
 3. **Fonts** - a font stack in the manifest, self-hosted and subset.
 4. **An automated a11y audit** - the same rules the compiler knows, checked in CI.
 

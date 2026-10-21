@@ -51,6 +51,7 @@ import {
 } from "@nova/motion";
 import { classifyEdit, threeWayMerge } from "./merge.js";
 import { generateImageLadder, generateImagePlaceholder, generateVideoRenditions, readImageInfo } from "./media.js";
+import { findNovaIcon, novaIconNames } from "./icons.js";
 import { createMediaEngine } from "@nova/media";
 import type { MediaEngine, MediaEngineStats } from "@nova/media";
 import { PipelineScheduler } from "./pipeline.scheduler.js";
@@ -1063,7 +1064,7 @@ function initialStateOf(
  * no runtime JavaScript and they work in the exported page, in the Studio
  * preview and in the server-rendered output alike.
  */
-const NOVA_COMPONENT_TAGS = new Set(["card", "field", "stat", "badge"]);
+const NOVA_COMPONENT_TAGS = new Set(["card", "field", "stat", "badge", "icon"]);
 const NOVA_BADGE_TONES = new Set(["success", "warning", "danger", "info", "neutral"]);
 const NOVA_DELTA_TONES = new Set(["up", "down"]);
 
@@ -1103,6 +1104,50 @@ function renderNovaComponent(
   };
   const bridgeAttr = (): string =>
     enableStudioBridge && node.id ? ' data-nova-id="' + escapeHtml(node.id) + '"' : "";
+
+  if (tag === "icon") {
+    const name = raw("name").trim().toLowerCase();
+    const sizeRaw = Number(raw("size"));
+    const size = Number.isFinite(sizeRaw) && sizeRaw > 0 && sizeRaw <= 512 ? sizeRaw : 20;
+    const icon = findNovaIcon(name);
+    const title = raw("title").trim();
+    const label = raw("label").trim();
+    const a11y = title || label
+      ? ' role="img" aria-label="' + escapeHtml(title || label) + '"'
+      : ' aria-hidden="true"';
+    if (!icon) {
+      // An unknown name is visible, never silent: a dashed circle with the
+      // name the author wrote.
+      return (
+        '<svg' + idAttr() + bridgeAttr() + ' class="' + classAttr("nova-icon nova-icon--unknown") +
+        '" width="' + size + '" height="' + size + '" viewBox="0 0 24 24" fill="none" stroke="currentColor"' +
+        ' stroke-width="2" stroke-dasharray="3 3" data-nova-icon="' + escapeHtml(name) + '"' + a11y + ">" +
+        '<circle cx="12" cy="12" r="8"></circle></svg>'
+      );
+    }
+    const body =
+      (icon.path ? '<path d="' + escapeHtml(icon.path) + '"></path>' : "") +
+      (icon.path2 ? '<path d="' + escapeHtml(icon.path2) + '"></path>' : "") +
+      (icon.path3 ? '<path d="' + escapeHtml(icon.path3) + '"></path>' : "") +
+      (icon.circle
+        ? '<circle cx="' + icon.circle.cx + '" cy="' + icon.circle.cy + '" r="' + icon.circle.r + '"></circle>'
+        : "") +
+      (icon.line
+        ? '<line x1="' + icon.line.x1 + '" y1="' + icon.line.y1 + '" x2="' + icon.line.x2 + '" y2="' + icon.line.y2 + '"></line>'
+        : "") +
+      (icon.line2
+        ? '<line x1="' + icon.line2.x1 + '" y1="' + icon.line2.y1 + '" x2="' + icon.line2.x2 + '" y2="' + icon.line2.y2 + '"></line>'
+        : "") +
+      (icon.line3
+        ? '<line x1="' + icon.line3.x1 + '" y1="' + icon.line3.y1 + '" x2="' + icon.line3.x2 + '" y2="' + icon.line3.y2 + '"></line>'
+        : "");
+    return (
+      '<svg' + idAttr() + bridgeAttr() + ' class="' + classAttr("nova-icon nova-icon--" + icon.name) +
+      '" width="' + size + '" height="' + size + '" viewBox="0 0 24 24" fill="none" stroke="currentColor"' +
+      ' stroke-width="2" stroke-linecap="round" stroke-linejoin="round" data-nova-icon="' + escapeHtml(icon.name) +
+      '"' + a11y + ">" + body + "</svg>"
+    );
+  }
 
   if (tag === "badge") {
     const toneRaw = raw("tone").trim().toLowerCase();
@@ -2670,6 +2715,8 @@ ${customCssBlock}${responsiveCssBlock}${motionCssBlock}
     .nova-stat-delta { font-size: .8rem; font-weight: 600; color: var(--nova-muted, #64748b); }
     .nova-stat-delta--up { color: #16a34a; }
     .nova-stat-delta--down { color: #dc2626; }
+    .nova-icon { display: inline-block; vertical-align: middle; flex: none; }
+    .nova-icon--unknown { color: #dc2626; }
     .nova-badge { display: inline-flex; align-items: center; gap: .3rem; padding: .15rem .5rem; border-radius: 999px; font-size: .75rem; font-weight: 600; background: #e2e8f0; color: #334155; }
     .nova-badge--success { background: #dcfce7; color: #166534; }
     .nova-badge--warning { background: #fef3c7; color: #92400e; }
@@ -3510,6 +3557,8 @@ ${customCssBlock}${responsiveCssBlock}${motionCssBlock}
     return `<${htmlTag}${attrStr}>${content}</${htmlTag}>`;
   }
 }
+
+export { novaIconNames } from "./icons.js";
 
 export const MAX_SOURCE_FILE_BYTES = 5 * 1024 * 1024; // 5 MB ceiling for single source file
 
