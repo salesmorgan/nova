@@ -822,6 +822,26 @@ export function injectStaleWarning(html: string, diagnostics: Diagnostic[]): str
   return `${banner}\n${html}`;
 }
 
+/**
+ * Replace the `{path}` references of a text with their values from the scope.
+ *
+ * A reference that resolves to nothing is left as it is, so a missing value
+ * shows up in the page instead of silently becoming an empty string.
+ */
+function interpolateWith(text: string, scope: Record<string, any>): string {
+  let result = text;
+  const matches = text.match(INTERPOLATION_RE);
+  if (!matches) return result;
+  for (const match of matches) {
+    const name = match.slice(1, -1);
+    const value = resolveValue(name, scope);
+    if (value !== undefined) {
+      result = result.split(`{${name}}`).join(String(value));
+    }
+  }
+  return result;
+}
+
 export function resolveValue(token: string, scope: Record<string, any>): any {
   const trimmed = token.trim();
   if (trimmed === "true") return true;
@@ -1724,6 +1744,139 @@ export class WebCompiler {
           return res;
         }
 
+        // ------------------------------------------------------------------
+        // Runtime conditions and repeats
+        // ------------------------------------------------------------------
+        // The compiler keeps the branches of an 'if' and the body of a 'for'
+        // as templates; the runtime instantiates them when the state changes.
+        // That is what makes a loading state, an error state and a list of
+        // fetched rows possible without rebuilding the page.
+        function __novaScope(extra) {
+          var scope = {};
+          for (var k in window.__nova_state) scope[k] = window.__nova_state[k];
+          if (extra) { for (var e in extra) scope[e] = extra[e]; }
+          return scope;
+        }
+
+        function __novaResolveIn(scope, pathExpr) {
+          var parts = String(pathExpr).split('.');
+          var curr = scope;
+          for (var i = 0; i < parts.length; i++) {
+            if (curr === null || curr === undefined || typeof curr !== 'object') return undefined;
+            curr = curr[parts[i]];
+          }
+          return curr;
+        }
+
+        function __novaSubstituteIn(template, scope) {
+          return String(template).replace(/\\{([A-Za-z0-9_.]+)\\}/g, function(match, name) {
+            var value = __novaResolveIn(scope, name);
+            return value === undefined || value === null ? match : String(value);
+          });
+        }
+
+        function __novaValue(token, scope) {
+          var t = String(token).trim();
+          if (t === 'true') return true;
+          if (t === 'false') return false;
+          if (t === 'null') return null;
+          if (t === 'undefined') return undefined;
+          if ((t.charAt(0) === '"' && t.charAt(t.length - 1) === '"') || (t.charAt(0) === "'" && t.charAt(t.length - 1) === "'")) {
+            return t.slice(1, -1);
+          }
+          if (t !== '' && !isNaN(Number(t))) return Number(t);
+          return __novaResolveIn(scope, t);
+        }
+
+        function __novaEvalCondition(expr, scope) {
+          var e = String(expr || '').trim();
+          if (!e) return false;
+          if (e.charAt(0) === '(' && e.charAt(e.length - 1) === ')') {
+            return __novaEvalCondition(e.slice(1, -1), scope);
+          }
+          var orParts = e.split('||');
+          if (orParts.length > 1) {
+            for (var i = 0; i < orParts.length; i++) {
+              if (__novaEvalCondition(orParts[i], scope)) return true;
+            }
+            return false;
+          }
+          var andParts = e.split('&&');
+          if (andParts.length > 1) {
+            for (var j = 0; j < andParts.length; j++) {
+              if (!__novaEvalCondition(andParts[j], scope)) return false;
+            }
+            return true;
+          }
+          if (e.charAt(0) === '!') return !__novaEvalCondition(e.slice(1), scope);
+          var cmp = e.match(/^(.+?)\\s*(===|!==|==|!=|>=|<=|>|<)\\s*(.+)$/);
+          if (cmp) {
+            var left = __novaValue(cmp[1], scope);
+            var right = __novaValue(cmp[3], scope);
+            switch (cmp[2]) {
+              case '==': return left == right;
+              case '===': return left === right;
+              case '!=': return left != right;
+              case '!==': return left !== right;
+              case '>': return left > right;
+              case '<': return left < right;
+              case '>=': return left >= right;
+              case '<=': return left <= right;
+            }
+          }
+          return !!__novaValue(e, scope);
+        }
+
+        function __novaApplyRuntimeParts() {
+          // The conditions: show the branch whose condition holds.
+          var nodes = document.querySelectorAll('[data-nova-if]');
+          for (var i = 0; i < nodes.length; i++) {
+            var node = nodes[i];
+            var content = node.querySelector('[data-nova-if-content]');
+            if (!content) continue;
+            var holds = __novaEvalCondition(node.getAttribute('data-nova-if') || '', __novaScope());
+            var branch = holds ? 'then' : 'else';
+            if (content.getAttribute('data-nova-branch') === branch) continue;
+            var tpl = node.querySelector('template[data-nova-branch="' + branch + '"]');
+            if (!tpl) continue;
+            content.innerHTML = tpl.innerHTML;
+            content.setAttribute('data-nova-branch', branch);
+          }
+
+          // The repeats: one copy of the body per item.
+          var loops = document.querySelectorAll('[data-nova-for]');
+          for (var j = 0; j < loops.length; j++) {
+            var loop = loops[j];
+            var loopContent = loop.querySelector('[data-nova-for-content]');
+            var body = loop.querySelector('template[data-nova-for-body]');
+            if (!loopContent || !body) continue;
+            var each = loop.getAttribute('data-nova-each') || 'item';
+            var collection = __novaResolveIn(__novaScope(), loop.getAttribute('data-nova-for') || '');
+            if (typeof collection === 'number') {
+              var count = collection;
+              collection = [];
+              for (var q = 0; q < count; q++) collection.push(q + 1);
+            } else if (collection && !Array.isArray(collection) && typeof collection === 'object') {
+              collection = Object.keys(collection).map(function(key) { return collection[key]; });
+            }
+            if (!Array.isArray(collection)) collection = [];
+            var html = '';
+            for (var m = 0; m < collection.length; m++) {
+              var scope = __novaScope();
+              scope[each] = collection[m];
+              scope[each + '_index'] = m;
+              scope['index'] = m;
+              html += __novaSubstituteIn(body.innerHTML, scope);
+            }
+            loopContent.innerHTML = html;
+          }
+        }
+
+        // The evaluator and the applier are exposed: a test can drive them,
+        // and an app can use the evaluator for its own conditions.
+        window.__nova_eval = __novaEvalCondition;
+        window.__nova_apply_parts = __novaApplyRuntimeParts;
+
         window.setNovaState = function(key, val, skipPost, actionName) {
           const oldVal = window.__nova_state[key];
           window.__nova_state[key] = val;
@@ -1760,6 +1913,8 @@ export class WebCompiler {
             });
           });
           window.dispatchEvent(new CustomEvent('nova:state-changed', { detail: { key, value: val, action: actionName || 'direct' } }));
+          // The conditions and the repeats follow the state.
+          try { __novaApplyRuntimeParts(); } catch (e) {}
           if (!skipPost) {
             try {
               if (window.parent && window.parent !== window) {
@@ -1923,6 +2078,14 @@ export class WebCompiler {
           document.addEventListener('DOMContentLoaded', __novaInitModels);
         } else {
           try { __novaInitModels(); } catch (e) {}
+        }
+        // The conditions and the repeats are applied once the page is there.
+        if (document.readyState === 'loading') {
+          document.addEventListener('DOMContentLoaded', function () {
+            try { __novaApplyRuntimeParts(); } catch (e) {}
+          });
+        } else {
+          try { __novaApplyRuntimeParts(); } catch (e) {}
         }
         window.addEventListener('nova:state-changed', function (e) {
           var detail = e && e.detail ? e.detail : {};
@@ -2299,29 +2462,42 @@ ${customCssBlock}${responsiveCssBlock}${motionCssBlock}  </style>
         }
       }
 
-      const activeChildren = condResult ? thenChildren : elseChildren;
-      let inner = "";
-      for (const child of activeChildren) {
-        cancellationToken?.throwIfCancelled();
-        if (typeof child === "string") {
-          state.visited++;
-          if (state.visited % 256 === 0) await new Promise<void>((resolve) => setImmediate(resolve));
-          inner += escapeHtml(child);
-        } else {
-          inner += await this.renderNodeAsync(
-            child,
-            componentResolver,
-            expansionDepth,
-            cancellationToken,
-            state,
-            enableStudioBridge,
-            componentState,
-            componentProps
-          );
+      // Both branches are emitted: the runtime shows the one whose condition
+      // holds and re-evaluates it when the state changes - that is what makes
+      // a loading state (or an error) possible without rebuilding the page.
+      // The active branch is rendered inline as well, so the page is correct
+      // before the runtime starts.
+      const renderBranch = (children: Array<ElementNode | string>): string => {
+        let branch = "";
+        for (const child of children) {
+          cancellationToken?.throwIfCancelled();
+          if (typeof child === "string") {
+            branch += escapeHtml(child);
+          } else {
+            branch += this.renderNode(
+              child,
+              componentResolver,
+              expansionDepth,
+              cancellationToken,
+              enableStudioBridge,
+              componentState,
+              componentProps
+            );
+          }
         }
-      }
+        return branch;
+      };
+      const thenInner = renderBranch(thenChildren);
+      const elseInner = renderBranch(elseChildren);
+      const active = condResult ? thenInner : elseInner;
       const bridgeAttr = enableStudioBridge && node.id ? ` data-nova-id="${escapeHtml(node.id)}"` : "";
-      return `<div data-nova-if="${escapeHtml(condExpr)}"${bridgeAttr} style="display: contents;">${inner}</div>`;
+      return (
+        `<div data-nova-if="${escapeHtml(condExpr)}"${bridgeAttr} style="display: contents;">` +
+        `<div data-nova-if-content>${active}</div>` +
+        `<template data-nova-branch="then">${thenInner}</template>` +
+        `<template data-nova-branch="else">${elseInner}</template>` +
+        `</div>`
+      );
     }
     if (node.tag === "for") {
       const mergedScope: Record<string, any> = {
@@ -2342,50 +2518,48 @@ ${customCssBlock}${responsiveCssBlock}${motionCssBlock}  </style>
         }
       }
 
-      let inner = "";
-      let idx = 0;
-      for (const item of collection) {
-        cancellationToken?.throwIfCancelled();
-        const loopScope = {
-          ...mergedScope,
-          [eachVar]: item,
-          index: idx,
-          [`${eachVar}_index`]: idx,
-        };
-        for (const child of node.children || []) {
+      // The loop body is rendered once and kept as a template: the runtime
+      // instantiates it per item, so a list of fetched rows can appear
+      // without rebuilding the page.
+      const renderBody = async (items: any[]): Promise<string> => {
+        let body = "";
+        for (let idx = 0; idx < items.length; idx++) {
           cancellationToken?.throwIfCancelled();
-          if (typeof child === "string") {
-            state.visited++;
-            if (state.visited % 256 === 0) await new Promise<void>((resolve) => setImmediate(resolve));
-            let textVal = child;
-            const matches = child.match(INTERPOLATION_RE);
-            if (matches) {
-              for (const m of matches) {
-                const varName = m.slice(1, -1);
-                const rVal = resolveValue(varName, loopScope);
-                if (rVal !== undefined) {
-                  textVal = textVal.split(`{${varName}}`).join(String(rVal));
-                }
-              }
+          const item = items[idx];
+          const loopScope = {
+            ...mergedScope,
+            [eachVar]: item,
+            index: idx,
+            [`${eachVar}_index`]: idx,
+          };
+          for (const child of node.children || []) {
+            cancellationToken?.throwIfCancelled();
+            if (typeof child === "string") {
+              body += escapeHtml(interpolateWith(child, loopScope));
+            } else {
+              body += await this.renderNodeAsync(
+                child,
+                componentResolver,
+                expansionDepth,
+                cancellationToken,
+                state,
+                enableStudioBridge,
+                loopScope,
+                componentProps
+              );
             }
-            inner += escapeHtml(textVal);
-          } else {
-            inner += await this.renderNodeAsync(
-              child,
-              componentResolver,
-              expansionDepth,
-              cancellationToken,
-              state,
-              enableStudioBridge,
-              loopScope,
-              componentProps
-            );
           }
         }
-        idx++;
-      }
+        return body;
+      };
+      const activeBody = await renderBody(collection as any[]);
       const bridgeAttr = enableStudioBridge && node.id ? ` data-nova-id="${escapeHtml(node.id)}"` : "";
-      return `<div data-nova-for="${escapeHtml(inExpr)}"${bridgeAttr} style="display: contents;">${inner}</div>`;
+      return (
+        `<div data-nova-for="${escapeHtml(inExpr)}" data-nova-each="${escapeHtml(eachVar)}"${bridgeAttr} style="display: contents;">` +
+        `<div data-nova-for-content>${activeBody}</div>` +
+        `<template data-nova-for-body>${activeBody}</template>` +
+        `</div>`
+      );
     }
 
     const elementSpec = NOVA_ELEMENT_CATALOG[node.tag];
@@ -2711,26 +2885,42 @@ ${customCssBlock}${responsiveCssBlock}${motionCssBlock}  </style>
         }
       }
 
-      const activeChildren = condResult ? thenChildren : elseChildren;
-      let inner = "";
-      for (const child of activeChildren) {
-        cancellationToken?.throwIfCancelled();
-        if (typeof child === "string") {
-          inner += escapeHtml(child);
-        } else {
-          inner += this.renderNode(
-            child,
-            componentResolver,
-            expansionDepth,
-            cancellationToken,
-            enableStudioBridge,
-            componentState,
-            componentProps
-          );
+      // Both branches are emitted: the runtime shows the one whose condition
+      // holds and re-evaluates it when the state changes - that is what makes
+      // a loading state (or an error) possible without rebuilding the page.
+      // The active branch is rendered inline as well, so the page is correct
+      // before the runtime starts.
+      const renderBranch = (children: Array<ElementNode | string>): string => {
+        let branch = "";
+        for (const child of children) {
+          cancellationToken?.throwIfCancelled();
+          if (typeof child === "string") {
+            branch += escapeHtml(child);
+          } else {
+            branch += this.renderNode(
+              child,
+              componentResolver,
+              expansionDepth,
+              cancellationToken,
+              enableStudioBridge,
+              componentState,
+              componentProps
+            );
+          }
         }
-      }
+        return branch;
+      };
+      const thenInner = renderBranch(thenChildren);
+      const elseInner = renderBranch(elseChildren);
+      const active = condResult ? thenInner : elseInner;
       const bridgeAttr = enableStudioBridge && node.id ? ` data-nova-id="${escapeHtml(node.id)}"` : "";
-      return `<div data-nova-if="${escapeHtml(condExpr)}"${bridgeAttr} style="display: contents;">${inner}</div>`;
+      return (
+        `<div data-nova-if="${escapeHtml(condExpr)}"${bridgeAttr} style="display: contents;">` +
+        `<div data-nova-if-content>${active}</div>` +
+        `<template data-nova-branch="then">${thenInner}</template>` +
+        `<template data-nova-branch="else">${elseInner}</template>` +
+        `</div>`
+      );
     }
 
     if (node.tag === "for") {
@@ -2752,47 +2942,47 @@ ${customCssBlock}${responsiveCssBlock}${motionCssBlock}  </style>
         }
       }
 
-      let inner = "";
-      let idx = 0;
-      for (const item of collection) {
-        cancellationToken?.throwIfCancelled();
-        const loopScope = {
-          ...mergedScope,
-          [eachVar]: item,
-          index: idx,
-          [`${eachVar}_index`]: idx,
-        };
-        for (const child of node.children || []) {
+      // The loop body is rendered once and kept as a template: the runtime
+      // instantiates it per item, so a list of fetched rows can appear
+      // without rebuilding the page.
+      const renderBody = (items: any[]): string => {
+        let body = "";
+        for (let idx = 0; idx < items.length; idx++) {
           cancellationToken?.throwIfCancelled();
-          if (typeof child === "string") {
-            let textVal = child;
-            const matches = child.match(INTERPOLATION_RE);
-            if (matches) {
-              for (const m of matches) {
-                const varName = m.slice(1, -1);
-                const rVal = resolveValue(varName, loopScope);
-                if (rVal !== undefined) {
-                  textVal = textVal.split(`{${varName}}`).join(String(rVal));
-                }
-              }
+          const item = items[idx];
+          const loopScope = {
+            ...mergedScope,
+            [eachVar]: item,
+            index: idx,
+            [`${eachVar}_index`]: idx,
+          };
+          for (const child of node.children || []) {
+            cancellationToken?.throwIfCancelled();
+            if (typeof child === "string") {
+              body += escapeHtml(interpolateWith(child, loopScope));
+            } else {
+              body += this.renderNode(
+                child,
+                componentResolver,
+                expansionDepth,
+                cancellationToken,
+                enableStudioBridge,
+                loopScope,
+                componentProps
+              );
             }
-            inner += escapeHtml(textVal);
-          } else {
-            inner += this.renderNode(
-              child,
-              componentResolver,
-              expansionDepth,
-              cancellationToken,
-              enableStudioBridge,
-              loopScope,
-              componentProps
-            );
           }
         }
-        idx++;
-      }
+        return body;
+      };
+      const activeBody = renderBody(collection as any[]);
       const bridgeAttr = enableStudioBridge && node.id ? ` data-nova-id="${escapeHtml(node.id)}"` : "";
-      return `<div data-nova-for="${escapeHtml(inExpr)}"${bridgeAttr} style="display: contents;">${inner}</div>`;
+      return (
+        `<div data-nova-for="${escapeHtml(inExpr)}" data-nova-each="${escapeHtml(eachVar)}"${bridgeAttr} style="display: contents;">` +
+        `<div data-nova-for-content>${activeBody}</div>` +
+        `<template data-nova-for-body>${activeBody}</template>` +
+        `</div>`
+      );
     }
 
     // Safe tag mapping: unknown tags fall back to <div>, so arbitrary/unsafe

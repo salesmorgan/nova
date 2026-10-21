@@ -86,6 +86,97 @@ describe("the app layer: the compiled page", () => {
   });
 });
 
+describe("the app layer: the runtime conditions", () => {
+  function runtimeScript(): string {
+    const compiler = new WebCompiler();
+    const html = compiler.compileToHtml(rootOf('component App { render { view { text(content: "hi") } } }'), {
+      enableReactivity: true,
+      state: { count: 1 },
+    } as never);
+    const match = /<script id="__nova_reactivity">([\s\S]*?)<\/script>/.exec(html);
+    if (!match) throw new Error("the reactivity script was not emitted");
+    return match[1];
+  }
+
+  function evaluateRuntime(): { eval: (expr: string, scope: Record<string, unknown>) => boolean } {
+    const script = runtimeScript();
+    const windowStub: Record<string, unknown> = {
+      __nova_state: {},
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      dispatchEvent: () => {},
+      postMessage: () => {},
+      location: { origin: "http://localhost" },
+      parent: undefined,
+    };
+    const documentStub = {
+      readyState: "complete",
+      addEventListener: () => {},
+      querySelectorAll: () => [],
+      querySelector: () => null,
+      dispatchEvent: () => {},
+    };
+    // eslint-disable-next-line no-new-func
+    new Function("window", "document", "fetch", script)(windowStub, documentStub, () => undefined);
+    return {
+      eval: (expr, scope) => {
+        Object.assign((windowStub as any).__nova_state, scope);
+        return (windowStub as any).__nova_eval(expr, (windowStub as any).__nova_state);
+      },
+    };
+  }
+
+  it("evaluates a path", () => {
+    const runtime = evaluateRuntime();
+    expect(runtime.eval("orders.loading", { orders: { loading: true } })).toBe(true);
+    expect(runtime.eval("orders.loading", { orders: { loading: false } })).toBe(false);
+  });
+
+  it("evaluates a comparison", () => {
+    const runtime = evaluateRuntime();
+    expect(runtime.eval('count > 0', { count: 5 })).toBe(true);
+    expect(runtime.eval('count > 0', { count: 0 })).toBe(false);
+    expect(runtime.eval('name == "x"', { name: "x" })).toBe(true);
+    expect(runtime.eval('name != "x"', { name: "y" })).toBe(true);
+  });
+
+  it("evaluates the logical operators", () => {
+    const runtime = evaluateRuntime();
+    expect(runtime.eval("a && b", { a: true, b: true })).toBe(true);
+    expect(runtime.eval("a && b", { a: true, b: false })).toBe(false);
+    expect(runtime.eval("a || b", { a: false, b: true })).toBe(true);
+    expect(runtime.eval("!a", { a: false })).toBe(true);
+    expect(runtime.eval("!(a || b)", { a: false, b: false })).toBe(true);
+  });
+});
+
+describe("the app layer: the runtime templates", () => {
+  it("keeps the branches of an if as templates", () => {
+    const compiler = new WebCompiler();
+    const html = compiler.compileToHtml(
+      rootOf('component App { render { view { if (count > 0) { text(content: "yes") } else { text(content: "no") } } } }'),
+      { state: { count: 1 } } as never
+    );
+    expect(html).toContain('data-nova-branch="then"');
+    expect(html).toContain('data-nova-branch="else"');
+    expect(html).toContain("data-nova-if-content");
+  });
+
+  it("keeps the body of a for as a template", () => {
+    const compiler = new WebCompiler();
+    const html = compiler.compileToHtml(
+      rootOf('component App { render { view { for (item in items) { text(content: item.name) } } } }'),
+      { state: { items: [{ name: "a" }, { name: "b" }] } } as never
+    );
+    expect(html).toContain('data-nova-for="items"');
+    expect(html).toContain('data-nova-each="item"');
+    expect(html).toContain("data-nova-for-body");
+    // The items are rendered into the page as well, so it is correct before
+    // the runtime starts.
+    expect(html).toContain("data-nova-for-content");
+  });
+});
+
 describe("the app layer: the content security policy", () => {
   it("is strict by default", () => {
     const csp = buildPreviewCsp(undefined);
