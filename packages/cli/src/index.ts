@@ -62,6 +62,20 @@ import {
   runDeployPlan,
 } from "./deploy.js";
 import type { DeployCommand, DeployRelease, DeployTargetContext } from "./deploy.js";
+import {
+  MANIFEST_FILE,
+  ensureProjectPackageJson,
+  parsePackageSpec,
+  planPackageInstall,
+  planPackageRemove,
+  packageResolutionDiagnostic,
+  readManifest,
+  readProjectDependencies,
+  readProjectPackages,
+  runPackageCommand,
+  writeManifest,
+} from "./packages.js";
+import type { ProjectPackage } from "./packages.js";
 
 export function initProjectResult(projectDir: string, projectName: string): CommandResult {
   try {
@@ -1723,6 +1737,214 @@ export async function deployRollbackResult(
   };
 }
 
+export interface PackageCommandOptions {
+  /** The package name ("@scope/pkg"). */
+  name?: string;
+  /** The version spec (e.g. "^1.2.0"). */
+  spec?: string;
+  /** Install it as a development dependency. */
+  dev?: boolean;
+  /** Emit JSON. */
+  json?: boolean;
+}
+
+export interface PackageCommandResult {
+  exitCode: number;
+  ok: boolean;
+  output: string;
+  configError?: string;
+  /** The packages of the project after the command. */
+  packages?: ProjectPackage[];
+  /** The diagnostics (a resolution failure is `NOVA-EXT-8001`). */
+  diagnostics?: Diagnostic[];
+}
+
+/**
+ * `nova add <package>` - install a package into the project and record it in
+ * the manifest (GAP-EXT-01).
+ *
+ * The install is driven by the package manager, with `--ignore-scripts`: a
+ * package's install script is arbitrary code, and Nova does not run it
+ * automatically (PERM-2).
+ */
+export function addPackageResult(
+  projectDir: string,
+  options: PackageCommandOptions = {}
+): PackageCommandResult {
+  const root = path.resolve(projectDir);
+  if (!fs.existsSync(root)) {
+    return {
+      exitCode: 2,
+      ok: false,
+      output: "",
+      configError: `Error: Project directory not found: ${projectDir}`,
+    };
+  }
+  if (!options.name || options.name.trim().length === 0) {
+    return {
+      exitCode: 2,
+      ok: false,
+      output: "",
+      configError: "Error: 'nova add' requires a package name.",
+    };
+  }
+  if (!fs.existsSync(path.join(root, "nova.project.json"))) {
+    return {
+      exitCode: 2,
+      ok: false,
+      output: "",
+      configError: `Error: No 'nova.project.json' found in ${projectDir}.`,
+    };
+  }
+
+  const command = planPackageInstall(root, options.name, options.spec, { dev: options.dev });
+  // The dependency the install added: a spec that is not a registry name
+  // ("file:../pkg") only tells us the name after it was installed.
+  const before = readProjectDependencies(root);
+  // The project needs its own manifest, or the package manager would install
+  // into a surrounding workspace instead.
+  ensureProjectPackageJson(root);
+  try {
+    runPackageCommand(command);
+  } catch (err) {
+    const stderr = String((err as { stderr?: string })?.stderr ?? "").trim();
+    const message =
+      stderr.split(/\r?\n/).filter(Boolean).slice(-1)[0] ??
+      (err instanceof Error ? err.message : String(err));
+    const diagnostic = packageResolutionDiagnostic(options.name, message);
+    return {
+      exitCode: 1,
+      ok: false,
+      output: "",
+      configError: `Error: ${diagnostic.message}`,
+      diagnostics: [diagnostic],
+    };
+  }
+
+  const after = readProjectDependencies(root);
+  const added = Object.keys(after).filter((name) => !(name in before));
+  const installedName = added[0] ?? parsePackageSpec(options.name).name;
+
+  // Record the package in the manifest.
+  const manifest = readManifest(root);
+  const packages = { ...((manifest.packages as Record<string, string>) ?? {}) };
+  packages[installedName] = options.spec ?? after[installedName] ?? "latest";
+  manifest.packages = packages;
+  writeManifest(root, manifest);
+
+  const installed = readProjectPackages(root);
+  if (options.json === true) {
+    return {
+      exitCode: 0,
+      ok: true,
+      output: JSON.stringify({ schemaVersion: 1, packages: installed }, null, 2) + "\n",
+      packages: installed,
+    };
+  }
+
+  const entry = installed.find((pkg) => pkg.name === installedName);
+  const lines: string[] = ["", `Added ${installedName}`];
+  lines.push(`  Version: ${entry?.installed ?? packages[installedName]}`);
+  lines.push(`  Manifest: ${MANIFEST_FILE}`);
+  lines.push("");
+  return { exitCode: 0, ok: true, output: lines.join("\n"), packages: installed };
+}
+
+/** `nova packages remove <package>` - remove a package from the project. */
+export function removePackageResult(
+  projectDir: string,
+  options: PackageCommandOptions = {}
+): PackageCommandResult {
+  const root = path.resolve(projectDir);
+  if (!options.name || options.name.trim().length === 0) {
+    return {
+      exitCode: 2,
+      ok: false,
+      output: "",
+      configError: "Error: 'nova packages remove' requires a package name.",
+    };
+  }
+
+  const manifest = readManifest(root);
+  const packages = { ...((manifest.packages as Record<string, string>) ?? {}) };
+  if (!(options.name in packages)) {
+    return {
+      exitCode: 2,
+      ok: false,
+      output: "",
+      configError: `Error: The project does not depend on '${options.name}'.`,
+    };
+  }
+
+  try {
+    runPackageCommand(planPackageRemove(root, options.name));
+  } catch (err) {
+    const stderr = String((err as { stderr?: string })?.stderr ?? "").trim();
+    const message =
+      stderr.split(/\r?\n/).filter(Boolean).slice(-1)[0] ??
+      (err instanceof Error ? err.message : String(err));
+    const diagnostic = packageResolutionDiagnostic(options.name, message, "remove");
+    return {
+      exitCode: 1,
+      ok: false,
+      output: "",
+      configError: `Error: ${diagnostic.message}`,
+      diagnostics: [diagnostic],
+    };
+  }
+
+  delete packages[options.name];
+  manifest.packages = packages;
+  writeManifest(root, manifest);
+
+  const remaining = readProjectPackages(root);
+  if (options.json === true) {
+    return {
+      exitCode: 0,
+      ok: true,
+      output: JSON.stringify({ schemaVersion: 1, packages: remaining }, null, 2) + "\n",
+      packages: remaining,
+    };
+  }
+  return {
+    exitCode: 0,
+    ok: true,
+    output: `\n Removed ${options.name}\n`,
+    packages: remaining,
+  };
+}
+
+/** `nova packages list` - the packages of the project. */
+export function listPackagesResult(
+  projectDir: string,
+  options: { json?: boolean } = {}
+): PackageCommandResult {
+  const packages = readProjectPackages(projectDir);
+  if (options.json === true) {
+    return {
+      exitCode: 0,
+      ok: true,
+      output:
+        JSON.stringify(
+          { schemaVersion: 1, count: packages.length, packages },
+          null,
+          2
+        ) + "\n",
+      packages,
+    };
+  }
+  const lines: string[] = ["", "Nova packages", ""];
+  if (packages.length === 0) {
+    lines.push("  (the project has no packages)");
+  }
+  for (const pkg of packages) {
+    const installed = pkg.installed_ ? pkg.installed : "not installed";
+    lines.push(`  ${pkg.name}  ${pkg.spec}  (${installed})`);
+  }
+  lines.push("");
+  return { exitCode: 0, ok: true, output: lines.join("\n"), packages };
+}
+
 export interface DevServerHandle {  server: DevServer;
   port: number;
   stop: () => Promise<void>;
@@ -2724,3 +2946,4 @@ export function explainDiagnosticCode(input: string | undefined): ExplainResult 
 export * from "./lsp.js";
 export * from "./security.js";
 export * from "./deploy.js";
+export * from "./packages.js";

@@ -25,6 +25,9 @@ import {
   deployProjectResult,
   deployListResult,
   deployRollbackResult,
+  addPackageResult,
+  listPackagesResult,
+  removePackageResult,
   mediaProject,
   mediaStreamProject,
   mediaSpriteProject,
@@ -51,6 +54,8 @@ Commands:
   fix               List/apply quick fixes (--apply, --include-review)
   assets            List/import/remove project assets (see Assets options)
   security          Scan for secrets and dependency risks (see Security options)
+  add <package>     Install a package into the project (never runs install scripts)
+  packages          List or remove the packages of the project
   deploy            Publish the project (see Deploy options)
   lsp               Start the Nova language server on stdio (JSON-RPC for editors)
   build             Compile .nv component into HTML/CSS (--minify, --optimize-assets)
@@ -667,6 +672,87 @@ switch (command) {
         process.stderr.write(`Error: ${err instanceof Error ? err.message : String(err)}\n`);
         process.exit(3);
       });
+    break;
+  }
+  case "add": {
+    // `nova add @scope/pkg` installs a package into the project.
+    let name: string | undefined;
+    let spec: string | undefined;
+    let dev = false;
+    let json = false;
+
+    for (let i = 1; i < args.length; i++) {
+      const arg = args[i];
+      if (arg === "--dev" || arg === "-D") {
+        dev = true;
+      } else if (arg === "--json") {
+        json = true;
+      } else if (arg.startsWith("-")) {
+        process.stderr.write(`Error: Unknown option '${arg}' for 'nova add'.\n`);
+        process.exit(2);
+      } else if (name === undefined) {
+        // `name@version` in one argument, or the version as a second one.
+        const at = arg.lastIndexOf("@");
+        if (at > 0) {
+          name = arg.slice(0, at);
+          spec = arg.slice(at + 1);
+        } else {
+          name = arg;
+        }
+      } else if (spec === undefined) {
+        spec = arg;
+      } else {
+        process.stderr.write(`Error: Unexpected argument '${arg}' for 'nova add'.\n`);
+        process.exit(2);
+      }
+    }
+
+    if (!name) {
+      process.stderr.write("Error: 'nova add' requires a package name.\n");
+      process.exit(2);
+    }
+
+    const result = addPackageResult(process.cwd(), { name, spec, dev, json });
+    if (result.configError !== undefined) {
+      process.stderr.write(
+        result.configError.endsWith("\n") ? result.configError : `${result.configError}\n`
+      );
+      process.exit(2);
+    }
+    process.stdout.write(result.output.endsWith("\n") ? result.output : `${result.output}\n`);
+    if (!result.ok) process.exit(result.exitCode);
+    break;
+  }
+  case "packages": {
+    // `nova packages list` / `nova packages remove <pkg>`
+    const sub = args[1];
+    if (sub === "list" || sub === undefined) {
+      const result = listPackagesResult(process.cwd(), { json: args.includes("--json") });
+      process.stdout.write(result.output.endsWith("\n") ? result.output : `${result.output}\n`);
+      if (!result.ok) process.exit(result.exitCode);
+      break;
+    }
+    if (sub === "remove") {
+      const name = args[2];
+      if (!name) {
+        process.stderr.write("Error: 'nova packages remove' requires a package name.\n");
+        process.exit(2);
+      }
+      const result = removePackageResult(process.cwd(), { name, json: args.includes("--json") });
+      if (result.configError !== undefined) {
+        process.stderr.write(
+          result.configError.endsWith("\n") ? result.configError : `${result.configError}\n`
+        );
+        process.exit(2);
+      }
+      process.stdout.write(result.output.endsWith("\n") ? result.output : `${result.output}\n`);
+      if (!result.ok) process.exit(result.exitCode);
+      break;
+    }
+    process.stderr.write(
+      `Error: Unknown 'nova packages' subcommand '${sub}'. Use list or remove.\n`
+    );
+    process.exit(2);
     break;
   }
   case "build": {

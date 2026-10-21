@@ -34,6 +34,11 @@ export interface NovaProjectManifest {
   routes?: Record<string, string>;
   /** Project-level motion document (animation definitions consumed by the renderer). */
   motion?: MotionDocument;
+  /**
+   * The packages the project depends on, installed with `nova add`.
+   * The key is the package name, the value the version spec that was asked for.
+   */
+  packages?: Record<string, string>;
   settings?: {
     theme?: string;
     themeTokens?: NovaThemeTokens;
@@ -362,8 +367,54 @@ export function validateProjectManifest(
     }
   }
 
+  // 6.5 The packages the project depends on (installed with `nova add`).
+  if (obj.packages !== undefined) {
+    if (typeof obj.packages !== "object" || obj.packages === null || Array.isArray(obj.packages)) {
+      diagnostics.push({
+        id: `diag-manifest-packages`,
+        code: DiagnosticCodes.PROJ_INVALID_CONFIG,
+        severity: "error",
+        impact: "blocking",
+        recovery: "needs-user-action",
+        origin: "nova-project-model",
+        title: "Invalid packages block",
+        message: `Manifest 'packages' must be an object.`,
+        fingerprint: `fp:${DiagnosticCodes.PROJ_INVALID_CONFIG}:${manifestUri}:packages`,
+        projectRevision,
+        primary: { uri: manifestUri, start: 0, end: 0 },
+      });
+    } else {
+      for (const [name, spec] of Object.entries(obj.packages as Record<string, unknown>)) {
+        if (typeof spec !== "string" || spec.trim().length === 0) {
+          diagnostics.push({
+            id: `diag-manifest-package-${name}`,
+            code: DiagnosticCodes.PROJ_INVALID_CONFIG,
+            severity: "error",
+            impact: "blocking",
+            recovery: "needs-user-action",
+            origin: "nova-project-model",
+            title: "Invalid package version",
+            message: `The version of package '${name}' must be a non-empty string.`,
+            fingerprint: `fp:${DiagnosticCodes.PROJ_INVALID_CONFIG}:${manifestUri}:package:${name}`,
+            projectRevision,
+            primary: { uri: manifestUri, start: 0, end: 0 },
+          });
+        }
+      }
+    }
+  }
+
   // 7. Warn on unknown top-level manifest fields
-  const knownRootKeys = new Set(["name", "version", "schemaVersion", "entry", "settings", "routes", "motion"]);
+  const knownRootKeys = new Set([
+    "name",
+    "version",
+    "schemaVersion",
+    "entry",
+    "settings",
+    "routes",
+    "motion",
+    "packages",
+  ]);
   for (const k of Object.keys(obj)) {
     if (!knownRootKeys.has(k)) {
       diagnostics.push({

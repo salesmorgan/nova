@@ -308,11 +308,30 @@ Rules (non-negotiable):
 - **Use:** "8-second looping hero video of clouds" → job → preview → insert.
 - **Plugs in:** provider APIs, MED-02, the asset manager, AI-01's job infrastructure.
 
-### 3.9 `GAP-EXT-01` — Package manager + plugin permission API
+### 3.9 `GAP-EXT-01` — Package manager + plugin permission API — **Phase 1 done (the package manager; no execution yet)**
 - **Build:** `nova add @scope/pkg` against the npm/pnpm registry with a manifest + lockfile; plugins declare **capabilities** (filesystem/network scopes) that the user approves; execute plugins sandboxed (worker/isolate) with permission checks on every privileged call; provide an author publish flow.
 - **Use:** `nova add @nova/charts`; on install, Nova shows "this plugin wants filesystem access to `./src`" → approve/deny.
 - **Plugs in:** the npm registry protocol, the component SDK, `SEC-04`, `vm`/worker isolation or WASM.
 - **Depends on:** `GAP-PKG-01`.
+- **Phase 1 (done — the package manager, install only):** `nova add <package>`
+  installs a package into the project and records it in the project manifest (a new
+  `packages` section). The install is **planned** as the commands of the package
+  manager, like the deploy adapters — the registry protocol, the lockfile and the
+  integrity hashes come from the tool that already speaks them. Two rules are not
+  optional: the install always runs with **`--ignore-scripts`** (PERM-2: Nova must
+  not run untrusted install scripts) and with **`--config.ignore-workspace=true`**
+  (without it, an install in a project that happens to sit inside a pnpm
+  workspace is applied to the **workspace root**). The project also gets a
+  `package.json` if it has none - without one the package manager walks up and
+  installs into the surrounding workspace. `nova packages list` shows what the
+  project depends on (with the installed version) and `nova packages remove
+  <package>` takes it away again. A package that cannot be resolved is reported
+  as **`NOVA-EXT-8001`** — the code that was reserved when DIAG-07 audited the
+  catalog.
+- **Phase 2 (the permission model):** the capability manifest, the approval store
+  and the sandboxed bridge - a plugin runs in a worker and every privileged call
+  is checked against the approved capabilities (`NOVA-EXT-8002`). Nothing from a
+  package is *executed* yet: this phase installs, it does not run.
 
 ### 3.10 `GAP-DEP-01` — Deployment / publish workflows — **DONE**
 - **Build:** take the static `export` output and push it to targets via provider adapters - Vercel / Netlify / Cloudflare Pages / GitHub Pages / S3 - plus generic rsync; env-specific config, versioned releases, one-click rollback.
