@@ -1774,6 +1774,75 @@ export class WebCompiler {
           return __novaStateOf(url, key, !hasData, hasData ? entry.data : null, entry.error);
         };
 
+        // ------------------------------------------------------------------
+        // Client-side routing
+        // ------------------------------------------------------------------
+        // The compiler emits every route's markup as a template, so the app
+        // switches the route without a reload: the query cache - and with it
+        // the data that was already fetched - survives the navigation.
+        function __novaRouteHolder() {
+          var holder = document.querySelector('[data-nova-route-templates]');
+          if (holder) return holder;
+          var templates = document.querySelectorAll('template[data-nova-route]');
+          if (!templates.length) return null;
+          holder = document.createElement('div');
+          holder.setAttribute('data-nova-route-templates', '');
+          holder.style.display = 'none';
+          while (templates.length) holder.appendChild(templates[0]);
+          document.body.appendChild(holder);
+          return holder;
+        }
+
+        window.__nova_navigate = function(route, push) {
+          var tpl = document.querySelector('template[data-nova-route="' + route + '"]');
+          if (!tpl) {
+            window.location.href = route;
+            return;
+          }
+          var holder = __novaRouteHolder();
+          var content = document.createElement('div');
+          content.setAttribute('data-nova-route-content', '');
+          content.innerHTML = tpl.innerHTML;
+          var body = document.body;
+          var keep = [];
+          for (var i = 0; i < body.children.length; i++) {
+            var child = body.children[i];
+            if (child === holder) continue;
+            keep.push(child);
+          }
+          body.innerHTML = '';
+          if (holder) body.appendChild(holder);
+          body.appendChild(content);
+          for (var j = 0; j < keep.length; j++) body.appendChild(keep[j]);
+
+          if (push !== false && window.history && window.history.pushState) {
+            window.history.pushState({ route: route }, '', route);
+          }
+          // The data the route needs is loaded (and prefetched) through the
+          // query cache, so it is there when the route appears.
+          var info = (window.__nova_routes || {})[route];
+          if (info && info.loads) {
+            for (var k = 0; k < info.loads.length; k++) {
+              window.__nova_prefetch(info.loads[k]);
+            }
+          }
+        };
+
+        document.addEventListener('click', function(event) {
+          var link = event.target ? event.target.closest('a[href]') : null;
+          if (!link) return;
+          if (link.getAttribute('target')) return;
+          var href = link.getAttribute('href') || '';
+          if (href.charAt(0) !== '/') return;
+          if (!document.querySelector('template[data-nova-route="' + href + '"]')) return;
+          event.preventDefault();
+          window.__nova_navigate(href, true);
+        });
+
+        window.addEventListener('popstate', function() {
+          window.__nova_navigate(window.location.pathname, false);
+        });
+
         // The data sources the compiler found in the project.
         (function() {
           var loads = ${safeJsonForScript(options.loads || {})};
@@ -1781,6 +1850,14 @@ export class WebCompiler {
             window.__nova_state[key] = window.__nova_load(loads[key], key);
           }
         })();
+
+        // Warm the cache for a URL without a state of its own - the route
+        // prefetching uses it.
+        window.__nova_prefetch = function(url) {
+          var entry = __novaCacheEntry(url);
+          if (entry.data !== undefined) return;
+          __novaFetch(url, '__prefetch__', 0, false);
+        };
 
         function __novaSafeAttrValue(prop, value) {
           var p = String(prop).toLowerCase();
@@ -2433,7 +2510,7 @@ ${customCssBlock}${responsiveCssBlock}${motionCssBlock}  </style>
 </html>`;
   }
 
-  private async renderNodeAsync(
+  async renderNodeAsync(
     node: ElementNode,
     componentResolver: ComponentResolver | undefined,
     expansionDepth: number,
@@ -4390,9 +4467,45 @@ export class ProjectPipeline {
       motion: projectMotion,
     });
 
+    // The routes: every route's markup is emitted as a template, so the
+    // runtime can switch the route **without a reload** - the query cache
+    // (and with it the fetched data) survives the navigation.
+    let htmlWithRoutes = html;
+    if (manifest.routes && typeof manifest.routes === "object" && graph) {
+      const templates: string[] = [];
+      const routeLoads: Record<string, string[]> = {};
+      for (const [route, file] of Object.entries(manifest.routes)) {
+        if (typeof file !== "string" || file.length === 0) continue;
+        const componentName = path.basename(file).replace(/\.nv$/i, "");
+        const routeRoot = graph.getComponent(componentName)?.root;
+        if (!routeRoot) continue;
+        const routeAbs = path.resolve(projectDir, file);
+        const routeState = ProjectPipeline.parseCache.get(routeAbs)?.parseResult.state;
+        const built = initialStateOf(routeState);
+        const routeHtml = await compiler.renderNodeAsync(
+          routeRoot,
+          (name: string) => graph.getComponent(name)?.root,
+          0,
+          options.cancellationToken,
+          { visited: 0 },
+          options.enableStudioBridge === true,
+          built.state as Record<string, string | number | boolean>,
+          undefined
+        );
+        templates.push(`<template data-nova-route="${escapeHtml(route)}">${routeHtml}</template>`);
+        routeLoads[route] = Object.values(built.loads);
+      }
+      if (templates.length > 0) {
+        const script = `<script>window.__nova_routes=${safeJsonForScript(routeLoads)};</script>`;
+        htmlWithRoutes = html.includes("</body>")
+          ? html.replace("</body>", `${templates.join("")}\n${script}\n</body>`)
+          : html + templates.join("") + script;
+      }
+    }
+
     return {
       success: true,
-      html,
+      html: htmlWithRoutes,
       manifest,
       graph,
       diagnostics,

@@ -2596,14 +2596,17 @@ component Dashboard {
         expect(homeRes.status).toBe(200);
         const homeHtml = await homeRes.text();
         expect(homeHtml).toContain("Welcome Home Page");
-        expect(homeHtml).not.toContain("Contact Us At Support");
+        // The other route's markup is in the page, but only as an inert
+      // template: the runtime swaps it in when the route is visited, so the
+      // page does not reload and the query cache survives the navigation.
+      expect(homeHtml).toMatch(/<template data-nova-route="\/contact">[\s\S]*Contact Us At Support/);
 
         // Request /contact route
         const contactRes = await fetch(`http://127.0.0.1:${port}/contact`);
         expect(contactRes.status).toBe(200);
         const contactHtml = await contactRes.text();
         expect(contactHtml).toContain("Contact Us At Support");
-        expect(contactHtml).not.toContain("Welcome Home Page");
+        expect(contactHtml).toMatch(/<template data-nova-route="\/">[\s\S]*Welcome Home Page/);
       } finally {
         await server.stop();
         cleanTempDir(tmpDir);

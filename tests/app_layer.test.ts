@@ -343,6 +343,56 @@ describe("the app layer: the route layout", () => {
   }, 30000);
 });
 
+describe("the app layer: client-side routing", () => {
+  it("emits every route as a template, with the data it needs", async () => {
+    const { DevServer } = await import("@nova/web-engine");
+    const fs = await import("node:fs");
+    const os = await import("node:os");
+    const nodePath = await import("node:path");
+
+    const dir = fs.mkdtempSync(nodePath.join(os.tmpdir(), "nova-routes-"));
+    fs.mkdirSync(nodePath.join(dir, "src"), { recursive: true });
+    fs.writeFileSync(
+      nodePath.join(dir, "nova.project.json"),
+      JSON.stringify({
+        name: "Routes",
+        version: "0.1.0",
+        schemaVersion: 1,
+        entry: "src/Home.nv",
+        routes: { "/": "src/Home.nv", "/about": "src/About.nv" },
+      })
+    );
+    fs.writeFileSync(
+      nodePath.join(dir, "src", "Home.nv"),
+      'component Home { state orders = load("/api/orders") render { view { text(content: "The home page") } } }'
+    );
+    fs.writeFileSync(
+      nodePath.join(dir, "src", "About.nv"),
+      'component About { render { view { text(content: "The about page") } } }'
+    );
+
+    const server = new DevServer();
+    const port = await server.start(nodePath.join(dir, "src", "Home.nv"), 0);
+    try {
+      const res = await fetch(`http://127.0.0.1:${port}/`);
+      expect(res.status).toBe(200);
+      const html = await res.text();
+
+      // The route is a template: the runtime can swap it in without a reload.
+      expect(html).toContain('<template data-nova-route="/about">');
+      expect(html).toContain("The about page");
+      // The runtime knows which data the route needs.
+      expect(html).toContain("__nova_routes");
+      expect(html).toContain("/api/orders");
+      // The navigation is client side.
+      expect(html).toContain("__nova_navigate");
+    } finally {
+      await server.stop();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }, 30000);
+});
+
 describe("the app layer: the content security policy", () => {
   it("is strict by default", () => {
     const csp = buildPreviewCsp(undefined);
