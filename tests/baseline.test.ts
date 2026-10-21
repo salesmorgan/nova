@@ -2898,12 +2898,20 @@ component ForTest {
     // When count is 5 (truthy branch)
     const htmlTrue = compiler.compileToHtml(tree, { state: { count: 5 } });
     expect(htmlTrue).toContain("Positive count: 5");
-    expect(htmlTrue).not.toContain("Count is zero or negative");
+    // The active branch is rendered into the page; the other one is kept as a
+    // template, so the runtime can switch to it when the state changes (that is
+    // what makes a loading state or an error possible without a rebuild).
+    expect(htmlTrue).toContain("Positive count: 5");
+    expect(htmlTrue).toContain('data-nova-branch="then"');
+    expect(htmlTrue).toContain('data-nova-branch="else"');
+    expect(htmlTrue).toContain("data-nova-if=");
+    // The inactive branch is not *rendered* - it only waits in its template.
+    expect(htmlTrue).toContain("data-nova-if-content");
 
     // When count is 0 (falsy branch)
     const htmlFalse = compiler.compileToHtml(tree, { state: { count: 0 } });
     expect(htmlFalse).toContain("Count is zero or negative");
-    expect(htmlFalse).not.toContain("Positive count:");
+    expect(htmlFalse).toContain('data-nova-branch="then"');
   });
 
   it("Option 3: WebCompiler renders loops over arrays, objects, and numbers with nested property access", () => {
