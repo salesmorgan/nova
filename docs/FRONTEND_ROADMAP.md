@@ -154,13 +154,20 @@ every element ✅ (Duplicate ✅, Delete ✅, Copy ID ✅) and it has media
 specific entries ✅:
 - **A video** ✅: "Extract frame as image @ 12.34s" ✅ (the frame lands in
   the assets ✅) and "Trim / Crop / Convert..." ✅ (the media dialog ✅).
-- **An image** ✅: "Optimize image (WebP + srcset)" ✅ and "Convert to AVIF"
-  ✅. Both call `POST /__nova_api/media/image-ladder` ✅, which builds the
-  responsive ladder ✅ and answers with the variants ✅, the `srcset` ✅, the
-  `<picture>` markup ✅, the LQIP ✅ and the dominant colour ✅. The Studio
-  then points the element at the new variant ✅, sets the `srcset` and the
-  `sizes` ✅, and uses the LQIP as the placeholder background ✅ - so the
-  image becomes a blur-up, responsive image ✅ without leaving the Studio ✅.
+- **An image** ✅: "Optimize image..." ✅, "Convert to AVIF" ✅ and
+  "Image info" ✅. **The image menu is at video parity** ✅: "Optimize image..."
+  opens a dialog with the same shape as the video's ✅ - the output format ✅,
+  the crop box ✅, the max width ✅ and the quality ✅. It calls
+  `POST /__nova_api/media/image-ladder` ✅, which builds the responsive ladder ✅
+  (cropping first ✅, when a box is given ✅) and answers with the variants ✅,
+  the `srcset` ✅, the `<picture>` markup ✅, the LQIP ✅ and the dominant
+  colour ✅. The Studio then points the element at the new variant ✅, sets the
+  `srcset` and the `sizes` ✅, sets the intrinsic size ✅ (so the page does not
+  jump when a cropped image arrives ✅) and uses the LQIP as the placeholder
+  background ✅ - so the image becomes a blur-up, responsive image ✅ without
+  leaving the Studio ✅. "Image info" calls `POST /__nova_api/media/image-info` ✅,
+  which reads the metadata without re-encoding ✅ and shows the dimensions ✅,
+  the format ✅, the alpha channel ✅ and the file size ✅.
 
 **To do**
 1. **Fonts** - with the metrics-based fallback (no layout shift) ✓.

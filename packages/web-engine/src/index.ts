@@ -50,7 +50,7 @@ import {
   validateMotion,
 } from "@nova/motion";
 import { classifyEdit, threeWayMerge } from "./merge.js";
-import { generateImageLadder, generateImagePlaceholder, generateVideoRenditions } from "./media.js";
+import { generateImageLadder, generateImagePlaceholder, generateVideoRenditions, readImageInfo } from "./media.js";
 import { createMediaEngine } from "@nova/media";
 import type { MediaEngine, MediaEngineStats } from "@nova/media";
 import { PipelineScheduler } from "./pipeline.scheduler.js";
@@ -9005,11 +9005,14 @@ export function renderStudioHtml(appName: string, entryFile: string): string {
       menu.appendChild(title);
 
       if (tag === 'image') {
-        menu.appendChild(mediaMenuButton(src ? 'Optimize image (WebP + srcset)' : 'Optimize image (no source)', function () {
-          optimizeImage(nodeId, src, 'webp');
+        menu.appendChild(mediaMenuButton(src ? 'Optimize image...' : 'Optimize image (no source)', function () {
+          openImageDialog(nodeId, src);
         }, !src));
         menu.appendChild(mediaMenuButton(src ? 'Convert to AVIF' : 'Convert to AVIF (no source)', function () {
           optimizeImage(nodeId, src, 'avif');
+        }, !src));
+        menu.appendChild(mediaMenuButton(src ? 'Image info' : 'Image info (no source)', function () {
+          showImageInfo(src);
         }, !src));
         menu.appendChild(mediaMenuDivider());
       }
@@ -9096,14 +9099,21 @@ export function renderStudioHtml(appName: string, entryFile: string): string {
       }
     }
 
-    async function optimizeImage(nodeId, src, format) {
+    async function optimizeImage(nodeId, src, format, options) {
       if (!src) { showMediaToast('This image has no source path.', true); return; }
+      const opts = options || {};
       showMediaToast('Optimizing image (' + format + ')...');
       try {
         const res = await fetch('/__nova_api/media/image-ladder', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ sourcePath: src, format: format })
+          body: JSON.stringify({
+            sourcePath: src,
+            format: format,
+            crop: opts.crop,
+            widths: opts.widths,
+            quality: opts.quality
+          })
         });
         const data = await res.json();
         if (!data || !data.success) { showMediaToast('Optimize failed: ' + ((data && data.error) || 'unknown error'), true); return; }
@@ -9113,6 +9123,10 @@ export function renderStudioHtml(appName: string, entryFile: string): string {
         variants.sort(function (a, b) { return b.width - a.width; });
         const best = variants[0];
         applyOp({ type: 'set_attribute', targetId: nodeId, key: 'src', value: best.path });
+        // The intrinsic size, so the page does not jump when the new file
+        // arrives (a cropped image has a different ratio than the source).
+        applyOp({ type: 'set_attribute', targetId: nodeId, key: 'width', value: String(best.width) });
+        applyOp({ type: 'set_attribute', targetId: nodeId, key: 'height', value: String(best.height) });
         const srcset = ladder.srcset ? ladder.srcset[format] : '';
         if (srcset) applyOp({ type: 'set_attribute', targetId: nodeId, key: 'srcset', value: srcset });
         applyOp({ type: 'set_attribute', targetId: nodeId, key: 'sizes', value: '100vw' });
@@ -9124,6 +9138,139 @@ export function renderStudioHtml(appName: string, entryFile: string): string {
         showMediaToast('Optimized to ' + format + ': ' + best.path + ' (' + Math.round(total / 1024) + ' kB, ' + ladder.width + 'x' + ladder.height + ')');
       } catch (err) {
         showMediaToast('Optimize failed: ' + (err && err.message ? err.message : String(err)), true);
+      }
+    }
+
+
+    // ---- The image dialog (the image counterpart of the video dialog) ----
+
+    function openImageDialog(nodeId, src) {
+      if (!src) { showMediaToast('This image has no source path.', true); return; }
+      const existing = document.getElementById('__nova_media_dialog');
+      if (existing && existing.parentNode) existing.parentNode.removeChild(existing);
+
+      const backdrop = document.createElement('div');
+      backdrop.id = '__nova_media_dialog';
+      backdrop.style.cssText = 'position:fixed;top:0;left:0;right:0;bottom:0;z-index:1000002;background:rgba(2,6,23,0.6);display:flex;align-items:center;justify-content:center;font-family:-apple-system,BlinkMacSystemFont,Segoe UI,sans-serif;';
+
+      const panel = document.createElement('div');
+      panel.style.cssText = 'width:460px;max-width:92vw;max-height:90vh;overflow:auto;background:#1e293b;border:1px solid #334155;border-radius:12px;padding:20px;box-shadow:0 20px 60px rgba(0,0,0,0.6);color:#e2e8f0;';
+
+      const close = function () {
+        if (backdrop.parentNode) backdrop.parentNode.removeChild(backdrop);
+      };
+
+      const heading = document.createElement('h3');
+      heading.textContent = 'Image: Optimize / Crop / Convert';
+      heading.style.cssText = 'margin:0 0 12px;font-size:15px;font-weight:600;';
+      panel.appendChild(heading);
+
+      const preview = document.createElement('img');
+      preview.src = previewUrlForSrc(src);
+      preview.alt = 'The image being edited';
+      preview.style.cssText = 'width:100%;max-height:220px;object-fit:contain;border-radius:8px;background:#0f172a;margin-bottom:6px;';
+      panel.appendChild(preview);
+
+      const formatSelect = document.createElement('select');
+      formatSelect.style.cssText = 'background:#0f172a;border:1px solid #334155;border-radius:6px;color:#e2e8f0;padding:4px 8px;font-size:13px;';
+      ['webp', 'avif', 'jpeg', 'png'].forEach(function (f) {
+        const opt = document.createElement('option');
+        opt.value = f;
+        opt.textContent = f;
+        formatSelect.appendChild(opt);
+      });
+      panel.appendChild(mediaDialogField('Output format', formatSelect));
+
+      panel.appendChild(mediaSectionTitle('Resize (px)'));
+      const widthInput = mediaNumberInput(0, 0, undefined, 1);
+      panel.appendChild(mediaDialogField('Max width (0 = keep)', widthInput));
+
+      panel.appendChild(mediaSectionTitle('Crop (px)'));
+      const cropX = mediaNumberInput(0, 0);
+      const cropY = mediaNumberInput(0, 0);
+      const cropW = mediaNumberInput(0, 1);
+      const cropH = mediaNumberInput(0, 1);
+      panel.appendChild(mediaDialogField('X', cropX));
+      panel.appendChild(mediaDialogField('Y', cropY));
+      panel.appendChild(mediaDialogField('Width', cropW));
+      panel.appendChild(mediaDialogField('Height', cropH));
+
+      panel.appendChild(mediaSectionTitle('Quality'));
+      const qualityInput = mediaNumberInput(80, 1, 100, 1);
+      panel.appendChild(mediaDialogField('Quality (1-100)', qualityInput));
+
+      const applyBtn = mediaDialogButton('Optimize & apply');
+      applyBtn.addEventListener('click', function () {
+        const options = { quality: Number(qualityInput.value) };
+        const maxWidth = Number(widthInput.value);
+        if (maxWidth > 0) options.widths = [maxWidth];
+        const cw = Number(cropW.value);
+        const ch = Number(cropH.value);
+        if (cw > 0 && ch > 0) {
+          options.crop = { x: Number(cropX.value), y: Number(cropY.value), w: cw, h: ch };
+        }
+        optimizeImage(nodeId, src, formatSelect.value, options);
+        close();
+      });
+      panel.appendChild(applyBtn);
+
+      backdrop.appendChild(panel);
+      document.body.appendChild(backdrop);
+      backdrop.addEventListener('click', function (ev) { if (ev.target === backdrop) close(); });
+    }
+
+    async function showImageInfo(src) {
+      if (!src) { showMediaToast('This image has no source path.', true); return; }
+      showMediaToast('Reading the image...');
+      try {
+        const res = await fetch('/__nova_api/media/image-info', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ sourcePath: src })
+        });
+        const data = await res.json();
+        if (!data || !data.success) { showMediaToast('Info failed: ' + ((data && data.error) || 'unknown error'), true); return; }
+        const info = data.info || {};
+        const existing = document.getElementById('__nova_media_dialog');
+        if (existing && existing.parentNode) existing.parentNode.removeChild(existing);
+        const backdrop = document.createElement('div');
+        backdrop.id = '__nova_media_dialog';
+        backdrop.style.cssText = 'position:fixed;top:0;left:0;right:0;bottom:0;z-index:1000002;background:rgba(2,6,23,0.6);display:flex;align-items:center;justify-content:center;font-family:-apple-system,BlinkMacSystemFont,Segoe UI,sans-serif;';
+        const panel = document.createElement('div');
+        panel.style.cssText = 'width:400px;max-width:92vw;background:#1e293b;border:1px solid #334155;border-radius:12px;padding:20px;box-shadow:0 20px 60px rgba(0,0,0,0.6);color:#e2e8f0;';
+        const close = function () { if (backdrop.parentNode) backdrop.parentNode.removeChild(backdrop); };
+        const heading = document.createElement('h3');
+        heading.textContent = 'Image info';
+        heading.style.cssText = 'margin:0 0 12px;font-size:15px;font-weight:600;';
+        panel.appendChild(heading);
+        const rows = [
+          ['Source', src],
+          ['Size', info.width + ' x ' + info.height],
+          ['Format', info.format || 'unknown'],
+          ['Alpha', info.hasAlpha ? 'yes' : 'no'],
+          ['File size', Math.round((info.bytes || 0) / 1024) + ' kB']
+        ];
+        rows.forEach(function (row) {
+          const line = document.createElement('div');
+          line.style.cssText = 'display:flex;justify-content:space-between;gap:12px;padding:5px 0;border-bottom:1px solid #1e293b;font-size:13px;';
+          const key = document.createElement('span');
+          key.textContent = row[0];
+          key.style.cssText = 'color:#94a3b8;';
+          const value = document.createElement('span');
+          value.textContent = String(row[1]);
+          value.style.cssText = 'font-weight:600;text-align:right;word-break:break-all;';
+          line.appendChild(key);
+          line.appendChild(value);
+          panel.appendChild(line);
+        });
+        const closeBtn = mediaDialogButton('Close');
+        closeBtn.addEventListener('click', close);
+        panel.appendChild(closeBtn);
+        backdrop.appendChild(panel);
+        document.body.appendChild(backdrop);
+        backdrop.addEventListener('click', function (ev) { if (ev.target === backdrop) close(); });
+      } catch (err) {
+        showMediaToast('Info failed: ' + (err && err.message ? err.message : String(err)), true);
       }
     }
 
@@ -12009,6 +12156,24 @@ export class DevServer {
             const widths = Array.isArray(body.widths)
               ? body.widths.map((w: unknown) => Number(w)).filter((w: number) => Number.isInteger(w) && w > 0)
               : undefined;
+            // A crop is only applied when it is a real box: the numbers have
+            // to be finite and the box has to have a positive size.
+            let crop: { x: number; y: number; w: number; h: number } | undefined;
+            if (body.crop && typeof body.crop === "object") {
+              const raw = body.crop as any;
+              const x = Number(raw.x);
+              const y = Number(raw.y);
+              const cw = Number(raw.w);
+              const ch = Number(raw.h);
+              if ([x, y, cw, ch].every((n: number) => Number.isFinite(n)) && cw > 0 && ch > 0) {
+                crop = {
+                  x: Math.max(0, Math.round(x)),
+                  y: Math.max(0, Math.round(y)),
+                  w: Math.round(cw),
+                  h: Math.round(ch),
+                };
+              }
+            }
 
             const ladder = await generateImageLadder({
               projectDir: this.projectDir,
@@ -12016,6 +12181,7 @@ export class DevServer {
               formats: [format === "jpeg" ? "jpeg" : (format as "avif" | "webp" | "png")],
               widths,
               quality: typeof body.quality === "number" ? body.quality : undefined,
+              crop,
             });
 
             res.writeHead(200, { "Content-Type": "application/json; charset=utf-8", ...API_CORS_HEADERS });
@@ -12034,6 +12200,42 @@ export class DevServer {
                 },
               })
             );
+          } catch (err: any) {
+            res.writeHead(400, { "Content-Type": "application/json; charset=utf-8", ...API_CORS_HEADERS });
+            res.end(
+              JSON.stringify({
+                success: false,
+                error: err?.message || String(err),
+                diagnostics: [this.makeMediaDiagnostic(err, mediaBody?.sourcePath)],
+              })
+            );
+          }
+          return;
+        }
+
+        // Studio API: what an image is - the dimensions, the format, the
+        // alpha channel and the file size. Nothing is re-encoded.
+        if (parsedUrl === "/__nova_api/media/image-info" && req.method === "POST") {
+          let mediaBody: any = undefined;
+          try {
+            mediaBody = (await readJsonBody(req)) as any;
+            const body = mediaBody;
+            if (!this.projectDir) {
+              res.writeHead(400, { "Content-Type": "application/json; charset=utf-8", ...API_CORS_HEADERS });
+              res.end(JSON.stringify({ success: false, error: "No project directory available" }));
+              return;
+            }
+            if (!body || typeof body.sourcePath !== "string" || body.sourcePath.length === 0) {
+              res.writeHead(400, { "Content-Type": "application/json; charset=utf-8", ...API_CORS_HEADERS });
+              res.end(JSON.stringify({ success: false, error: "sourcePath is required" }));
+              return;
+            }
+            const info = await readImageInfo({
+              projectDir: this.projectDir,
+              sourcePath: body.sourcePath,
+            });
+            res.writeHead(200, { "Content-Type": "application/json; charset=utf-8", ...API_CORS_HEADERS });
+            res.end(JSON.stringify({ success: true, info }));
           } catch (err: any) {
             res.writeHead(400, { "Content-Type": "application/json; charset=utf-8", ...API_CORS_HEADERS });
             res.end(

@@ -159,6 +159,8 @@ export interface ImageLadderOptions {
   formats?: Array<"avif" | "webp" | "jpeg" | "png">;
   /** Encoder quality (0..100). */
   quality?: number;
+  /** Crop the source before the ladder is built: { x, y, w, h } in pixels. */
+  crop?: { x: number; y: number; w: number; h: number };
   /** Also emit 2x variants. */
   retina?: boolean;
   /** Subdirectory under `assets/`. Defaults to `images`. */
@@ -207,6 +209,55 @@ export interface ImageLadderResult {
  * Returns the variant paths, per-format `srcset` strings, a `<picture>`
  * element, the intrinsic size, an LQIP placeholder and the dominant colour.
  */
+export interface ImageInfoOptions {
+  projectDir: string;
+  /** Source image, project-relative POSIX path. */
+  sourcePath: string;
+  /** Reuse an existing image engine. */
+  engine?: MediaEngine;
+}
+
+export interface ImageInfoResult {
+  width: number;
+  height: number;
+  format: string;
+  hasAlpha: boolean;
+  bytes: number;
+}
+
+/**
+ * The image's own facts - the dimensions, the format, the alpha channel and
+ * the file size. Nothing is re-encoded, so it is cheap.
+ */
+export async function readImageInfo(options: ImageInfoOptions): Promise<ImageInfoResult> {
+  const projectDir = path.resolve(options.projectDir);
+  const sourceAbs = resolveAssetPath(projectDir, options.sourcePath);
+  if (!fs.existsSync(sourceAbs)) {
+    throw new Error(`Source image not found: ${options.sourcePath}`);
+  }
+  const input = new Uint8Array(fs.readFileSync(sourceAbs));
+  const ownEngine = options.engine === undefined;
+  const engine = options.engine ?? createImageEngine();
+  try {
+    const output = await engine.run({ kind: "image.info", input, params: {} });
+    const payload = JSON.parse(new TextDecoder().decode(output.bytes)) as {
+      width?: number;
+      height?: number;
+      format?: string;
+      hasAlpha?: boolean;
+    };
+    return {
+      width: Number(payload.width) || 0,
+      height: Number(payload.height) || 0,
+      format: String(payload.format || ""),
+      hasAlpha: payload.hasAlpha === true,
+      bytes: input.byteLength,
+    };
+  } finally {
+    if (ownEngine) await engine.close();
+  }
+}
+
 export async function generateImageLadder(
   options: ImageLadderOptions
 ): Promise<ImageLadderResult> {
@@ -231,6 +282,7 @@ export async function generateImageLadder(
         formats: options.formats,
         quality: options.quality,
         retina: options.retina === true,
+        crop: options.crop,
       },
     });
 

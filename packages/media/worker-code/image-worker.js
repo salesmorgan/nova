@@ -129,7 +129,10 @@ async function handleLadder(jobId, input, params) {
   // A requested width larger than the source produces an identical copy (sharp
   // never enlarges), so those widths are skipped instead of emitting a
   // duplicate entry in every srcset.
-  const sourceWidth = metadata.width || 0;
+  // A crop narrows the source: the usable widths are measured against the
+  // cropped box, not against the whole image.
+  const crop = params.crop && Number(params.crop.w) > 0 && Number(params.crop.h) > 0 ? params.crop : null;
+  const sourceWidth = crop ? Number(crop.w) : metadata.width || 0;
   const usableWidths =
     sourceWidth > 0
       ? config.widths.filter(function (w) {
@@ -148,7 +151,16 @@ async function handleLadder(jobId, input, params) {
       const pct = 0.1 + (completed / total) * 0.85;
       progress(jobId, pct, "Encoding " + width + "w " + format);
 
-      let pipeline = sharp(input).resize({
+      let pipeline = sharp(input);
+      if (crop) {
+        pipeline = pipeline.extract({
+          left: Math.max(0, Math.round(Number(crop.x) || 0)),
+          top: Math.max(0, Math.round(Number(crop.y) || 0)),
+          width: Math.max(1, Math.round(Number(crop.w))),
+          height: Math.max(1, Math.round(Number(crop.h))),
+        });
+      }
+      pipeline = pipeline.resize({
         width: width,
         withoutEnlargement: true,
         fit: config.fit,
@@ -414,8 +426,34 @@ async function handleOptimizeSvg(jobId, input, params) {
   };
 }
 
+/**
+ * The image's own facts: the dimensions, the format, whether it has an alpha
+ * channel and the file size. Nothing is re-encoded, so it is cheap.
+ */
+async function handleInfo(jobId, input, params) {
+  const sharp = require("sharp");
+  progress(jobId, 0.5, "Reading the image metadata");
+  const metadata = await sharp(input).metadata();
+  const payload = {
+    width: metadata.width || 0,
+    height: metadata.height || 0,
+    format: metadata.format || "",
+    hasAlpha: metadata.hasAlpha === true,
+    bytes: input.length,
+  };
+  // The worker's output is bytes: a JSON payload travels as base64, like
+  // every other job.
+  return {
+    output: toBase64(Buffer.from(JSON.stringify(payload), "utf-8")),
+    format: "json",
+    width: payload.width,
+    height: payload.height,
+  };
+}
+
 const handlers = {
   "image.ladder": handleLadder,
+  "image.info": handleInfo,
   "image.lqip": handleLqip,
   "image.optimize": handleOptimize,
   "image.trace": handleTrace,

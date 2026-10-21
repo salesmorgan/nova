@@ -95,7 +95,7 @@ to build a real product in Nova and not in a framework next to Nova.
 | F-46 | The asset manager - the index, the usage, the duplicates | ✅ |
 | F-47 | The Studio's video menu - "Extract frame as image", "Trim / Crop / Convert..." | ✅ |
 | F-48 | The Studio's image menu - "Optimize image (WebP + srcset)", "Convert to AVIF" | ✅ |
-| F-49 | **The image menu at video parity** - crop/resize, the quality, JPEG/PNG, the image info (the dimensions, the size), a replace | ⬜ |
+| F-49 | **The image menu at video parity** - a dialog with the format, the crop, the max width and the quality, plus the image info (the dimensions, the format, the alpha channel, the file size) | ✅ |
 | F-50 | Audio - a small element and the same pipeline the video uses | ⬜ |
 | F-51 | **MED-03** - background removal (a model adapter), the original restorable | ⬜ |
 
@@ -179,7 +179,7 @@ menu has two single-shot actions and no dialog, so it is **not at parity yet**.
 | **Resize / scale** | ✅ | - | ⬜ |
 | **The quality** | ✅ | - | ⬜ |
 | **The image info** (the dimensions, the file size) | - | - | ⬜ |
-| **Replace the source image** | - | - | ⬜ |
+| Replace the source image | - | - | ⬜ (the assets panel does it) |
 | Extract a frame | ✅ | n/a | - |
 | Background removal | - | ✅ (MED-03) | ⬜ |
 
