@@ -32,6 +32,12 @@ export interface NovaProjectManifest {
   schemaVersion: number;
   entry: string;
   routes?: Record<string, string>;
+  /**
+   * The layout component of a route: the route's content goes into the
+   * layout's default slot, so the chrome (a header, a navigation) is written
+   * once and shared by every route.
+   */
+  routeLayouts?: Record<string, string>;
   /** Project-level motion document (animation definitions consumed by the renderer). */
   motion?: MotionDocument;
   /**
@@ -473,6 +479,7 @@ export function validateProjectManifest(
     "entry",
     "settings",
     "routes",
+    "routeLayouts",
     "motion",
     "packages",
   ]);

@@ -22,7 +22,7 @@ bundler, the 3D engine, the icon set) get **integrated**.
 | What | Who does it | Nova |
 |---|---|---|
 | Component model and reactivity | React, Vue, Svelte, Solid | ✅ a compiled declarative language, no VDOM |
-| Router | React Router, TanStack Router, Nuxt | ✅ client-side routes, **no layouts yet** |
+| Router | React Router, TanStack Router, Nuxt | ✅ client-side routes, **route layouts ✅** (the manifest's `routeLayouts` ✓) |
 | Server rendering / SSG / ISR | Next, Nuxt, Astro | ⚠️ static only - no SSR, no ISR |
 | Streaming, partial hydration | React 19, Qwik | ❌ |
 | Islands | Astro | ❌ |
@@ -32,10 +32,19 @@ bundler, the 3D engine, the icon set) get **integrated**.
 | Lint / format | ESLint, Biome, Prettier | ❌ |
 
 **To do**
-1. **Layouts** - a page shell that a route fills (the `for`/`if` runtime exists now ✓, the layout concept does not ✗).
-2. **Route-level code splitting** - the compiler knows the route graph ✓, so it can emit one bundle per route ✓.
-3. **Route prefetching** - the compiler knows which state a route needs ✓, so it can prefetch the data before the click ✓ (a compiled app knows this; a hand-written one does not ✗).
-4. **Chunked assets and a manifest** - the deploy step should upload the hashed chunks ✓.
+1. ~~**Layouts**~~ ✅ - the manifest's `routeLayouts` names the layout
+   component of a route ✓; the route's content goes into the layout's
+   default slot ✓ (a `data_nova_slot` outlet ✓), so the chrome is written
+   once ✓.
+2. **Route-level code splitting** - the compiler knows the route graph ✓, so
+   it can emit one bundle per route ✓.
+3. **Route prefetching** - the compiler knows which state each route loads ✓,
+   so it can prefetch the data before the click ✓. **It only pays off with
+   client-side routing** ✓, which does not exist yet ✗ - the Studio changes
+   the frame's `src` ✗ (a reload ✗, and the cache dies with it ✗). So
+   client-side navigation comes first ✓.
+4. **Chunked assets and a manifest** - the deploy step should upload the
+   hashed chunks ✓.
 5. **Incremental / partial hydration** - later, with the performance work.
 
 ---
@@ -194,7 +203,7 @@ bundler, the 3D engine, the icon set) get **integrated**.
 | # | What | Why it is here |
 |---|---|---|
 | 1 | **Runtime env config** | the deployment seam: one artifact, many environments ✓ |
-| 2 | **Layouts + route prefetching** | the compiler knows the route graph ✓ - use it ✓ |
+| 2 | **Client-side routing, then route prefetching** | the compiler knows the route graph and each route's data ✓ - but the prefetch only pays off if the navigation does not reload the page ✗ (the Studio changes the frame's `src` ✗ today ✓) |
 | 3 | **A component kit + icons + fonts** | the design-system story ✓ |
 | 4 | **EXT-01 Phase 2b + SEC-04 Phase B** | the sandbox and the capability token ✓ |
 | 5 | **MCP server** | the agent story, built on the diagnostics contract ✓ (see the future-updates document ✓) |

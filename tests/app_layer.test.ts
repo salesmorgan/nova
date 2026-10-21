@@ -294,6 +294,55 @@ describe("the app layer: the query cache", () => {
   });
 });
 
+describe("the app layer: the route layout", () => {
+  it("puts the route's content into the layout's default slot", async () => {
+    const { DevServer } = await import("@nova/web-engine");
+    const fs = await import("node:fs");
+    const os = await import("node:os");
+    const nodePath = await import("node:path");
+
+    const dir = fs.mkdtempSync(nodePath.join(os.tmpdir(), "nova-layout-"));
+    fs.mkdirSync(nodePath.join(dir, "src"), { recursive: true });
+    fs.writeFileSync(
+      nodePath.join(dir, "nova.project.json"),
+      JSON.stringify({
+        name: "Layout",
+        version: "0.1.0",
+        schemaVersion: 1,
+        entry: "src/Shell.nv",
+        routes: { "/about": "src/About.nv" },
+        routeLayouts: { "/about": "src/Shell.nv" },
+      })
+    );
+    // The layout: the chrome plus a slot outlet (`data_nova_slot` becomes
+    // `data-nova-slot` in the HTML).
+    fs.writeFileSync(
+      nodePath.join(dir, "src", "Shell.nv"),
+      'component Shell { render { view { header { text(content: "The chrome") } section(data_nova_slot: "default") { } } } }'
+    );
+    // The route.
+    fs.writeFileSync(
+      nodePath.join(dir, "src", "About.nv"),
+      'component About { render { view { text(content: "The about page") } } }'
+    );
+
+    const server = new DevServer();
+    const port = await server.start(nodePath.join(dir, "src", "About.nv"), 0);
+    try {
+      const res = await fetch(`http://127.0.0.1:${port}/about`);
+      expect(res.status).toBe(200);
+      const html = await res.text();
+      // The chrome of the layout ...
+      expect(html).toContain("The chrome");
+      // ... and the content of the route.
+      expect(html).toContain("The about page");
+    } finally {
+      await server.stop();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }, 30000);
+});
+
 describe("the app layer: the content security policy", () => {
   it("is strict by default", () => {
     const csp = buildPreviewCsp(undefined);

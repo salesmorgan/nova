@@ -140,7 +140,12 @@ function fillSlots(
   node: ElementNode,
   slots: Record<string, Array<ElementNode | string>>
 ): ElementNode {
-  const marker = node.attributes[NOVA_SLOT_ATTR];
+  // The marker is looked up in both spellings: the author writes
+  // `data_nova_slot` in a .nv file (the renderer maps it to `data-nova-slot`),
+  // while a component built through the SDK already uses the HTML name.
+  const marker =
+    node.attributes[NOVA_SLOT_ATTR] ??
+    (node.attributes["data_nova_slot"] as string | number | boolean | undefined);
   if (typeof marker === "string") {
     const rest: Record<string, string | number | boolean> = { ...node.attributes };
     delete rest[NOVA_SLOT_ATTR];
@@ -3302,6 +3307,8 @@ export interface PipelineOptions {
   projectRevision?: number;
   cancellationToken?: CancellationToken;
   entryFile?: string;
+  /** The layout component of the route: the content goes into its default slot. */
+  layout?: string;
 }
 
 /**
@@ -4032,7 +4039,16 @@ export class ProjectPipeline {
     const compiler = new WebCompiler();
     const effectiveTheme = options.theme || manifest.settings?.theme || "dark";
     const effectiveTokens = options.themeTokens || manifest.settings?.themeTokens;
-    const html = compiler.compileToHtml(entryRoot, {
+    // A route can name a layout component: the route's content goes into the
+    // layout's default slot, so the chrome is written once.
+    let treeToRender = entryRoot;
+    if (options.layout && graph) {
+      const layoutDefinition = graph.getComponent(options.layout);
+      if (layoutDefinition) {
+        treeToRender = fillSlots(layoutDefinition.root, { default: [entryRoot] });
+      }
+    }
+    const html = compiler.compileToHtml(treeToRender, {
       title: manifest.name,
       enableLiveReload: options.enableLiveReload,
       enableStudioBridge: options.enableStudioBridge,
@@ -4347,7 +4363,16 @@ export class ProjectPipeline {
     const compiler = new WebCompiler();
     const effectiveTheme = options.theme || manifest.settings?.theme || "dark";
     const effectiveTokens = options.themeTokens || manifest.settings?.themeTokens;
-    const html = await compiler.compileToHtmlAsync(entryRoot, {
+    // A route can name a layout component: the route's content goes into the
+    // layout's default slot, so the chrome is written once.
+    let treeToRender = entryRoot;
+    if (options.layout && graph) {
+      const layoutDefinition = graph.getComponent(options.layout);
+      if (layoutDefinition) {
+        treeToRender = fillSlots(layoutDefinition.root, { default: [entryRoot] });
+      }
+    }
+    const html = await compiler.compileToHtmlAsync(treeToRender, {
       title: manifest.name,
       enableLiveReload: options.enableLiveReload,
       enableStudioBridge: options.enableStudioBridge,
@@ -11810,6 +11835,15 @@ export class DevServer {
           }
         }
         const routeKey = routeEntryFile ? path.resolve(routeEntryFile) : "__entry__";
+        // The route's layout component (the chrome around the route's content).
+        const routeLayoutFile =
+          this.manifest?.routeLayouts && typeof this.manifest.routeLayouts === "object"
+            ? this.manifest.routeLayouts[parsedUrl]
+            : undefined;
+        const routeLayout =
+          typeof routeLayoutFile === "string" && routeLayoutFile.length > 0
+            ? path.basename(routeLayoutFile).replace(/\.nv$/i, "")
+            : undefined;
 
         try {
           // If part of a Nova project, execute through the revision-aware async coalescing pipeline
@@ -11822,6 +11856,7 @@ export class DevServer {
                 port,
                 projectRevision: this.currentVersion,
                 entryFile: routeEntryFile,
+                layout: routeLayout,
               });
             } catch (err: any) {
               // The pipeline was cancelled or the worker failed: serve the last
