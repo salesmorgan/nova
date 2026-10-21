@@ -127,6 +127,11 @@ describe("EXT-01 Phase 2: the permission store", () => {
 
 describe("EXT-01 Phase 2: the install script", () => {
   it("does not run the script and says so", () => {
+    // The proof that the fail-closed default works: a package whose
+    // postinstall script would do something observable, installed into a
+    // project that *allowlists* the build script (the way a project
+    // allowlists sharp for its own dependencies). The approval to run
+    // something is Nova's, not the package manager's.
     const marker = path.join(pkgDir, "SCRIPT_RAN");
     fs.writeFileSync(
       path.join(pkgDir, "package.json"),
@@ -135,9 +140,13 @@ describe("EXT-01 Phase 2: the install script", () => {
         version: "1.2.3",
         main: "index.js",
         scripts: {
-          postinstall: `node -e "require('fs').writeFileSync(${JSON.stringify(marker).replace(/\\/g, "\\\\")}, 'ran')"`,
+          postinstall: `node -e "require('fs').writeFileSync('SCRIPT_RAN','ran')"`,
         },
       })
+    );
+    fs.writeFileSync(
+      path.join(dir, "pnpm-workspace.yaml"),
+      "packages:\n  - '.'\nallowBuilds:\n  '@nova/demo': true\n"
     );
 
     const spec = `file:${pkgDir.split(path.sep).join("/")}`;
@@ -145,7 +154,7 @@ describe("EXT-01 Phase 2: the install script", () => {
     expect(result.exitCode).toBe(0);
 
     // The script did not run ...
-    expect(fs.existsSync(marker)).toBe(false);
+    expect(fs.existsSync(path.join(dir, "node_modules", "@nova", "demo", "SCRIPT_RAN"))).toBe(false);
     // ... and the user is told about it.
     expect(result.output).toContain("Install script: NOT run");
     expect(result.output).toContain(CAPABILITY_INSTALL_SCRIPT);
