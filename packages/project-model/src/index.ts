@@ -16,6 +16,20 @@ export interface NovaThemeAnimationConfig {
   fluidity?: number; // viscosity/blur scale (e.g. 40px)
 }
 
+/**
+ * A gradient. The colours are given in order, so a designer can pick as many
+ * stops as they like; the compiler builds the CSS, so a stop can never break
+ * out of the declaration.
+ */
+export interface NovaGradientToken {
+  /** The colour stops, in order. Two or more. */
+  colors: string[];
+  /** The angle, in degrees. A linear gradient only. */
+  angle?: number;
+  /** The kind of gradient. */
+  type?: "linear" | "radial";
+}
+
 export interface NovaThemeTokens {
   primaryColor?: string;
   secondaryColor?: string;
@@ -23,6 +37,8 @@ export interface NovaThemeTokens {
   backgroundColor?: string;
   textColor?: string;
   borderRadius?: string;
+  /** The page's gradient. */
+  gradient?: NovaGradientToken;
   animation?: NovaThemeAnimationConfig;
 }
 
@@ -362,6 +378,29 @@ export function validateProjectManifest(
             title: "Invalid setting 'mediaOptimization'",
             message: "Setting 'mediaOptimization' must be a boolean.",
             fingerprint: `fp:${DiagnosticCodes.PROJ_INVALID_CONFIG}:${manifestUri}:settings:mediaOptimization`,
+            projectRevision,
+            primary: { uri: manifestUri, start: 0, end: 0 },
+          });
+        }
+      }
+
+      // The gradient: at least two colour stops, and every stop has to be a
+      // plain colour (the compiler builds the CSS from the parts).
+      if (s.themeTokens && (s.themeTokens as any).gradient !== undefined) {
+        const gradient = (s.themeTokens as any).gradient;
+        const colors = gradient && Array.isArray(gradient.colors) ? gradient.colors : [];
+        const colorsOk = colors.length >= 2 && colors.every((c: unknown) => typeof c === "string" && c.trim().length > 0);
+        if (!colorsOk) {
+          diagnostics.push({
+            id: "diag-manifest-gradient",
+            code: DiagnosticCodes.PROJ_INVALID_CONFIG,
+            severity: "error",
+            impact: "blocking",
+            recovery: "needs-user-action",
+            origin: "nova-project-model",
+            title: "Invalid gradient",
+            message: "A gradient needs at least two colours, each a plain colour value.",
+            fingerprint: `fp:${DiagnosticCodes.PROJ_INVALID_CONFIG}:${manifestUri}:settings:themeTokens:gradient`,
             projectRevision,
             primary: { uri: manifestUri, start: 0, end: 0 },
           });

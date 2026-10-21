@@ -53,6 +53,7 @@ import {
 import { classifyEdit, threeWayMerge } from "./merge.js";
 import { generateImageLadder, generateImagePlaceholder, generateVideoRenditions, readImageInfo } from "./media.js";
 import { findNovaIcon, novaIconNames } from "./icons.js";
+import { novaFontCatalog } from "./font-catalog.js";
 import { createMediaEngine } from "@nova/media";
 import type { MediaEngine, MediaEngineStats } from "@nova/media";
 import { PipelineScheduler } from "./pipeline.scheduler.js";
@@ -1078,7 +1079,8 @@ function renderNovaComponent(
   node: ElementNode,
   innerHtml: string,
   scope: Record<string, any> | null,
-  enableStudioBridge: boolean
+  enableStudioBridge: boolean,
+  motionNames?: Set<string> | null
 ): string | null {
   const tag = String(node.tag || "").toLowerCase();
   if (!NOVA_COMPONENT_TAGS.has(tag)) return null;
@@ -1107,6 +1109,16 @@ function renderNovaComponent(
   };
   const bridgeAttr = (): string =>
     enableStudioBridge && node.id ? ' data-nova-id="' + escapeHtml(node.id) + '"' : "";
+  // A component can be animated like any other element: the motion attribute
+  // is honoured here, or a card could never move.
+  const motionAttr = (): string => {
+    const value = node.attributes ? (node.attributes as any)["animation"] : undefined;
+    if (value === undefined || value === null) return "";
+    let names = parseAnimationNames(String(value));
+    if (motionNames) names = names.filter((name: string) => motionNames.has(name));
+    if (names.length === 0) return "";
+    return ' ' + MOTION_ATTR + '="' + escapeHtml(names.join(" ")) + '"';
+  };
 
   if (tag === "icon") {
     const name = raw("name").trim().toLowerCase();
@@ -1148,7 +1160,7 @@ function renderNovaComponent(
       '<svg' + idAttr() + bridgeAttr() + ' class="' + classAttr("nova-icon nova-icon--" + icon.name) +
       '" width="' + size + '" height="' + size + '" viewBox="0 0 24 24" fill="none" stroke="currentColor"' +
       ' stroke-width="2" stroke-linecap="round" stroke-linejoin="round" data-nova-icon="' + escapeHtml(icon.name) +
-      '"' + a11y + ">" + body + "</svg>"
+      '"' + a11y + motionAttr() + ">" + body + "</svg>"
     );
   }
 
@@ -1158,7 +1170,7 @@ function renderNovaComponent(
     const text = raw("text") || raw("label") || raw("content");
     return (
       "<span" + idAttr() + bridgeAttr() + ' class="' + classAttr("nova-badge nova-badge--" + tone) +
-      '" data-nova-component="badge">' + escapeHtml(text) + "</span>"
+      '" data-nova-component="badge"' + motionAttr() + '>' + escapeHtml(text) + "</span>"
     );
   }
 
@@ -1170,7 +1182,7 @@ function renderNovaComponent(
     const deltaTone = NOVA_DELTA_TONES.has(deltaRaw) ? deltaRaw : "up";
     return (
       "<div" + idAttr() + bridgeAttr() + ' class="' + classAttr("nova-stat") +
-      '" data-nova-component="stat">' +
+      '" data-nova-component="stat"' + motionAttr() + '>' +
       (label ? '<span class="nova-stat-label">' + escapeHtml(label) + "</span>" : "") +
       (value ? '<span class="nova-stat-value">' + escapeHtml(value) + "</span>" : "") +
       (delta
@@ -1187,7 +1199,7 @@ function renderNovaComponent(
     const forId = raw("for").trim();
     return (
       "<div" + idAttr() + bridgeAttr() + ' class="' + classAttr("nova-field") +
-      '" data-nova-component="field">' +
+      '" data-nova-component="field"' + motionAttr() + '>' +
       (label
         ? '<label class="nova-field-label"' + (forId ? ' for="' + escapeHtml(forId) + '"' : "") + ">" +
           escapeHtml(label) + "</label>"
@@ -1205,7 +1217,7 @@ function renderNovaComponent(
   const footer = raw("footer");
   return (
     "<div" + idAttr() + bridgeAttr() + ' class="' + classAttr("nova-card") +
-    '" data-nova-component="card">' +
+    '" data-nova-component="card"' + motionAttr() + '>' +
     (title || subtitle
       ? '<div class="nova-card-header">' +
         (title ? '<h3 class="nova-card-title">' + escapeHtml(title) + "</h3>" : "") +
@@ -2576,6 +2588,28 @@ export class WebCompiler {
     const borderRadius = sanitizeThemeValue(tokens.borderRadius, "12px");
     const btnText = isLightTheme ? "#ffffff" : "#0f172a";
 
+    // The gradient. The compiler builds the CSS from the parts, so a colour
+    // stop can never break out of the declaration - and a designer can pick
+    // as many stops as they like.
+    const gradientToken = tokens.gradient;
+    let gradientValue = "";
+    let gradientCss = "";
+    if (gradientToken && Array.isArray(gradientToken.colors)) {
+      const stops = gradientToken.colors
+        .map((color: unknown) => sanitizeThemeValue(color, ""))
+        .filter((color: string) => color.length > 0);
+      if (stops.length >= 2) {
+        const kind = gradientToken.type === "radial" ? "radial" : "linear";
+        const rawAngle = Number(gradientToken.angle);
+        const angle = Number.isFinite(rawAngle) ? Math.max(0, Math.min(360, rawAngle)) : 90;
+        gradientValue =
+          kind === "radial"
+            ? `radial-gradient(circle at 50% 0%, ${stops.join(", ")})`
+            : `linear-gradient(${angle}deg, ${stops.join(", ")})`;
+        gradientCss = `    .nova-gradient { background-image: ${gradientValue}; }\n`;
+      }
+    }
+
     // The self-hosted fonts. An @font-face per file, and the page's stack.
     // A font is served from the project's own assets, never from a remote
     // host, and the family and the path are both restricted to safe
@@ -2709,7 +2743,7 @@ export class WebCompiler {
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>${title}</title>
   <style>
-    ${fontFaceCss}    :root {
+    ${fontFaceCss}${gradientCss}    :root {
       --nova-primary: ${primaryColor};
       --nova-secondary: ${secondaryColor};
       --nova-accent: ${accentColor};
@@ -2717,6 +2751,7 @@ export class WebCompiler {
       --nova-text: ${textBody};
       --nova-radius: ${borderRadius};
       --nova-font: ${fontStack};
+      --nova-gradient: ${gradientValue || "none"};
     }
 
     /* Default Nova Engine Canvas CSS */
@@ -3151,7 +3186,7 @@ ${customCssBlock}${responsiveCssBlock}${motionCssBlock}
       }
     }
 
-    const componentHtml = renderNovaComponent(node, content, mergedScope ?? null, enableStudioBridge);
+    const componentHtml = renderNovaComponent(node, content, mergedScope ?? null, enableStudioBridge, this.activeMotionNames);
     if (componentHtml !== null) return componentHtml;
     return `<${htmlTag}${attrStr}>${content}</${htmlTag}>`;
   }
@@ -3590,13 +3625,14 @@ ${customCssBlock}${responsiveCssBlock}${motionCssBlock}
       }
     }
 
-    const componentHtml = renderNovaComponent(node, content, mergedScope ?? null, enableStudioBridge);
+    const componentHtml = renderNovaComponent(node, content, mergedScope ?? null, enableStudioBridge, this.activeMotionNames);
     if (componentHtml !== null) return componentHtml;
     return `<${htmlTag}${attrStr}>${content}</${htmlTag}>`;
   }
 }
 
 export { novaIconNames } from "./icons.js";
+export { novaFontCatalog, findNovaFontFamily, googleFontsCssUrl, NOVA_FONT_CATALOG } from "./font-catalog.js";
 
 export const MAX_SOURCE_FILE_BYTES = 5 * 1024 * 1024; // 5 MB ceiling for single source file
 
@@ -6713,6 +6749,7 @@ export function renderStudioHtml(appName: string, entryFile: string): string {
       <button class="btn" id="btn-redo" title="Redo (Ctrl+Y)" disabled>Redo</button>
       <button class="btn" id="btn-refresh" title="Reload Canvas">Reload</button>
       <button class="btn" id="btn-assets" onclick="openAssetsPanel()" title="Project assets — import, insert, remove">Assets</button>
+  <button class="btn" id="btn-design" onclick="openDesignPanel()" title="Design — fonts, palette, gradient">Design</button>
       <button class="btn" id="btn-lqip" onclick="toggleLqip()" title="Blur-up placeholders in the preview (LQIP)">LQIP: on</button>
     </div>
 
@@ -7148,6 +7185,7 @@ export function renderStudioHtml(appName: string, entryFile: string): string {
     let currentActiveRoute = '/';
 
     let motionDoc = { animations: [] };
+  let currentFonts = [];
     let selectedAnimIndex = -1;
     let motionPreviewTimer = null;
 
@@ -7523,6 +7561,7 @@ export function renderStudioHtml(appName: string, entryFile: string): string {
         projectPropsDefs = data.props || [];
         customComponents = data.customComponents || [];
         currentTheme = data.theme || 'dark';
+        currentFonts = Array.isArray(data.fonts) ? data.fonts : [];
         if (data.themeTokens && typeof data.themeTokens === 'object') {
           currentThemeTokens = {
             ...currentThemeTokens,
@@ -9121,6 +9160,23 @@ export function renderStudioHtml(appName: string, entryFile: string): string {
         menu.appendChild(mediaMenuDivider());
       }
 
+      // The text and the sections can be animated, from the right-click menu.
+      if (tag === 'text' || tag === 'heading' || tag === 'link' || tag === 'badge') {
+        menu.appendChild(mediaMenuButton('Animate the text...', function () {
+          openAnimateDialog(nodeId, 'the text');
+        }));
+      }
+      if (tag === 'section' || tag === 'card' || tag === 'view' || tag === 'container' ||
+          tag === 'article' || tag === 'main' || tag === 'aside' || tag === 'header' ||
+          tag === 'footer' || tag === 'nav' || tag === 'grid') {
+        menu.appendChild(mediaMenuButton('Animate the section...', function () {
+          openAnimateDialog(nodeId, 'the section');
+        }));
+        menu.appendChild(mediaMenuButton('Gradient...', function () {
+          openDesignPanel();
+        }));
+        menu.appendChild(mediaMenuDivider());
+      }
       menu.appendChild(mediaMenuButton('Duplicate', function () { duplicateNodeById(nodeId); }));
       menu.appendChild(mediaMenuButton('Delete', function () {
         if (!activeDoc || nodeId === activeDoc.id) return;
@@ -9367,6 +9423,71 @@ export function renderStudioHtml(appName: string, entryFile: string): string {
       }
     }
 
+
+    // ---- Animate an element (the text, a section, anything) ----
+
+    function openAnimateDialog(nodeId, kindLabel) {
+      fetch('/__nova_api/motion')
+        .then(function (res) { return res.json(); })
+        .then(function (data) {
+          const motion = (data && data.motion) || { animations: [] };
+          const animations = motion.animations || [];
+          if (!animations.length) {
+            showMediaToast('No animations yet - add one in the Motion tab.', true);
+            return;
+          }
+          const existing = document.getElementById('__nova_media_dialog');
+          if (existing && existing.parentNode) existing.parentNode.removeChild(existing);
+
+          const backdrop = document.createElement('div');
+          backdrop.id = '__nova_media_dialog';
+          backdrop.style.cssText = 'position:fixed;top:0;left:0;right:0;bottom:0;z-index:1000002;background:rgba(2,6,23,0.6);display:flex;align-items:center;justify-content:center;font-family:-apple-system,BlinkMacSystemFont,Segoe UI,sans-serif;';
+
+          const panel = document.createElement('div');
+          panel.style.cssText = 'width:420px;max-width:92vw;background:#1e293b;border:1px solid #334155;border-radius:12px;padding:20px;box-shadow:0 20px 60px rgba(0,0,0,0.6);color:#e2e8f0;';
+
+          const close = function () {
+            if (backdrop.parentNode) backdrop.parentNode.removeChild(backdrop);
+          };
+
+          const heading = document.createElement('h3');
+          heading.textContent = 'Animate ' + kindLabel;
+          heading.style.cssText = 'margin:0 0 12px;font-size:15px;font-weight:600;';
+          panel.appendChild(heading);
+
+          const select = document.createElement('select');
+          select.style.cssText = 'width:100%;background:#0f172a;border:1px solid #334155;border-radius:6px;color:#e2e8f0;padding:6px 8px;font-size:13px;';
+          animations.forEach(function (anim) {
+            const opt = document.createElement('option');
+            opt.value = anim.name;
+            opt.textContent = anim.name + '  (' + (anim.trigger || 'load') + ')';
+            select.appendChild(opt);
+          });
+          panel.appendChild(mediaDialogField('Animation', select));
+
+          const applyBtn = mediaDialogButton('Apply');
+          applyBtn.addEventListener('click', function () {
+            applyOp({ type: 'set_attribute', targetId: nodeId, key: 'animation', value: select.value });
+            close();
+          });
+          panel.appendChild(applyBtn);
+
+          const clearBtn = mediaDialogButton('Clear the animation');
+          clearBtn.addEventListener('click', function () {
+            applyOp({ type: 'set_attribute', targetId: nodeId, key: 'animation', value: '' });
+            close();
+          });
+          panel.appendChild(clearBtn);
+
+          backdrop.appendChild(panel);
+          document.body.appendChild(backdrop);
+          backdrop.addEventListener('click', function (ev) { if (ev.target === backdrop) close(); });
+        })
+        .catch(function (err) {
+          showMediaToast('Could not load the animations: ' + (err && err.message ? err.message : String(err)), true);
+        });
+    }
+
     function previewUrlForSrc(src) {
       if (src.indexOf('http:') === 0 || src.indexOf('https:') === 0 || src.indexOf('data:') === 0 || src.indexOf('blob:') === 0 || src.charAt(0) === '/') {
         return src;
@@ -9537,6 +9658,257 @@ export function renderStudioHtml(appName: string, entryFile: string): string {
       backdrop.appendChild(panel);
       document.body.appendChild(backdrop);
       backdrop.addEventListener('click', function (ev) { if (ev.target === backdrop) close(); });
+    }
+
+
+    // ---- The design panel: the fonts, the palette and the gradient ----
+
+    function closeDesignPanel() {
+      const el = document.getElementById('__nova_design_panel');
+      if (el && el.parentNode) el.parentNode.removeChild(el);
+    }
+
+    function designRow(labelText, control) {
+      const row = document.createElement('div');
+      row.style.cssText = 'display:flex;align-items:center;gap:8px;padding:5px 0;';
+      const key = document.createElement('label');
+      key.textContent = labelText;
+      key.style.cssText = 'flex:1;font-size:12px;color:#94a3b8;';
+      row.appendChild(key);
+      row.appendChild(control);
+      return row;
+    }
+
+    function designColorInput(value, onChange) {
+      const wrap = document.createElement('div');
+      wrap.style.cssText = 'display:flex;align-items:center;gap:6px;';
+      const picker = document.createElement('input');
+      picker.type = 'color';
+      picker.value = /^#[0-9a-f]{6}$/i.test(String(value || '')) ? value : '#38bdf8';
+      picker.style.cssText = 'width:34px;height:26px;border:1px solid #334155;border-radius:6px;background:transparent;padding:0;cursor:pointer;';
+      const text = document.createElement('input');
+      text.type = 'text';
+      text.value = String(value || '');
+      text.style.cssText = 'width:82px;background:#0f172a;border:1px solid #334155;border-radius:6px;color:#e2e8f0;padding:4px 6px;font-size:12px;';
+      picker.addEventListener('input', function () { text.value = picker.value; onChange(picker.value); });
+      text.addEventListener('change', function () { onChange(text.value); });
+      wrap.appendChild(picker);
+      wrap.appendChild(text);
+      return wrap;
+    }
+
+    async function openDesignPanel() {
+      closeDesignPanel();
+      const panel = document.createElement('div');
+      panel.id = '__nova_design_panel';
+      panel.style.cssText = 'position:fixed;top:64px;right:16px;z-index:1000001;width:360px;max-height:78vh;display:flex;flex-direction:column;background:#1e293b;border:1px solid #334155;border-radius:12px;box-shadow:0 20px 60px rgba(0,0,0,0.6);color:#e2e8f0;font-family:-apple-system,BlinkMacSystemFont,Segoe UI,sans-serif;overflow:hidden;';
+
+      const header = document.createElement('div');
+      header.style.cssText = 'display:flex;align-items:center;justify-content:space-between;padding:12px 14px;border-bottom:1px solid #334155;';
+      const h = document.createElement('span');
+      h.textContent = 'Design';
+      h.style.cssText = 'font-size:14px;font-weight:600;';
+      const closeBtn = document.createElement('button');
+      closeBtn.type = 'button';
+      closeBtn.textContent = '\u00d7';
+      closeBtn.style.cssText = 'background:transparent;border:none;color:#94a3b8;font-size:18px;cursor:pointer;line-height:1;';
+      closeBtn.addEventListener('click', closeDesignPanel);
+      header.appendChild(h);
+      header.appendChild(closeBtn);
+      panel.appendChild(header);
+
+      const body = document.createElement('div');
+      body.style.cssText = 'overflow:auto;padding:10px 14px;flex:1;';
+      panel.appendChild(body);
+
+      const footer = document.createElement('div');
+      footer.style.cssText = 'display:flex;gap:8px;padding:10px 12px;border-top:1px solid #334155;';
+      const saveBtn = document.createElement('button');
+      saveBtn.type = 'button';
+      saveBtn.textContent = 'Save to project';
+      saveBtn.style.cssText = 'flex:1;background:#2563eb;border:none;color:#fff;border-radius:6px;padding:8px;font-size:13px;font-weight:600;cursor:pointer;';
+      footer.appendChild(saveBtn);
+      panel.appendChild(footer);
+
+      document.body.appendChild(panel);
+
+      // ---- The fonts ----
+      body.appendChild(designSectionTitle('Fonts'));
+      const fontSelect = document.createElement('select');
+      fontSelect.style.cssText = 'width:100%;background:#0f172a;border:1px solid #334155;border-radius:6px;color:#e2e8f0;padding:5px 8px;font-size:13px;';
+      const fontNote = document.createElement('div');
+      fontNote.style.cssText = 'font-size:11px;color:#94a3b8;margin-top:4px;';
+      body.appendChild(fontSelect);
+      body.appendChild(fontNote);
+
+      // ---- The palette ----
+      body.appendChild(designSectionTitle('Palette'));
+      const tokens = Object.assign({}, currentThemeTokens || {});
+      const palette = ['primaryColor', 'secondaryColor', 'accentColor', 'backgroundColor', 'textColor'];
+      palette.forEach(function (key) {
+        body.appendChild(designRow(key.replace('Color', ''), designColorInput(tokens[key] || '#38bdf8', function (value) {
+          tokens[key] = value;
+        })));
+      });
+      const radiusInput = document.createElement('input');
+      radiusInput.type = 'text';
+      radiusInput.value = String(tokens.borderRadius || '12px');
+      radiusInput.style.cssText = 'width:82px;background:#0f172a;border:1px solid #334155;border-radius:6px;color:#e2e8f0;padding:4px 6px;font-size:12px;';
+      radiusInput.addEventListener('change', function () { tokens.borderRadius = radiusInput.value; });
+      body.appendChild(designRow('Radius', radiusInput));
+
+      // ---- The gradient ----
+      body.appendChild(designSectionTitle('Gradient'));
+      const gradient = Object.assign({ type: 'linear', angle: 90, colors: ['#38bdf8', '#818cf8'] }, (tokens.gradient || {}));
+      const stopsBox = document.createElement('div');
+      stopsBox.style.cssText = 'display:flex;flex-direction:column;gap:6px;margin-bottom:8px;';
+      body.appendChild(stopsBox);
+
+      const gradientKind = document.createElement('select');
+      gradientKind.style.cssText = 'width:100%;background:#0f172a;border:1px solid #334155;border-radius:6px;color:#e2e8f0;padding:4px 8px;font-size:12px;';
+      ['linear', 'radial'].forEach(function (kind) {
+        const opt = document.createElement('option');
+        opt.value = kind;
+        opt.textContent = kind;
+        gradientKind.appendChild(opt);
+      });
+      gradientKind.value = gradient.type;
+      gradientKind.addEventListener('change', function () { gradient.type = gradientKind.value; });
+      body.appendChild(designRow('Type', gradientKind));
+
+      const angleInput = document.createElement('input');
+      angleInput.type = 'number';
+      angleInput.min = '0';
+      angleInput.max = '360';
+      angleInput.value = String(gradient.angle);
+      angleInput.style.cssText = 'width:82px;background:#0f172a;border:1px solid #334155;border-radius:6px;color:#e2e8f0;padding:4px 6px;font-size:12px;';
+      angleInput.addEventListener('change', function () { gradient.angle = Number(angleInput.value) || 0; });
+      body.appendChild(designRow('Angle', angleInput));
+
+      function renderStops() {
+        stopsBox.innerHTML = '';
+        gradient.colors.forEach(function (color, index) {
+          const row = document.createElement('div');
+          row.style.cssText = 'display:flex;align-items:center;gap:6px;';
+          const picker = designColorInput(color, function (value) { gradient.colors[index] = value; });
+          picker.style.flex = '1';
+          const remove = document.createElement('button');
+          remove.type = 'button';
+          remove.textContent = '\u00d7';
+          remove.style.cssText = 'background:transparent;border:none;color:#94a3b8;font-size:16px;cursor:pointer;';
+          remove.addEventListener('click', function () {
+            if (gradient.colors.length <= 2) { showMediaToast('A gradient needs at least two colours.', true); return; }
+            gradient.colors.splice(index, 1);
+            renderStops();
+          });
+          row.appendChild(picker);
+          row.appendChild(remove);
+          stopsBox.appendChild(row);
+        });
+        const add = document.createElement('button');
+        add.type = 'button';
+        add.textContent = '+ Add a stop';
+        add.style.cssText = 'align-self:flex-start;background:transparent;border:1px dashed #475569;color:#94a3b8;border-radius:6px;padding:4px 8px;font-size:12px;cursor:pointer;';
+        add.addEventListener('click', function () {
+          gradient.colors.push('#ec4899');
+          renderStops();
+        });
+        stopsBox.appendChild(add);
+      }
+      renderStops();
+
+      const applyGradient = document.createElement('button');
+      applyGradient.type = 'button';
+      applyGradient.textContent = 'Apply the gradient to the selected element';
+      applyGradient.style.cssText = 'width:100%;background:transparent;border:1px solid #334155;color:#e2e8f0;border-radius:6px;padding:7px;font-size:12px;cursor:pointer;margin-top:4px;';
+      applyGradient.addEventListener('click', function () {
+        if (!selectedId) { showMediaToast('Select an element first.', true); return; }
+        const stops = gradient.colors.map(function (c) { return String(c).trim(); }).filter(function (c) { return c.length > 0; });
+        if (stops.length < 2) { showMediaToast('A gradient needs at least two colours.', true); return; }
+        const value = gradient.type === 'radial'
+          ? 'radial-gradient(circle at 50% 0%, ' + stops.join(', ') + ')'
+          : 'linear-gradient(' + (Number(gradient.angle) || 0) + 'deg, ' + stops.join(', ') + ')';
+        applyOp({ type: 'set_style', targetId: selectedId, property: 'background-image', value: value });
+        applyOp({ type: 'set_style', targetId: selectedId, property: 'background-size', value: 'cover' });
+        showMediaToast('The gradient is on the selected element.');
+      });
+      body.appendChild(applyGradient);
+
+      // ---- The font catalog ----
+      let families = [];
+      try {
+        const res = await fetch('/__nova_api/fonts');
+        const data = await res.json();
+        families = (data && data.families) || [];
+      } catch (err) {
+        families = [];
+      }
+      const installed = currentFonts || [];
+      const installedFamily = installed.length > 0 ? installed[0].family : '';
+      fontSelect.innerHTML = '';
+      families.forEach(function (font) {
+        const opt = document.createElement('option');
+        opt.value = font.family;
+        opt.textContent = font.family + (font.installed ? '  (installed)' : '');
+        fontSelect.appendChild(opt);
+      });
+      if (installedFamily) {
+        for (let i = 0; i < fontSelect.options.length; i++) {
+          if (fontSelect.options[i].value === installedFamily) { fontSelect.selectedIndex = i; break; }
+        }
+      }
+      fontNote.textContent = installedFamily
+        ? 'The page uses ' + installedFamily + '. Add another with: nova fonts add "<family>"'
+        : 'No font is installed yet. Add one with: nova fonts add "<family>"';
+
+      fontSelect.addEventListener('change', function () {
+        const family = fontSelect.value;
+        const entry = installed.filter(function (f) { return f.family === family; })[0];
+        if (!entry) {
+          fontNote.textContent = family + ' is not in this project yet. Run: nova fonts add "' + family + '"';
+          return;
+        }
+        fontNote.textContent = 'The page will use ' + family + '.';
+      });
+
+      // ---- Saving ----
+      saveBtn.addEventListener('click', async function () {
+        saveBtn.textContent = 'Saving...';
+        tokens.gradient = { type: gradient.type, angle: Number(gradient.angle) || 0, colors: gradient.colors.slice() };
+        const chosen = fontSelect.value;
+        const entry = installed.filter(function (f) { return f.family === chosen; })[0];
+        try {
+          const res = await fetch('/__nova_api/theme', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              theme: currentTheme,
+              themeTokens: tokens,
+              fonts: entry ? [entry] : undefined
+            })
+          });
+          const data = await res.json();
+          if (data.success) {
+            currentThemeTokens = data.themeTokens || tokens;
+            saveBtn.textContent = 'Saved';
+            if (previewFrame) previewFrame.src = previewFrame.src;
+            setTimeout(function () { saveBtn.textContent = 'Save to project'; }, 1200);
+          } else {
+            saveBtn.textContent = 'Save to project';
+            showMediaToast('Could not save: ' + ((data && data.error) || 'unknown error'), true);
+          }
+        } catch (err) {
+          saveBtn.textContent = 'Save to project';
+          showMediaToast('Could not save: ' + (err && err.message ? err.message : String(err)), true);
+        }
+      });
+    }
+
+    function designSectionTitle(text) {
+      const title = document.createElement('div');
+      title.textContent = text;
+      title.style.cssText = 'font-size:11px;text-transform:uppercase;letter-spacing:0.05em;color:#94a3b8;margin:12px 0 6px;padding-top:8px;border-top:1px solid #334155;';
+      return title;
     }
 
     // ---- Project assets panel (AST-01) ----
@@ -11164,6 +11536,7 @@ export class DevServer {
               canRedo: this.currentDocument ? this.currentDocument.canRedo : false,
               theme: this.manifest?.settings?.theme || "dark",
               themeTokens: this.manifest?.settings?.themeTokens || {},
+              fonts: this.manifest?.settings?.fonts || [],
               memory: {
                 rss: mem.rss,
                 rssMB: (mem.rss / (1024 * 1024)).toFixed(2),
@@ -11425,6 +11798,10 @@ export class DevServer {
                 if (body.themeTokens !== undefined) {
                   rawManifest.settings.themeTokens = body.themeTokens;
                 }
+                // The self-hosted fonts: the design panel changes them.
+                if (body.fonts !== undefined) {
+                  rawManifest.settings.fonts = body.fonts;
+                }
                 this.persistProjectFile(manifestPath, JSON.stringify(rawManifest, null, 2));
                 this.manifest = rawManifest;
                 ProjectPipeline.invalidateProject();
@@ -11439,6 +11816,7 @@ export class DevServer {
                 success: true,
                 theme: this.manifest?.settings?.theme || "dark",
                 themeTokens: this.manifest?.settings?.themeTokens || {},
+                fonts: this.manifest?.settings?.fonts || [],
                 memory: {
                   rssMB: (mem.rss / (1024 * 1024)).toFixed(2),
                   underBudget: isDevServerRssUnderBudget(mem.rss),
@@ -12342,6 +12720,23 @@ export class DevServer {
           return;
         }
 
+        // Studio API: the font catalog, with the real family names.
+        if (parsedUrl === "/__nova_api/fonts" && req.method === "GET") {
+          const installed = new Set(
+            Array.isArray(this.manifest?.settings?.fonts)
+              ? this.manifest.settings.fonts.map((font: any) => String(font?.family || ""))
+              : []
+          );
+          res.writeHead(200, { "Content-Type": "application/json; charset=utf-8", ...API_CORS_HEADERS });
+          res.end(
+            JSON.stringify({
+              success: true,
+              families: novaFontCatalog().map((font) => ({ ...font, installed: installed.has(font.family) })),
+            })
+          );
+          return;
+        }
+
         // Studio API: extract a video frame into the project assets (MED-02 slice)
         if (parsedUrl === "/__nova_api/media/extract-frame" && req.method === "POST") {
           let mediaBody: any = undefined;
@@ -12753,6 +13148,11 @@ export class DevServer {
             enableStudioBridge: true,
             title: path.basename(entryOrProject),
             motion: this.projectMotion,
+            // The design tokens have to reach the preview, or the design
+            // panel would change nothing the author can see.
+            theme: this.manifest?.settings?.theme,
+            themeTokens: this.manifest?.settings?.themeTokens,
+            fonts: this.manifest?.settings?.fonts,
           });
 
           this.setLastGoodHtml(routeKey, html);

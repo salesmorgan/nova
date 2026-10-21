@@ -138,7 +138,23 @@ bundler, the 3D engine, the icon set) get **integrated**.
    screen readers by default ✅ and announced when the author gives it a
    label ✅. An unknown name is **visible** ✅ - a dashed circle with
    the name the author wrote ✅, never a silent blank ✅.
-3. ~~**Fonts**~~ ✅ - the manifest declares the fonts 🟢:
+3. **The design panel** ✅ - one panel with the **fonts** ✅, the
+   **palette** ✅ and the **gradient** ✅. The font picker lists the
+   catalog with the real family names ✅ and marks the ones the project
+   already has ✅; the palette edits the theme tokens ✅; the gradient
+   editor takes **as many stops as you like** ✅ (a linear or a radial
+   one ✅, with an angle ✅) and can put the gradient on the page
+   ✅ or straight onto the selected section ✅. The preview now
+   receives the design tokens ✅ - it used to drop them ✅, so the
+   panel changed nothing the author could see ✅.
+4. **Gradients on the sections** ✅ - the gradient is a normal
+   `background-image` style ✅, so a section, a card or any element can
+   carry one ✅.
+5. **Animating from the right-click menu** ✅ - "Animate the text..." and
+   "Animate the section..." ✅ open the project's animations ✅ and
+   put one on the element ✅. A component can be animated too ✅ -
+   the component kit used to drop the animation attribute ✅.
+6. ~~**Fonts**~~ ✅ - the manifest declares the fonts 🟢:
    `settings.fonts` 🟢, each with a family 🟢, a project-relative
    source 🟢, the weights 🟢, the style 🟢 and the
    `font-display` 🟢. The compiler emits an `@font-face` per file 🟢 and

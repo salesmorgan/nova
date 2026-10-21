@@ -3106,3 +3106,4 @@ export * from "./security.js";
 export * from "./deploy.js";
 export * from "./packages.js";
 export * from "./permissions.js";
+export * from "./fonts.js";

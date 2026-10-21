@@ -4,6 +4,7 @@
  * Nova CLI Entry Point
  */
 
+import { fontsListResult, fontAddResult } from "./fonts.js";
 import {
   initProject,
   initProjectResult,
@@ -58,6 +59,8 @@ Commands:
   add <package>     Install a package into the project (never runs install scripts)
   packages          List or remove the packages of the project
                     (list, remove, permissions)
+  fonts             List the font catalog, or self-host a family
+                    (list, add <family> [--weight 400])
   deploy            Publish the project (see Deploy options)
   lsp               Start the Nova language server on stdio (JSON-RPC for editors)
   build             Compile .nv component into HTML/CSS (--minify, --optimize-assets)
@@ -760,6 +763,41 @@ switch (command) {
     process.stderr.write(
       `Error: Unknown 'nova packages' subcommand '${sub}'. Use list or remove.\n`
     );
+    process.exit(2);
+    break;
+  }
+  case "fonts": {
+    // `nova fonts list` / `nova fonts add <family>`
+    const sub = args[1];
+    if (sub === "list" || sub === undefined) {
+      const result = fontsListResult(process.cwd(), { json: args.includes("--json") });
+      process.stdout.write(result.output.endsWith("\n") ? result.output : `${result.output}\n`);
+      if (!result.ok) process.exit(result.exitCode);
+      break;
+    }
+    if (sub === "add") {
+      const family = args[2];
+      if (!family) {
+        process.stderr.write("Error: 'nova fonts add' requires a family name.\n");
+        process.exit(2);
+      }
+      const weightIndex = args.indexOf("--weight");
+      const weight = weightIndex >= 0 ? Number(args[weightIndex + 1]) : undefined;
+      fontAddResult(process.cwd(), { family, weight, json: args.includes("--json") })
+        .then((result) => {
+          if (!result.ok) {
+            process.stderr.write(`Error: ${result.error || "Could not add the font."}\n`);
+            process.exit(result.exitCode);
+          }
+          process.stdout.write(result.output.endsWith("\n") ? result.output : `${result.output}\n`);
+        })
+        .catch((err: any) => {
+          process.stderr.write(`Error: ${err && err.message ? err.message : String(err)}\n`);
+          process.exit(1);
+        });
+      break;
+    }
+    process.stderr.write(`Error: Unknown 'nova fonts' subcommand '${sub}'. Use list or add.\n`);
     process.exit(2);
     break;
   }

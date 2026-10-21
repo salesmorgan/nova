@@ -81,8 +81,11 @@ to build a real product in Nova and not in a framework next to Nova.
 | F-37 | The ARIA model, the roles, `lang` | ✅ |
 | F-38 | Theming and dark mode | ⬜ |
 | F-39 | **An icon set** - a small, curated SVG set, inlined into the page | ✅ |
-| F-40 | **Fonts** - a self-hosted font stack in the manifest | ✅ |
+| F-40 | **Fonts** - a self-hosted font stack in the manifest, a catalog with the **real** family names, and `nova fonts add` to fetch and self-host one | ✅ |
 | F-41 | **An automated a11y audit** - the rules the compiler knows, checked in CI | ⬜ |
+| F-77 | **The design panel** - the fonts, the palette and the gradient, in the Studio | ✅ |
+| F-78 | **Gradients** - a gradient with as many stops as the designer wants, for the page and for any section | ✅ |
+| F-79 | **Animate from the right-click menu** - the text and the sections | ✅ |
 | F-42 | Component testing (Testing Library) | ⬜ |
 
 ### 5. Media and assets
