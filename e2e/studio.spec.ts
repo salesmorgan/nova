@@ -93,7 +93,7 @@ test("the preview shows the project and the Studio can edit it", async ({ page }
   await expect(page.locator("#mem-badge")).toBeVisible();
 });
 
-test.fixme("the client-side navigation is not wired up in the browser yet", async ({ page }) => {
+test("a route change is client side: the data cache survives it", async ({ page }) => {
   const fs = await import("node:fs");
   const os = await import("node:os");
   const http = await import("node:http");
@@ -105,7 +105,10 @@ test.fixme("the client-side navigation is not wired up in the browser yet", asyn
   let requests = 0;
   const backend = http.createServer((_req, res) => {
     requests++;
-    res.writeHead(200, { "Content-Type": "application/json" });
+    res.writeHead(200, {
+      "Content-Type": "application/json",
+      "Access-Control-Allow-Origin": "*",
+    });
     res.end(JSON.stringify({ version: "1.0.0" }));
   });
   await new Promise<void>((resolve) => backend.listen(3498, "127.0.0.1", resolve));
@@ -154,6 +157,10 @@ test.fixme("the client-side navigation is not wired up in the browser yet", asyn
   await new Promise<void>((resolve) => server.listen(3499, "127.0.0.1", resolve));
 
   try {
+    page.on("console", (message) => {
+      if (message.type() === "error") console.log("[page]", message.text());
+    });
+    page.on("pageerror", (error) => console.log("[pageerror]", error.message));
     await page.goto("http://127.0.0.1:3499/", { waitUntil: "domcontentloaded" });
     await expect(page.locator("text=Home")).toBeVisible({ timeout: 20_000 });
     await page.waitForTimeout(800);

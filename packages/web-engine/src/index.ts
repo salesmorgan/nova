@@ -1783,12 +1783,14 @@ export class WebCompiler {
         function __novaRouteHolder() {
           var holder = document.querySelector('[data-nova-route-templates]');
           if (holder) return holder;
-          var templates = document.querySelectorAll('template[data-nova-route]');
+          var templates = Array.prototype.slice.call(
+            document.querySelectorAll('template[data-nova-route]')
+          );
           if (!templates.length) return null;
           holder = document.createElement('div');
           holder.setAttribute('data-nova-route-templates', '');
           holder.style.display = 'none';
-          while (templates.length) holder.appendChild(templates[0]);
+          while (templates.length) holder.appendChild(templates.shift());
           document.body.appendChild(holder);
           return holder;
         }
@@ -1808,12 +1810,16 @@ export class WebCompiler {
           for (var i = 0; i < body.children.length; i++) {
             var child = body.children[i];
             if (child === holder) continue;
-            keep.push(child);
+            // The runtime scripts have to survive the swap.
+            if (child.tagName === 'SCRIPT') {
+              keep.push(child);
+              continue;
+            }
           }
           body.innerHTML = '';
           if (holder) body.appendChild(holder);
-          body.appendChild(content);
           for (var j = 0; j < keep.length; j++) body.appendChild(keep[j]);
+          body.appendChild(content);
 
           if (push !== false && window.history && window.history.pushState) {
             window.history.pushState({ route: route }, '', route);
