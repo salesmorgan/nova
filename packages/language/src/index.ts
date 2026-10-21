@@ -725,6 +725,12 @@ export interface ComponentProp {
 export interface ComponentState {
   name: string;
   initialValue: string | number | boolean;
+  /**
+   * The URL of a data source, when the state is declared as
+   * `state x = load("/api/…")`. The runtime fetches it and keeps the state
+   * as `{ loading, data, error }`.
+   */
+  load?: string;
 }
 
 export interface ParseResult {
@@ -941,28 +947,86 @@ export class Parser {
                 const sName = sTok.value;
                 this.advance();
                 let initialVal: string | number | boolean = "";
+                let loadUrl: string | undefined;
                 if (this.peek().type === "EQUALS" || this.peek().type === "COLON") {
                   this.advance();
-                  const valTok = this.peek();
-                  if (valTok.type === "STRING") {
-                    initialVal = unescapeNovaString(valTok.value);
+                  // A data source: `state orders = load("/api/orders")`.
+                  if (this.peek().type === "IDENTIFIER" && this.peek().value === "load") {
+                    const callTok = this.peek();
                     this.advance();
-                  } else if (valTok.type === "NUMBER") {
-                    const num = Number(valTok.value);
-                    initialVal = Number.isNaN(num) ? valTok.value : num;
-                    this.advance();
-                  } else if (valTok.value === "true") {
-                    initialVal = true;
-                    this.advance();
-                  } else if (valTok.value === "false") {
-                    initialVal = false;
-                    this.advance();
-                  } else if (valTok.type === "IDENTIFIER") {
-                    initialVal = valTok.value;
-                    this.advance();
+                    if (this.peek().type !== "LPAREN") {
+                      diagnostics.push({
+                        id: `diag-state-load-lparen-${callTok.start}`,
+                        code: DiagnosticCodes.LANG_MISSING_DELIMITER,
+                        severity: "error",
+                        impact: "blocking",
+                        recovery: "continue",
+                        origin: "nova-language",
+                        title: "Missing opening parenthesis",
+                        message: "Expected '(' after 'load'.",
+                        fingerprint: createFingerprint(
+                          DiagnosticCodes.LANG_MISSING_DELIMITER,
+                          this.uri,
+                          `state-load-lparen:${callTok.start}`
+                        ),
+                        projectRevision: this.projectRevision,
+                        documentVersion: this.version,
+                        primary: { uri: this.uri, start: callTok.start, end: callTok.end },
+                      });
+                    } else {
+                      this.advance(); // consume '('
+                      const urlTok = this.peek();
+                      if (urlTok.type === "STRING") {
+                        loadUrl = unescapeNovaString(urlTok.value);
+                        this.advance();
+                      } else {
+                        diagnostics.push({
+                          id: `diag-state-load-url-${callTok.start}`,
+                          code: DiagnosticCodes.LANG_INVALID_PROPERTY_VALUE,
+                          severity: "error",
+                          impact: "blocking",
+                          recovery: "continue",
+                          origin: "nova-language",
+                          title: "Invalid data source",
+                          message: "A 'load' call needs a URL string, e.g. load(\"/api/orders\").",
+                          fingerprint: createFingerprint(
+                            DiagnosticCodes.LANG_INVALID_PROPERTY_VALUE,
+                            this.uri,
+                            `state-load-url:${callTok.start}`
+                          ),
+                          projectRevision: this.projectRevision,
+                          documentVersion: this.version,
+                          primary: { uri: this.uri, start: callTok.start, end: callTok.end },
+                        });
+                      }
+                      if (this.peek().type === "RPAREN") this.advance();
+                    }
+                  } else {
+                    const valTok = this.peek();
+                    if (valTok.type === "STRING") {
+                      initialVal = unescapeNovaString(valTok.value);
+                      this.advance();
+                    } else if (valTok.type === "NUMBER") {
+                      const num = Number(valTok.value);
+                      initialVal = Number.isNaN(num) ? valTok.value : num;
+                      this.advance();
+                    } else if (valTok.value === "true") {
+                      initialVal = true;
+                      this.advance();
+                    } else if (valTok.value === "false") {
+                      initialVal = false;
+                      this.advance();
+                    } else if (valTok.type === "IDENTIFIER") {
+                      initialVal = valTok.value;
+                      this.advance();
+                    }
                   }
                 }
-                stateList.push({ name: sName, initialValue: initialVal });
+                stateList.push(
+                  loadUrl !== undefined
+                    ? { name: sName, initialValue: "", load: loadUrl }
+                    : { name: sName, initialValue: initialVal }
+                );
               }
               continue;
             }

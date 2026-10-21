@@ -44,6 +44,24 @@ export interface NovaProjectManifest {
     themeTokens?: NovaThemeTokens;
     targetBrowsers?: string[];
     mediaOptimization?: boolean;
+    /**
+     * The origins the compiled page may talk to.
+     *
+     * The preview is served with a content security policy whose
+     * `connect-src` is `'self'` - so a page that calls an API of its own
+     * (a CMS, a backend) is blocked by default. A project declares the
+     * origins it needs here; nothing else is allowed.
+     */
+    csp?: {
+      /** The origins the page may fetch from (`connect-src`). */
+      connectSrc?: string[];
+      /** The origins the page may load images from (`img-src`). */
+      imgSrc?: string[];
+      /** The origins the page may load media from (`media-src`). */
+      mediaSrc?: string[];
+      /** The origins the page may load fonts from (`font-src`). */
+      fontSrc?: string[];
+    };
   };
 }
 
@@ -234,6 +252,49 @@ export function validateProjectManifest(
             projectRevision,
             primary: { uri: manifestUri, start: 0, end: 0 },
           });
+        }
+      }
+
+      // Validate the content security policy origins.
+      if (s.csp !== undefined) {
+        if (typeof s.csp !== "object" || s.csp === null || Array.isArray(s.csp)) {
+          diagnostics.push({
+            id: `diag-manifest-settings-csp`,
+            code: DiagnosticCodes.PROJ_INVALID_CONFIG,
+            severity: "error",
+            impact: "blocking",
+            recovery: "needs-user-action",
+            origin: "nova-project-model",
+            title: "Invalid setting 'csp'",
+            message: `Setting 'csp' must be an object.`,
+            fingerprint: `fp:${DiagnosticCodes.PROJ_INVALID_CONFIG}:${manifestUri}:settings:csp`,
+            projectRevision,
+            primary: { uri: manifestUri, start: 0, end: 0 },
+          });
+        } else {
+          const csp = s.csp as Record<string, unknown>;
+          for (const key of ["connectSrc", "imgSrc", "mediaSrc", "fontSrc"]) {
+            const list = csp[key];
+            if (list === undefined) continue;
+            if (
+              !Array.isArray(list) ||
+              !list.every((origin) => typeof origin === "string" && origin.trim().length > 0)
+            ) {
+              diagnostics.push({
+                id: `diag-manifest-settings-csp-${key}`,
+                code: DiagnosticCodes.PROJ_INVALID_CONFIG,
+                severity: "error",
+                impact: "blocking",
+                recovery: "needs-user-action",
+                origin: "nova-project-model",
+                title: "Invalid content security policy origins",
+                message: `Setting 'csp.${key}' must be an array of non-empty strings.`,
+                fingerprint: `fp:${DiagnosticCodes.PROJ_INVALID_CONFIG}:${manifestUri}:settings:csp:${key}`,
+                projectRevision,
+                primary: { uri: manifestUri, start: 0, end: 0 },
+              });
+            }
+          }
         }
       }
 

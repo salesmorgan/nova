@@ -1,0 +1,138 @@
+import { describe, it, expect } from "vitest";
+import { Tokenizer, Parser } from "@nova/language";
+import { WebCompiler, buildPreviewCsp } from "@nova/web-engine";
+import { validateProjectManifest } from "@nova/project-model";
+
+function parse(src: string) {
+  const result = new Parser(new Tokenizer(src).tokenize(), "App.nv", 1, 1).parse();
+  if (!result.root) throw new Error("expected a root element");
+  return result;
+}
+
+function rootOf(src: string) {
+  const parsed = parse(src);
+  if (!parsed.root) throw new Error("expected a root element");
+  return parsed.root;
+}
+
+describe("the app layer: a data source in the language", () => {
+  it("parses `state x = load(\"/api/…\")`", () => {
+    const result = parse(
+      'component App { state orders = load("/api/orders") render { view { text(content: "hi") } } }'
+    );
+    expect(result.state?.length).toBe(1);
+    expect(result.state?.[0].name).toBe("orders");
+    expect(result.state?.[0].load).toBe("/api/orders");
+  });
+
+  it("still parses the ordinary state initialisers", () => {
+    const result = parse(
+      'component App { state count = 0 state name = "x" state on = true render { view { text(content: "hi") } } }'
+    );
+    expect(result.state?.length).toBe(3);
+    expect(result.state?.[0].initialValue).toBe(0);
+    expect(result.state?.[1].initialValue).toBe("x");
+    expect(result.state?.[2].initialValue).toBe(true);
+    expect(result.state?.some((s) => s.load !== undefined)).toBe(false);
+  });
+
+  it("reports a data source without a URL", () => {
+    const result = parse(
+      "component App { state orders = load(42) render { view { text(content: \"hi\") } } }"
+    );
+    expect(result.diagnostics.some((d) => d.severity === "error")).toBe(true);
+  });
+});
+
+describe("the app layer: the compiled page", () => {
+  it("emits the data source and the loading state", () => {
+    const parsed = parse(
+      'component App { state orders = load("/api/orders") render { view { text(content: "hi") } } }'
+    );
+    const compiler = new WebCompiler();
+    const html = compiler.compileToHtml(rootOf('component App { state orders = load("/api/orders") render { view { text(content: "hi") } } }'), {
+      enableReactivity: true,
+      state: { orders: { loading: true, data: null, error: null } },
+      loads: { orders: "/api/orders" },
+    } as never);
+
+    // The runtime knows what to fetch.
+    expect(html).toContain("/api/orders");
+    expect(html).toContain("__nova_load");
+    // The state starts out as the loading state.
+    expect(html).toContain("loading");
+  });
+
+  it("resolves a path in a template", () => {
+    const compiler = new WebCompiler();
+    const html = compiler.compileToHtml(rootOf('component App { render { view { text(content: "hi") } } }'), {
+      enableReactivity: true,
+      state: { orders: { loading: false, data: { total: 42 } } },
+    } as never);
+
+    // The runtime substitutes '{orders.data.total}'.
+    expect(html).toContain("__novaSubstitute");
+    expect(html).toContain("__novaResolve");
+  });
+
+  it("posts a form to its action", () => {
+    const compiler = new WebCompiler();
+    const html = compiler.compileToHtml(rootOf('component App { render { view { text(content: "hi") } } }'), {
+      enableReactivity: true,
+    } as never);
+
+    expect(html).toContain("nova:form-result");
+    expect(html).toContain("content-type");
+  });
+});
+
+describe("the app layer: the content security policy", () => {
+  it("is strict by default", () => {
+    const csp = buildPreviewCsp(undefined);
+    expect(csp).toContain("connect-src 'self'");
+    expect(csp).toContain("object-src 'none'");
+  });
+
+  it("adds the origins a project declares", () => {
+    const csp = buildPreviewCsp({
+      settings: { csp: { connectSrc: ["https://api.example.com"] } },
+    } as never);
+    expect(csp).toContain("connect-src 'self' https://api.example.com");
+    // The other directives stay strict.
+    expect(csp).toContain("img-src 'self' data: blob:");
+    expect(csp).toContain("object-src 'none'");
+  });
+
+  it("adds the image and media origins too", () => {
+    const csp = buildPreviewCsp({
+      settings: { csp: { imgSrc: ["https://cdn.example.com"], mediaSrc: ["https://videos.example.com"] } },
+    } as never);
+    expect(csp).toContain("img-src 'self' data: blob: https://cdn.example.com");
+    expect(csp).toContain("media-src 'self' data: blob: https://videos.example.com");
+  });
+});
+
+describe("the app layer: the manifest", () => {
+  it("accepts the csp settings", () => {
+    const result = validateProjectManifest({
+      name: "App",
+      version: "0.1.0",
+      schemaVersion: 1,
+      entry: "src/index.nv",
+      settings: { csp: { connectSrc: ["https://api.example.com"] } },
+    });
+    expect(result.valid).toBe(true);
+    expect(result.manifest?.settings?.csp?.connectSrc).toEqual(["https://api.example.com"]);
+  });
+
+  it("rejects a malformed csp setting", () => {
+    const result = validateProjectManifest({
+      name: "App",
+      version: "0.1.0",
+      schemaVersion: 1,
+      entry: "src/index.nv",
+      settings: { csp: { connectSrc: "https://api.example.com" } },
+    });
+    expect(result.valid).toBe(false);
+  });
+});

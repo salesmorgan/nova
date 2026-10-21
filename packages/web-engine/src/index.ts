@@ -86,6 +86,11 @@ export interface CompileOptions {
   enableStudioBridge?: boolean;
   enableReactivity?: boolean;
   state?: Record<string, string | number | boolean>;
+  /**
+   * The data sources of the project: a state key and the URL it is fetched
+   * from. The runtime keeps the state as `{ loading, data, error }`.
+   */
+  loads?: Record<string, string>;
   props?: Record<string, string | number | boolean>;
   theme?: "dark" | "light" | string;
   themeTokens?: NovaThemeTokens;
@@ -1002,6 +1007,28 @@ export function evaluateCondition(expr: string, scope: Record<string, any>): boo
   return parseOr();
 }
 
+/**
+ * The initial state of a component, plus the data sources it declares.
+ *
+ * A state declared as `state x = load("/api/…")` starts out as the loading
+ * state; the URL is returned separately so the runtime can fetch it.
+ */
+function initialStateOf(
+  state: Array<{ name: string; initialValue: string | number | boolean; load?: string }> | undefined
+): { state: Record<string, unknown>; loads: Record<string, string> } {
+  const result: Record<string, unknown> = {};
+  const loads: Record<string, string> = {};
+  for (const entry of state ?? []) {
+    if (entry.load !== undefined) {
+      result[entry.name] = { loading: true, data: null, error: null };
+      loads[entry.name] = entry.load;
+    } else {
+      result[entry.name] = entry.initialValue;
+    }
+  }
+  return { state: result, loads };
+}
+
 export class WebCompiler {
   private activeFragmentCache: RenderFragmentCache | null = null;
   private activeRenderStats: RenderCacheStats | null = null;
@@ -1618,6 +1645,45 @@ export class WebCompiler {
       (() => {
         window.__nova_state = Object.assign({}, ${safeJsonForScript(options.state || {})});
 
+        // ------------------------------------------------------------------
+        // Data sources
+        // ------------------------------------------------------------------
+        // A state declared as 'state orders = load("/api/orders")' is fetched
+        // when the page starts and kept as { loading, data, error }. The
+        // page can therefore show a loading state, the data and an error
+        // without the page being rebuilt.
+        window.__nova_load = function(url, key) {
+          var refresh = function() {
+            window.setNovaState(key, { loading: true, data: null, error: null }, true, 'load ' + url);
+            return fetch(url, { headers: { accept: 'application/json' }, credentials: 'same-origin' })
+              .then(function(res) {
+                if (!res.ok) {
+                  var err = new Error('The request to ' + url + ' failed with status ' + res.status + '.');
+                  err.status = res.status;
+                  throw err;
+                }
+                return res.json();
+              })
+              .then(function(data) {
+                window.setNovaState(key, { loading: false, data: data, error: null, refresh: refresh }, true, 'load ' + url);
+              })
+              .catch(function(err) {
+                window.setNovaState(key, { loading: false, data: null, error: err && err.message ? err.message : String(err), refresh: refresh }, true, 'load ' + url);
+              });
+          };
+          var state = { loading: true, data: null, error: null, refresh: refresh };
+          refresh();
+          return state;
+        };
+
+        // The data sources the compiler found in the project.
+        (function() {
+          var loads = ${safeJsonForScript(options.loads || {})};
+          for (var key in loads) {
+            window.__nova_state[key] = window.__nova_load(loads[key], key);
+          }
+        })();
+
         function __novaSafeAttrValue(prop, value) {
           var p = String(prop).toLowerCase();
           if (p.indexOf('on') === 0) return '';
@@ -1637,6 +1703,27 @@ export class WebCompiler {
           return s;
         }
 
+        // Resolve a '{path}' reference against the state: 'orders.data.length'
+        // walks into the value, a plain key is the state entry itself.
+        function __novaResolve(pathExpr) {
+          var parts = String(pathExpr).split('.');
+          var curr = window.__nova_state;
+          for (var i = 0; i < parts.length; i++) {
+            if (curr === null || curr === undefined || typeof curr !== 'object') return undefined;
+            curr = curr[parts[i]];
+          }
+          return curr;
+        }
+
+        function __novaSubstitute(template) {
+          var res = template;
+          res.replace(/\\{([A-Za-z0-9_.]+)\\}/g, function(match, name) {
+            var value = __novaResolve(name);
+            return value === undefined || value === null ? match : String(value);
+          });
+          return res;
+        }
+
         window.setNovaState = function(key, val, skipPost, actionName) {
           const oldVal = window.__nova_state[key];
           window.__nova_state[key] = val;
@@ -1651,7 +1738,7 @@ export class WebCompiler {
                   if (tmpl) {
                     let res = tmpl;
                     for (const k in window.__nova_state) {
-                      res = res.replace(new RegExp('\\\\{' + k + '\\\\}', 'g'), String(window.__nova_state[k]));
+                      res = __novaSubstitute(res);
                     }
                     el.textContent = res;
                   } else {
@@ -1662,7 +1749,7 @@ export class WebCompiler {
                   if (tmpl) {
                     let res = tmpl;
                     for (const k in window.__nova_state) {
-                      res = res.replace(new RegExp('\\\\{' + k + '\\\\}', 'g'), String(window.__nova_state[k]));
+                      res = __novaSubstitute(res);
                     }
                     el.setAttribute(prop, __novaSafeAttrValue(prop, res));
                   } else {
@@ -1875,8 +1962,11 @@ export class WebCompiler {
       // Declarative form submission: onSubmit -> data-nova-submit
       document.addEventListener('submit', (event) => {
         const form = event.target ? event.target.closest('[data-nova-submit]') : null;
+        const apiForm = event.target ? event.target.closest('form[action]') : null;
+        if (!form && !apiForm) return;
+        event.preventDefault();
+
         if (form) {
-          event.preventDefault();
           const actionId = form.getAttribute('data-nova-submit');
           if (actionId && window.__nova_eval_action) {
             window.__nova_eval_action(actionId);
@@ -1886,6 +1976,51 @@ export class WebCompiler {
             bubbles: true
           }));
         }
+
+        // A form with an action posts its fields as JSON to that URL, and the
+        // response lands in the state named by the 'result' attribute.
+        const target = form || apiForm;
+        const url = target && target.getAttribute('action') ? target.getAttribute('action') : '';
+        if (!url) return;
+        const isRemote = /^https?:\/\//.test(url) || url.charAt(0) === '/';
+        if (!isRemote) return;
+
+        const resultKey = target.getAttribute('result') || '';
+        const method = (target.getAttribute('method') || 'post').toLowerCase() === 'get' ? 'GET' : 'POST';
+        const payload = {};
+        const fields = target.querySelectorAll('input, textarea, select');
+        for (let i = 0; i < fields.length; i++) {
+          const field = fields[i];
+          const name = field.getAttribute('name');
+          if (!name) continue;
+          payload[name] = field.type === 'checkbox' ? field.checked : field.value;
+        }
+
+        fetch(url, {
+          method: method,
+          headers: { 'content-type': 'application/json', accept: 'application/json' },
+          credentials: 'same-origin',
+          body: method === 'GET' ? undefined : JSON.stringify(payload)
+        })
+          .then(function(res) {
+            return res.json().then(function(data) { return { ok: res.ok, data: data }; });
+          })
+          .then(function(res) {
+            if (resultKey) window.setNovaState(resultKey, res.data, false, 'form ' + url);
+            window.dispatchEvent(new CustomEvent('nova:form-result', {
+              detail: { ok: res.ok, data: res.data, url: url, result: resultKey },
+              bubbles: true
+            }));
+          })
+          .catch(function(err) {
+            if (resultKey) {
+              window.setNovaState(resultKey, { error: err && err.message ? err.message : String(err) }, false, 'form ' + url);
+            }
+            window.dispatchEvent(new CustomEvent('nova:form-result', {
+              detail: { ok: false, error: err && err.message ? err.message : String(err), url: url, result: resultKey },
+              bubbles: true
+            }));
+          });
       });
     </script>`;
 
@@ -2188,7 +2323,6 @@ ${customCssBlock}${responsiveCssBlock}${motionCssBlock}  </style>
       const bridgeAttr = enableStudioBridge && node.id ? ` data-nova-id="${escapeHtml(node.id)}"` : "";
       return `<div data-nova-if="${escapeHtml(condExpr)}"${bridgeAttr} style="display: contents;">${inner}</div>`;
     }
-
     if (node.tag === "for") {
       const mergedScope: Record<string, any> = {
         ...(componentProps || {}),
@@ -3601,13 +3735,13 @@ export class ProjectPipeline {
     }
 
     let entryState: Record<string, string | number | boolean> | undefined;
+    let entryLoads: Record<string, string> = {};
     if (entryFile && ProjectPipeline.parseCache.has(entryFile)) {
       const entryCached = ProjectPipeline.parseCache.get(entryFile);
       if (entryCached?.parseResult.state && entryCached.parseResult.state.length > 0) {
-        entryState = {};
-        for (const st of entryCached.parseResult.state) {
-          entryState[st.name] = st.initialValue;
-        }
+        const built = initialStateOf(entryCached.parseResult.state);
+        entryState = built.state as Record<string, string | number | boolean>;
+        entryLoads = built.loads;
       }
     }
 
@@ -3620,6 +3754,7 @@ export class ProjectPipeline {
       enableStudioBridge: options.enableStudioBridge,
       enableReactivity: entryState !== undefined || options.enableReactivity,
       state: entryState,
+      loads: entryLoads,
       theme: effectiveTheme,
       themeTokens: effectiveTokens,
       customCss: options.customCss,
@@ -3915,13 +4050,13 @@ export class ProjectPipeline {
     }
 
     let entryState: Record<string, string | number | boolean> | undefined;
+    let entryLoads: Record<string, string> = {};
     if (entryFile && ProjectPipeline.parseCache.has(entryFile)) {
       const entryCached = ProjectPipeline.parseCache.get(entryFile);
       if (entryCached?.parseResult.state && entryCached.parseResult.state.length > 0) {
-        entryState = {};
-        for (const st of entryCached.parseResult.state) {
-          entryState[st.name] = st.initialValue;
-        }
+        const built = initialStateOf(entryCached.parseResult.state);
+        entryState = built.state as Record<string, string | number | boolean>;
+        entryLoads = built.loads;
       }
     }
 
@@ -3934,6 +4069,7 @@ export class ProjectPipeline {
       enableStudioBridge: options.enableStudioBridge,
       enableReactivity: entryState !== undefined || options.enableReactivity,
       state: entryState,
+      loads: entryLoads,
       theme: effectiveTheme,
       themeTokens: effectiveTokens,
       customCss: options.customCss,
@@ -9304,6 +9440,59 @@ const PREVIEW_HEADERS: Record<string, string> = {
 };
 
 /**
+ * Build the content security policy of a project.
+ *
+ * The default is the strict one: the page may only talk to the dev server
+ * itself. A project that calls an API of its own (a CMS, a backend) declares
+ * the origins it needs in `settings.csp` - and only those are added.
+ */
+export function buildPreviewCsp(manifest?: {
+  settings?: { csp?: { connectSrc?: string[]; imgSrc?: string[]; mediaSrc?: string[]; fontSrc?: string[] } };
+}): string {
+  const csp = manifest?.settings?.csp;
+  if (!csp) return PREVIEW_CSP;
+
+  const extend = (base: string, origins: string[] | undefined): string => {
+    if (!origins || origins.length === 0) return base;
+    const extra = origins.map((origin) => origin.trim()).filter(Boolean);
+    if (extra.length === 0) return base;
+    return `${base} ${extra.join(" ")}`;
+  };
+
+  const directives: string[] = [];
+  for (const directive of PREVIEW_CSP.split("; ")) {
+    const [name, ...values] = directive.split(" ");
+    switch (name) {
+      case "connect-src":
+        directives.push(extend(directive, csp.connectSrc));
+        break;
+      case "img-src":
+        directives.push(extend(directive, csp.imgSrc));
+        break;
+      case "media-src":
+        directives.push(extend(directive, csp.mediaSrc));
+        break;
+      case "font-src":
+        directives.push(extend(directive, csp.fontSrc));
+        break;
+      default:
+        directives.push(directive);
+    }
+  }
+  return directives.join("; ");
+}
+
+/** The security headers of the previewed page, for a project. */
+function previewHeadersFor(manifest?: {
+  settings?: { csp?: Record<string, string[] | undefined> };
+}): Record<string, string> {
+  return {
+    ...PREVIEW_HEADERS,
+    "Content-Security-Policy": buildPreviewCsp(manifest as never),
+  };
+}
+
+/**
  * The Content-Security-Policy of the Studio shell. The Studio may not embed
  * anything from the network and may not navigate the top window either.
  */
@@ -11373,7 +11562,7 @@ export class DevServer {
                 res.writeHead(200, {
                   "Content-Type": "text/html; charset=utf-8",
                   "X-Nova-Status": "stale-preview",
-                ...PREVIEW_HEADERS,                });
+                ...previewHeadersFor(this.manifest),                });
                 res.end(staleHtml);
                 return;
               }
@@ -11389,7 +11578,7 @@ export class DevServer {
                 "X-Nova-Status": "fresh",
                 // GAP-SEC-04: the preview may not load anything from the
                 // network, frame other pages or navigate the top window.
-                "Content-Security-Policy": PREVIEW_CSP,
+                "Content-Security-Policy": buildPreviewCsp(this.manifest),
                 "X-Content-Type-Options": "nosniff",
                 "Referrer-Policy": "same-origin",
               });
@@ -11405,7 +11594,7 @@ export class DevServer {
               res.writeHead(200, {
                 "Content-Type": "text/html; charset=utf-8",
                 "X-Nova-Status": "stale-preview",
-              ...PREVIEW_HEADERS,              });
+              ...previewHeadersFor(this.manifest),              });
               res.end(staleHtml);
               return;
             }
@@ -11466,7 +11655,7 @@ export class DevServer {
               res.writeHead(200, {
                 "Content-Type": "text/html; charset=utf-8",
                 "X-Nova-Status": "stale-preview",
-              ...PREVIEW_HEADERS,              });
+              ...previewHeadersFor(this.manifest),              });
               res.end(staleHtml);
               return;
             }
@@ -11523,7 +11712,7 @@ export class DevServer {
             res.writeHead(200, {
               "Content-Type": "text/html; charset=utf-8",
               "X-Nova-Status": "stale-preview",
-            ...PREVIEW_HEADERS,            });
+            ...previewHeadersFor(this.manifest),            });
             res.end(lastGood);
           } else {
             res.writeHead(500, { "Content-Type": "text/plain; charset=utf-8" });

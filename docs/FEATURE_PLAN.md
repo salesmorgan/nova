@@ -333,6 +333,29 @@ Rules (non-negotiable):
   is checked against the approved capabilities (`NOVA-EXT-8002`). Nothing from a
   package is *executed* yet: this phase installs, it does not run.
 
+### 3.11 `GAP-APP-01` — The app layer (data, forms, API calls) — **Phase 1 done**
+- **Build:** let a compiled page call an API of its own: a state declares a
+  data source, the templates resolve a path into it, and a form posts its
+  fields as JSON.
+- **Use:** `state orders = load("/api/orders")` — the runtime fetches it and
+  keeps the state as `{ loading, data, error }`; `{orders.data.total}` in a
+  template resolves into it; a form with an `action` posts to it and the
+  response lands in the state named by its `result` attribute.
+- **Plugs in:** the project's own API — the database, the sessions and the
+  secrets stay in the backend; Nova only ever talks to the API.
+- **Phase 1 (done):** the content security policy is **configurable per
+  project** (`settings.csp.connectSrc`/`imgSrc`/`mediaSrc`/`fontSrc`) — the
+  default stays strict, and only the declared origins are added. Without it a
+  Nova page could not call an API at all, which made the whole scenario
+  impossible. The language accepts a data source, the runtime fetches it and
+  keeps `{ loading, data, error }`, the templates resolve a path, and a form
+  posts JSON to its action.
+- **Phase 2 (the real gap):** the `if` and the `for` are evaluated at
+  **build** time — the reactivity is limited to text and attribute bindings —
+  so a loading or error state cannot be shown and a list of fetched rows
+  cannot be rendered. Both need the compiler to emit the branches and the loop
+  body as templates that the runtime instantiates when the state changes.
+
 ### 3.10 `GAP-DEP-01` — Deployment / publish workflows — **DONE**
 - **Build:** take the static `export` output and push it to targets via provider adapters - Vercel / Netlify / Cloudflare Pages / GitHub Pages / S3 - plus generic rsync; env-specific config, versioned releases, one-click rollback.
 - **Use:** `nova deploy --target vercel --prod`; a Studio "Publish" button; a rollback list.
