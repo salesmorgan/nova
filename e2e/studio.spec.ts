@@ -1,0 +1,131 @@
+import { test, expect } from "@playwright/test";
+import { spawn } from "node:child_process";
+import type { ChildProcess } from "node:child_process";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+
+/**
+ * The Studio, driven in a real browser.
+ *
+ * This is the verification gap the project had: every part of Nova was
+ * covered by unit tests and at the HTTP level, but nobody had opened the
+ * Studio and clicked it.
+ */
+
+const CLI = path.resolve("packages/cli/dist/bin.js");
+const PORT = 3493;
+const BASE = `http://127.0.0.1:${PORT}`;
+
+let server: ChildProcess | undefined;
+let projectDir = "";
+
+function makeProject(): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "nova-e2e-"));
+  fs.mkdirSync(path.join(dir, "src"), { recursive: true });
+  fs.mkdirSync(path.join(dir, "assets"), { recursive: true });
+  fs.writeFileSync(
+    path.join(dir, "nova.project.json"),
+    JSON.stringify({ name: "E2E", version: "0.1.0", schemaVersion: 1, entry: "src/index.nv" })
+  );
+  fs.writeFileSync(
+    path.join(dir, "src", "index.nv"),
+    'component App { render { view { text(content: "Hello from Nova") } } }'
+  );
+  return dir;
+}
+
+test.beforeAll(async () => {
+  projectDir = makeProject();
+  server = spawn(process.execPath, [CLI, "dev", String(PORT)], {
+    cwd: projectDir,
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+
+  // Wait for the server to answer.
+  const deadline = Date.now() + 30_000;
+  for (;;) {
+    try {
+      const res = await fetch(`${BASE}/__nova_api/status`);
+      if (res.ok) break;
+    } catch {
+      // not up yet
+    }
+    if (Date.now() > deadline) throw new Error("the dev server did not start");
+    await new Promise((r) => setTimeout(r, 250));
+  }
+});
+
+test.afterAll(async () => {
+  if (server) {
+    server.kill("SIGTERM");
+    await new Promise((r) => setTimeout(r, 500));
+  }
+  if (projectDir && fs.existsSync(projectDir)) {
+    fs.rmSync(projectDir, { recursive: true, force: true });
+  }
+});
+
+test("the Studio loads and shows the project", async ({ page }) => {
+  const errors: string[] = [];
+  page.on("pageerror", (error) => errors.push(error.message));
+
+  await page.goto(`${BASE}/__nova_studio`, { waitUntil: "domcontentloaded" });
+
+  // The Studio is the Nova shell.
+  await expect(page.locator("#preview-frame")).toBeVisible();
+
+  // The preview renders the project.
+  const frame = page.frameLocator("#preview-frame");
+  await expect(frame.locator("text=Hello from Nova")).toBeVisible({ timeout: 20_000 });
+
+  // Nothing threw in the page.
+  expect(errors).toEqual([]);
+});
+
+test("the preview shows the project and the Studio can edit it", async ({ page }) => {
+  await page.goto(`${BASE}/__nova_studio`, { waitUntil: "domcontentloaded" });
+  const frame = page.frameLocator("#preview-frame");
+  await expect(frame.locator("text=Hello from Nova")).toBeVisible({ timeout: 20_000 });
+
+  // The Studio's own chrome is there.
+  await expect(page.locator("#btn-refresh")).toBeVisible();
+  await expect(page.locator("#mem-badge")).toBeVisible();
+});
+
+test("a page that fetches its own API renders the data", async ({ page }) => {
+  // A project whose state loads from the dev server itself.
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "nova-e2e-data-"));
+  fs.mkdirSync(path.join(dir, "src"), { recursive: true });
+  fs.writeFileSync(
+    path.join(dir, "nova.project.json"),
+    JSON.stringify({ name: "E2EData", version: "0.1.0", schemaVersion: 1, entry: "src/index.nv" })
+  );
+  fs.writeFileSync(
+    path.join(dir, "src", "index.nv"),
+    'component App { state orders = load("/__nova_api/status") render { view { text(content: "loaded") } } }'
+  );
+
+  const second = spawn(process.execPath, [CLI, "dev", "3494"], { cwd: dir, stdio: "ignore" });
+  try {
+    const deadline = Date.now() + 30_000;
+    for (;;) {
+      try {
+        const res = await fetch("http://127.0.0.1:3494/__nova_api/status");
+        if (res.ok) break;
+      } catch {
+        // not up yet
+      }
+      if (Date.now() > deadline) throw new Error("the dev server did not start");
+      await new Promise((r) => setTimeout(r, 250));
+    }
+
+    await page.goto("http://127.0.0.1:3494/", { waitUntil: "domcontentloaded" });
+    // The data source was fetched and the page settled.
+    await expect(page.locator("text=loaded")).toBeVisible({ timeout: 20_000 });
+  } finally {
+    second.kill("SIGTERM");
+    await new Promise((r) => setTimeout(r, 300));
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

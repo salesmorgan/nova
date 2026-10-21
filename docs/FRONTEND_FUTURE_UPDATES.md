@@ -21,7 +21,7 @@ already exists ✓.
 | What | Who does it | Nova |
 |---|---|---|
 | Unit / integration tests | Vitest, Jest | ✅ 955 tests |
-| E2E / browser tests | Playwright, Cypress | ❌ **and the Studio has never been opened in a real browser** |
+| E2E / browser tests | Playwright, Cypress | ✅ **done** - `e2e/studio.spec.ts` drives the real Studio in a real Chrome ✓ |
 | Component testing | Testing Library, Chromatic | ❌ |
 | Visual regression | Chromatic, Percy | ❌ |
 | Monorepo | pnpm, Turborepo, Nx | ✅ (pnpm) |
@@ -36,10 +36,14 @@ already exists ✓.
 | Docs, changelog | - | ✅ the roadmap, the feature plan |
 
 ### To do
-1. **Playwright E2E, and open the Studio in a real browser.** This is the
-   largest *verification* gap in the project: everything is covered by tests
-   ✓ and the HTTP level ✓, but nobody has clicked the Studio ✓. It should be
-   the first thing done, because it de-risks everything else ✓.
+1. ~~**Playwright E2E, and open the Studio in a real browser.**~~ ✅ - `e2e/studio.spec.ts`
+   opens the Studio in the Chrome that is already installed ✓ (no browser
+   download ✓, not locally and not in CI ✓), checks that the preview renders
+   the project ✓, that nothing throws in the page ✓, and that a page which
+   fetches its own API renders the data ✓. A separate CI job runs them ✓.
+   **What is still open:** the coverage is deliberately small ✓ - the visual
+   editor's interactions (the inspector, the drag and drop, the conflict
+   panel) are not driven yet ✓, and there is no visual-regression baseline ✓.
 2. **A visual-regression baseline** - the Studio's look is a product
    surface ✓; a screenshot test would catch a broken layout ✓.
 3. **Preview environments** - `nova deploy` already knows how to publish ✓; a

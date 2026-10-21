@@ -201,3 +201,4 @@ bundler, the 3D engine, the icon set) get **integrated**.
 | 6 | **Optimistic updates, pagination, real-time, a typed client** | on top of the cache ✓ |
 | 7 | **3D** | host it ✓; the declarative scene graph comes last ✓ |
 | — | ~~The query cache, cancellation, retry, the error boundary~~ | ✅ **done** ✓ |
+| — | ~~Open the Studio in a real browser~~ | ✅ **done** - `e2e/studio.spec.ts` ✓ |
