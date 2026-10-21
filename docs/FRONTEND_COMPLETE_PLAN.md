@@ -65,7 +65,7 @@ to build a real product in Nova and not in a framework next to Nova.
 | F-27 | XSS-safe output - the compiler sanitizes the attributes and the URLs | ✅ |
 | F-28 | A dependency audit and a secret scan, in CI | ✅ |
 | F-29 | The plugin permission store (deny by default, a reason, an expiry) | ✅ |
-| F-30 | **EXT-01 Phase 2b** - the sandboxed plugin bridge: a plugin runs in a worker, every privileged call is checked against the approved capabilities | ⬜ |
+| F-30 | **EXT-01 Phase 2b** - the sandboxed plugin host: the plugin runs in a **worker**, every privileged call is checked against the approved capabilities, and a refusal is reported as `NOVA-EXT-8002` | ✅ |
 | F-31 | **SEC-04 Phase B** - the preview in its own webview, with the capability token a compromised renderer cannot read | ⬜ |
 | F-32 | Runtime env config - one artifact, many environments, no rebuild | ✅ |
 | F-33 | A 401 handler - an expired session goes to the login and keeps the intended URL | ⬜ |

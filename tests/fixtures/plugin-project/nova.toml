@@ -1,0 +1,4 @@
+[[permissions]]
+package = "@nova/test-plugin"
+capability = "fs:src/index.nv"
+reason = "the plugin reads the page source to build its summary"

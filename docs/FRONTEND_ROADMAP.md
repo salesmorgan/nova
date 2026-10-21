@@ -102,7 +102,18 @@ bundler, the 3D engine, the icon set) get **integrated**.
 | Analytics, consent, PII redaction | PostHog, Amplitude | ❌ |
 
 **To do**
-1. **EXT-01 Phase 2b** - the sandboxed plugin bridge: a plugin runs in a worker and every privileged call is checked against the approved capabilities.
+1. ~~**EXT-01 Phase 2b**~~ ✅ - the **sandboxed plugin host** ✅. A plugin is a
+   package that ships a `nova.plugin.json` ✅ (an entry, an API version and the
+   capabilities it asks for ✅); its code runs in a **worker** ✅, so it never
+   touches the page, the DOM or the project's files directly ✅. Everything
+   privileged goes through the host ✅, and the host checks the **capability**
+   for every single call ✅ - `fs:<path>` ✅ and `network:<host>` ✅,
+   the same strings the permission store already uses ✅. A call that was not
+   approved is refused ✅ and reported as `NOVA-EXT-8002` ✅. The read stays
+   inside the project ✅ whatever the grant says ✅. `nova plugins list` ✅
+   shows what each plugin declares and what the project has approved ✅.
+   **Left:** a plugin does not contribute to the page yet ✅ - it runs, and it is
+   sandboxed ✅, but the page does not call it ✅.
 2. **SEC-04 Phase B** - the preview in its own webview, with the capability token that a compromised renderer cannot read.
 3. **Runtime env config** - the same artifact promoted from staging to production without a rebuild.
 4. **A 401 handler** - a session that expires mid-session sends the user to the login and preserves the intended URL.

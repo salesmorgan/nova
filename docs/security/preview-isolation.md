@@ -81,7 +81,7 @@ path containment on every filesystem operation.
 |---|---|---|
 | **Process isolation** | A sandboxed frame is still the same OS process as the page. A sandbox escape (or any bug in the browser) reaches the filesystem. True isolation needs the preview in a separate process. | `GAP-PKG-01` (the OS webview) |
 | **The preview may still read the Studio's DOM** | Both share one origin, and the Studio has to be able to read the preview's DOM. The reverse direction therefore cannot be closed in a browser tab. | `GAP-PKG-01` (separate webviews) |
-| **Plugins** | Plugin code does not exist yet; when it does, it runs under the same rules as any other previewed code. | `GAP-EXT-01` |
+| **Plugins** | A plugin's code runs in a **worker** 🟢, not in the page and not in the Studio's process 🟢; every privileged call it makes goes through the host 🟢, and the host checks the capability against the project's `nova.toml` before it does anything 🟢. A call that was not approved is refused 🟢 and reported as `NOVA-EXT-8002` 🟢. The permission store is the only source of truth 🟢 - a grant with a reason and an expiry 🟢. | `GAP-EXT-01` |
 | **A local malicious process** | It can talk to the loopback server directly. That is outside Nova's trust boundary (it is the user's own machine). | - |
 
 ## Consequence for the roadmap

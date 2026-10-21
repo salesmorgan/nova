@@ -55,6 +55,7 @@ import { generateImageLadder, generateImagePlaceholder, generateVideoRenditions,
 import { findNovaIcon, novaIconNames } from "./icons.js";
 import { novaFontCatalog } from "./font-catalog.js";
 import { downloadFontFile, addFontToManifest } from "./font-download.js";
+import { PluginHost, type CapabilityResolver } from "./plugin-host.js";
 import { createMediaEngine } from "@nova/media";
 import type { MediaEngine, MediaEngineStats } from "@nova/media";
 import { PipelineScheduler } from "./pipeline.scheduler.js";
@@ -3746,6 +3747,7 @@ ${customCssBlock}${responsiveCssBlock}${motionCssBlock}
   }
 }
 
+export * from "./plugin-host.js";
 export { novaIconNames } from "./icons.js";
 export { novaFontCatalog, findNovaFontFamily, googleFontsCssUrl, NOVA_FONT_CATALOG } from "./font-catalog.js";
 export { downloadFontFile, addFontToManifest, fontSlug } from "./font-download.js";
@@ -11157,6 +11159,8 @@ export class DevServer {
    * ever touches the network.
    */
   public fontFetchImpl?: typeof fetch;
+  /** The sandboxed plugin host (EXT-01 Phase 2b). */
+  private pluginHost?: PluginHost;
 
   private getLastGoodHtml(routeKey: string): string | undefined {
     return this.lastGoodHtmlByRoute.get(routeKey);
@@ -11468,7 +11472,15 @@ export class DevServer {
     entryOrProject: string,
     port = 3000,
     host = "127.0.0.1",
-    options: { allowExternal?: boolean; allowedHosts?: string[] } = {}
+    options: {
+      allowExternal?: boolean;
+      allowedHosts?: string[];
+      /**
+       * "Is this capability granted to this package?" The permission store
+       * answers it; the plugin host asks it before every privileged call.
+       */
+      resolveCapability?: CapabilityResolver;
+    } = {}
   ): Promise<number> {
     const isLoopback = host === "127.0.0.1" || host === "localhost" || host === "::1";
     if (!isLoopback && !options.allowExternal) {
@@ -11513,6 +11525,12 @@ export class DevServer {
 
     if (projectDir && fs.existsSync(path.join(projectDir, "nova.project.json"))) {
       this.projectDir = projectDir;
+    // The plugin host: every privileged call a plugin makes is checked
+    // against the capabilities the project approved.
+    this.pluginHost = new PluginHost({
+      projectDir,
+      resolveCapability: options.resolveCapability ?? (() => false),
+    });
 
       // Reconcile any writes interrupted by a previous crash before reading anything.
       try {
@@ -13068,6 +13086,74 @@ export class DevServer {
           } catch (err: any) {
             res.writeHead(400, { "Content-Type": "application/json; charset=utf-8", ...API_CORS_HEADERS });
             res.end(JSON.stringify({ success: false, error: err?.message || String(err) }));
+          }
+          return;
+        }
+
+        // Studio API: the plugins the project has, with what they declare.
+        if (parsedUrl === "/__nova_api/plugins" && req.method === "GET") {
+          const names = Object.keys(this.manifest?.packages || {});
+          const plugins = this.pluginHost
+            ? this.pluginHost.discover(names).map((plugin) => ({
+                name: plugin.name,
+                declared: plugin.declared,
+                apiVersion: plugin.apiVersion,
+              }))
+            : [];
+          res.writeHead(200, { "Content-Type": "application/json; charset=utf-8", ...API_CORS_HEADERS });
+          res.end(JSON.stringify({ success: true, plugins }));
+          return;
+        }
+
+        // Studio API: call an operation a plugin exports. The plugin runs in
+        // a worker; everything it asks the host for is checked against the
+        // approved capabilities.
+        if (parsedUrl === "/__nova_api/plugin/call" && req.method === "POST") {
+          let pluginBody: any = undefined;
+          try {
+            pluginBody = (await readJsonBody(req)) as any;
+            const body = pluginBody;
+            if (!body || typeof body.package !== "string" || body.package.length === 0) {
+              res.writeHead(400, { "Content-Type": "application/json; charset=utf-8", ...API_CORS_HEADERS });
+              res.end(JSON.stringify({ success: false, error: "package is required" }));
+              return;
+            }
+            if (!this.pluginHost) {
+              res.writeHead(400, { "Content-Type": "application/json; charset=utf-8", ...API_CORS_HEADERS });
+              res.end(JSON.stringify({ success: false, error: "The plugin host is not available." }));
+              return;
+            }
+            const names = Object.keys(this.manifest?.packages || {});
+            const plugin = this.pluginHost.discover(names).find((p) => p.name === body.package);
+            if (!plugin) {
+              res.writeHead(404, { "Content-Type": "application/json; charset=utf-8", ...API_CORS_HEADERS });
+              res.end(JSON.stringify({ success: false, error: `The plugin '${body.package}' is not installed.` }));
+              return;
+            }
+            const value = await this.pluginHost.call(
+              plugin,
+              String(body.operation || ""),
+              body.args || {}
+            );
+            res.writeHead(200, { "Content-Type": "application/json; charset=utf-8", ...API_CORS_HEADERS });
+            res.end(
+              JSON.stringify({
+                success: true,
+                value,
+                diagnostics: this.pluginHost.getDiagnostics(),
+              })
+            );
+          } catch (err: any) {
+            const denied = err?.code === "NOVA-EXT-8002";
+            res.writeHead(denied ? 403 : 400, { "Content-Type": "application/json; charset=utf-8", ...API_CORS_HEADERS });
+            res.end(
+              JSON.stringify({
+                success: false,
+                error: err?.message || String(err),
+                denied,
+                diagnostics: this.pluginHost ? this.pluginHost.getDiagnostics() : [],
+              })
+            );
           }
           return;
         }

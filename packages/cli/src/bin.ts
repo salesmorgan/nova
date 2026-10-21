@@ -7,6 +7,7 @@
 import * as path from "node:path";
 import { fontsListResult, fontAddResult } from "./fonts.js";
 import { a11yProjectResult } from "./a11y.js";
+import { pluginsListResult } from "./plugins.js";
 import {
   initProject,
   initProjectResult,
@@ -65,6 +66,8 @@ Commands:
                     (list, add <family> [--weight 400])
   a11y              Audit the project for accessibility problems
                     (--json, --strict)
+  plugins           List the plugins, what they declare and what was approved
+                    (list)
   deploy            Publish the project (see Deploy options)
   lsp               Start the Nova language server on stdio (JSON-RPC for editors)
   build             Compile .nv component into HTML/CSS (--minify, --optimize-assets)
@@ -802,6 +805,19 @@ switch (command) {
       break;
     }
     process.stderr.write(`Error: Unknown 'nova fonts' subcommand '${sub}'. Use list or add.\n`);
+    process.exit(2);
+    break;
+  }
+  case "plugins": {
+    // `nova plugins list` - the plugins, what they declare and what was approved.
+    const sub = args[1];
+    if (sub === "list" || sub === undefined) {
+      const result = pluginsListResult(process.cwd(), { json: args.includes("--json") });
+      process.stdout.write(result.output.endsWith("\n") ? result.output : `${result.output}\n`);
+      if (!result.ok) process.exit(result.exitCode);
+      break;
+    }
+    process.stderr.write(`Error: Unknown 'nova plugins' subcommand '${sub}'. Use list.\n`);
     process.exit(2);
     break;
   }

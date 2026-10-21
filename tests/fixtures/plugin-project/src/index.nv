@@ -1,0 +1,1 @@
+component App { render { view { text(content: "The plugin project") } } }

@@ -1,0 +1,9 @@
+{
+  "name": "PluginProject",
+  "version": "0.1.0",
+  "schemaVersion": 1,
+  "entry": "src/index.nv",
+  "packages": {
+    "@nova/test-plugin": "^1.0.0"
+  }
+}

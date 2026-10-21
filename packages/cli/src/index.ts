@@ -2135,7 +2135,13 @@ export async function devProject(projectDir: string, port = 3000): Promise<DevSe
   }
 
   const server = new DevServer();
-  const actualPort = await server.start(projectDir, port);
+  // The plugin host asks the permission store whether a capability was
+  // approved, before every privileged call a plugin makes.
+  const permissions = loadPermissions(projectDir);
+  const actualPort = await server.start(projectDir, port, "127.0.0.1", {
+    resolveCapability: (packageName: string, capability: string) =>
+      isGranted(permissions, packageName, capability),
+  });
 
   const recovery = server.getRecoveryReport();
   if (recovery.recovered.length > 0 || recovery.failed.length > 0) {
@@ -3108,3 +3114,4 @@ export * from "./packages.js";
 export * from "./permissions.js";
 export * from "./fonts.js";
 export * from "./a11y.js";
+export * from "./plugins.js";
