@@ -343,6 +343,12 @@ Rules (non-negotiable):
   response lands in the state named by its `result` attribute.
 - **Plugs in:** the project's own API — the database, the sessions and the
   secrets stay in the backend; Nova only ever talks to the API.
+- **The full landscape:** what a modern frontend stack does, what Nova has
+  and what is still missing, is in
+  [`docs/FRONTEND_ROADMAP.md`](./FRONTEND_ROADMAP.md) (rendering, data,
+  auth, design systems, media, motion, 3D) and
+  [`docs/FRONTEND_FUTURE_UPDATES.md`](./FRONTEND_FUTURE_UPDATES.md) (the
+  tooling and operations layer, and the AI/MCP layer).
 - **Phase 1 (done):** the content security policy is **configurable per
   project** (`settings.csp.connectSrc`/`imgSrc`/`mediaSrc`/`fontSrc`) — the
   default stays strict, and only the declared origins are added. Without it a

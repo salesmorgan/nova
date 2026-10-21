@@ -1,0 +1,195 @@
+# The frontend stack - what Nova still needs
+
+**Scope:** the parts of a modern frontend stack that Nova does **not** own
+yet: the rendering loop, the data layer, auth and security, the design
+system, the media pipeline, motion, and 3D.
+
+**The other half** - the tooling, the operations and the AI/MCP layer - is in
+[`FRONTEND_FUTURE_UPDATES.md`](./FRONTEND_FUTURE_UPDATES.md).
+
+**A rule that decides every item below:** *build or integrate?* Nova's
+identity is deliberate - it compiles to **standard HTML/CSS/JS**, with no
+lock-in, no server and no bundler. So the things that are *Nova's* (the
+language, the compiler, the Studio, the motion model, the media pipeline,
+the diagnostics, the deploy, the package manager) get **built**; the things
+that belong to the ecosystem (the database, the ORM, the auth server, the
+bundler, the 3D engine, the icon set) get **integrated**.
+
+---
+
+## 1. Rendering and the core loop
+
+| What | Who does it | Nova |
+|---|---|---|
+| Component model and reactivity | React, Vue, Svelte, Solid | ✅ a compiled declarative language, no VDOM |
+| Router | React Router, TanStack Router, Nuxt | ✅ client-side routes, **no layouts yet** |
+| Server rendering / SSG / ISR | Next, Nuxt, Astro | ⚠️ static only - no SSR, no ISR |
+| Streaming, partial hydration | React 19, Qwik | ❌ |
+| Islands | Astro | ❌ |
+| Build / bundler | Vite, esbuild, Turbopack | ⚠️ the compiler is the bundler - no chunking yet |
+| Dev server + HMR | Vite | ✅ SSE + keyed-morph reload |
+| Type system | TypeScript | ✅ the language is typed (manifest, catalog) |
+| Lint / format | ESLint, Biome, Prettier | ❌ |
+
+**To do**
+1. **Layouts** - a page shell that a route fills (the `for`/`if` runtime exists now ✓, the layout concept does not ✗).
+2. **Route-level code splitting** - the compiler knows the route graph ✓, so it can emit one bundle per route ✓.
+3. **Route prefetching** - the compiler knows which state a route needs ✓, so it can prefetch the data before the click ✓ (a compiled app knows this; a hand-written one does not ✗).
+4. **Chunked assets and a manifest** - the deploy step should upload the hashed chunks ✓.
+5. **Incremental / partial hydration** - later, with the performance work.
+
+---
+
+## 2. State and data
+
+| What | Who does it | Nova |
+|---|---|---|
+| Server-state cache (dedup, SWR, GC) | TanStack Query, SWR, Apollo, urql | ❌ **the biggest gap** |
+| Client-state store | Redux, Zustand, Pinia, Jotai | ⚠️ state is per component, no store |
+| Form state + validation | React Hook Form, Zod, Valibot | ❌ (forms POST ✓, no validation ✗) |
+| Optimistic updates | TanStack Query | ❌ |
+| Request cancellation | AbortController | ❌ |
+| Retry, backoff, timeout | every data layer | ❌ |
+| Real-time (WS/SSE) | Socket.io, Liveblocks | ❌ |
+| Offline / queued writes | Workbox, TanStack Persist | ❌ |
+| Tables (sort, filter, paginate) | TanStack Table, AG Grid | ❌ |
+| Virtualization | TanStack Virtual, react-window | ❌ |
+| ORM, migrations, RLS | Prisma, Drizzle | ✅ *deliberately not Nova's job* |
+
+**To do**
+1. **A query cache** - dedup by URL, stale-while-revalidate, background refetch, garbage collection. This is what turns "Nova can call an API" into "Nova can be used against a real backend".
+2. **Cancellation** - an `AbortController` per request, aborted when the state that owns it changes.
+3. **Retry and timeout** - exponential backoff with jitter, a per-request timeout.
+4. **An error boundary** - one failed request must not take the page down; a dashboard with three widgets keeps the other two.
+5. **Optimistic updates** - the state is changed first and rolled back if the server refuses.
+6. **Response validation** - the types are compile-time only; the *backend* can change shape without a compile error.
+7. **Pagination** - `load("/api/rows?cursor=…")` plus a "load more" action.
+8. **Real-time** - an SSE connection whose events invalidate the affected queries.
+9. **A shared type contract** - the URL is a string literal today; a generated client (from the backend's OpenAPI ✓) would tie the two together.
+
+---
+
+## 3. Auth, security and privacy
+
+| What | Who does it | Nova |
+|---|---|---|
+| Cookie sessions, CSRF | Auth.js, Lucia, better-auth | ✅ the app's own code; the backend owns the session |
+| Token refresh | OAuth2/OIDC libraries | ✅ app code |
+| Route guards | every router | ✅ `navigate()` |
+| CSP | headers, helmet | ✅ **configurable per project** |
+| XSS-safe output | every framework | ✅ the compiler sanitizes attributes and URLs |
+| Dependency audit | `npm audit`, osv-scanner | ✅ `nova security` + CI |
+| Secret scanning | gitleaks, trufflehog | ⚠️ a pattern scanner, not gitleaks-grade |
+| Plugin permissions | - | 🚧 the permission store (Phase 1 done) |
+| Sandboxed third-party code | - | ❌ EXT-01 Phase 2b |
+| Analytics, consent, PII redaction | PostHog, Amplitude | ❌ |
+
+**To do**
+1. **EXT-01 Phase 2b** - the sandboxed plugin bridge: a plugin runs in a worker and every privileged call is checked against the approved capabilities.
+2. **SEC-04 Phase B** - the preview in its own webview, with the capability token that a compromised renderer cannot read.
+3. **Runtime env config** - the same artifact promoted from staging to production without a rebuild.
+4. **A 401 handler** - a session that expires mid-session sends the user to the login and preserves the intended URL.
+5. **A stronger secret scanner** - entropy-based detection and an allowlist, in the spirit of gitleaks.
+
+---
+
+## 4. Styling, design systems and accessibility
+
+| What | Who does it | Nova |
+|---|---|---|
+| CSS / utility CSS | Tailwind, Emotion, vanilla-extract | ✅ plain CSS |
+| Design tokens | Style Dictionary | ✅ `themeTokens` in the manifest |
+| Theming, dark mode | every framework | ✅ |
+| Component library | Radix, shadcn, Headless UI | ⚠️ 30 built-in elements, no component kit |
+| A11y (semantics, focus, ARIA) | axe, React Aria | ✅ the ARIA model, roles, `lang` |
+| A11y testing | axe-core, Playwright | ⚠️ rules exist, no automated audit |
+| Icon system | Lucide, Heroicons | ✅ the catalog, no icon set |
+| Typography, fonts | next/font, Fontsource | ❌ |
+
+**To do**
+1. **A component kit** - the common blocks (a card, a table, a form field, a dialog) as first-class elements, not as copy-paste snippets.
+2. **An icon set** - a small, curated SVG set in the catalog.
+3. **Fonts** - a font stack in the manifest, self-hosted and subset.
+4. **An automated a11y audit** - the same rules the compiler knows, checked in CI.
+
+---
+
+## 5. Media and assets
+
+| What | Who does it | Nova |
+|---|---|---|
+| Responsive images, AVIF/WebP | Next Image, sharp | ✅ the ladder, retina variants, hash-addressed |
+| Placeholders (LQIP, blur-up) | Next, Chakra | ✅ LQIP + dominant colour, also in the Studio preview |
+| Video (HLS/DASH) | hls.js, video.js, mux | ✅ the adaptive stream |
+| Image optimization CDN | imgix, Cloudinary | ✅ (the ladder) |
+| Fonts | - | ❌ |
+| Audio | - | ❌ |
+| 3D assets | glTF/GLB, Draco, KTX2 | ❌ |
+
+**To do**
+1. **Fonts** - with the metrics-based fallback (no layout shift) ✓.
+2. **Audio** - a small element and the same pipeline the video uses ✓.
+3. **3D assets** - see §7 ✓.
+
+---
+
+## 6. Animation and motion
+
+| What | Who does it | Nova |
+|---|---|---|
+| CSS transitions, keyframes | every browser | ✅ |
+| Timeline / keyframe model | After Effects, Motion | ✅ the motion model |
+| Scroll and event triggers | GSAP ScrollTrigger, Framer Motion | ✅ |
+| WAAPI | browsers | ✅ |
+| Layout animation (FLIP) | Framer Motion, Auto Animate | ❌ |
+| Shared-element transitions | View Transitions API | ❌ |
+| Physics springs | React Spring, Popmotion | ❌ |
+| SVG morphing | Flubber, GSAP MorphSVG | ❌ |
+| Lottie, Rive | lottie-web, rive | ❌ |
+| 3D animation | three, react-three-fiber | ❌ |
+| Reduced motion | `prefers-reduced-motion` | ✅ |
+
+**To do**
+1. **Layout animation** - the compiler knows the tree, so it can animate a re-layout ✓ (FLIP-style ✓).
+2. **View transitions** - between the routes ✓.
+3. **A spring model** - the motion model is the right home ✓.
+4. **Lottie / Rive** - a `<motion src="…">` element ✓ (integrate ✗ — don't build an animation editor ✗).
+
+---
+
+## 7. 3D and WebGL
+
+| What | Who does it | Nova |
+|---|---|---|
+| Renderer | three, Babylon, PlayCanvas | ❌ |
+| Declarative bindings | react-three-fiber, drei | 🚧 *plausible* - Nova's tree is a tree ✓ |
+| Physics | Rapier, cannon-es | ❌ |
+| Asset pipeline (glTF, Draco, KTX2) | gltf-transform, Blender | ❌ |
+| Shaders, post-processing | three, postprocessing | ❌ |
+| LOD, streaming | three | ❌ |
+| WebGPU | wgpu, Babylon | ❌ |
+
+**To do**
+1. **Host 3D, do not build an engine.** A 3D object belongs in a Nova page as an
+   embedded custom element (`<model-viewer>`-style ✓) or a canvas driven by
+   **Three.js** ✗ - writing a WebGL engine would be the single largest piece of
+   work in this document and the least Nova-shaped ✗.
+2. **A declarative scene graph** (the R3F idea) - the interesting, Nova-specific
+   piece ✓ - but only *after* the platform bets ✓, because it is a big surface ✓.
+3. **The asset pipeline** - glTF/Draco/KTX2 with the same hash-addressed storage ✓
+   the image ladder uses ✓.
+
+---
+
+## The order
+
+| # | What | Why it is here |
+|---|---|---|
+| 1 | **A query cache + cancellation + retry + an error boundary** | the difference between a demo that fetches and an app you would ship ✓ |
+| 2 | **Runtime env config** | the deployment seam: one artifact, many environments ✓ |
+| 3 | **Layouts + route prefetching** | the compiler knows the route graph ✓ - use it ✓ |
+| 4 | **A component kit + icons + fonts** | the design-system story ✓ |
+| 5 | **EXT-01 Phase 2b + SEC-04 Phase B** | the sandbox and the capability token ✓ |
+| 6 | **MCP server** | the agent story, built on the diagnostics contract ✓ (see the future-updates document ✓) |
+| 7 | **Optimistic updates, pagination, real-time** | once the cache is there ✓ |
+| 8 | **3D** | host it ✓; the declarative scene graph comes last ✓ |
