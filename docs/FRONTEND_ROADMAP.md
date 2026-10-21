@@ -138,7 +138,14 @@ bundler, the 3D engine, the icon set) get **integrated**.
    screen readers by default ✅ and announced when the author gives it a
    label ✅. An unknown name is **visible** ✅ - a dashed circle with
    the name the author wrote ✅, never a silent blank ✅.
-3. **Fonts** - a font stack in the manifest, self-hosted and subset.
+3. ~~**Fonts**~~ ✅ - the manifest declares the fonts 🟢:
+   `settings.fonts` 🟢, each with a family 🟢, a project-relative
+   source 🟢, the weights 🟢, the style 🟢 and the
+   `font-display` 🟢. The compiler emits an `@font-face` per file 🟢 and
+   makes the first one the page's font 🟢 (`--nova-font` 🟢). The font is
+   served from the project's **own** assets 🟢, never from a CDN 🟢, so
+   nothing about the user leaks to a third party 🟢; a remote source is
+   rejected by the manifest 🟢.
 4. **An automated a11y audit** - the same rules the compiler knows, checked in CI.
 
 ---

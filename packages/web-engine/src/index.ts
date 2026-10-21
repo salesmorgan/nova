@@ -32,6 +32,7 @@ import {
   ElementNode,
   NovaProjectManifest,
   NovaThemeTokens,
+  NovaFontSpec,
   NovaThemeAnimationConfig,
   ProjectGraph,
   validateProjectManifest,
@@ -95,6 +96,8 @@ export interface CompileOptions {
   props?: Record<string, string | number | boolean>;
   theme?: "dark" | "light" | string;
   themeTokens?: NovaThemeTokens;
+  /** The self-hosted fonts: an @font-face per file, the first one is the page's font. */
+  fonts?: NovaFontSpec[];
   customCss?: string;
   port?: number;
   componentResolver?: ComponentResolver;
@@ -2573,6 +2576,40 @@ export class WebCompiler {
     const borderRadius = sanitizeThemeValue(tokens.borderRadius, "12px");
     const btnText = isLightTheme ? "#ffffff" : "#0f172a";
 
+    // The self-hosted fonts. An @font-face per file, and the page's stack.
+    // A font is served from the project's own assets, never from a remote
+    // host, and the family and the path are both restricted to safe
+    // characters, so neither can break out of the CSS.
+    const fontFaces = Array.isArray(options.fonts) ? options.fonts : [];
+    let fontFaceCss = "";
+    const fontFamilies: string[] = [];
+    for (const font of fontFaces) {
+      if (!font || typeof font.family !== "string" || typeof font.source !== "string") continue;
+      const family = font.family.trim();
+      const source = font.source.trim().replace(/^\/+/, "");
+      if (!family || !source) continue;
+      if (!/^[A-Za-z0-9 _-]+$/.test(family)) continue;
+      if (!/^[A-Za-z0-9._\/-]+$/.test(source)) continue;
+      const display =
+        font.display && ["auto", "block", "swap", "fallback", "optional"].includes(font.display)
+          ? font.display
+          : "swap";
+      const weights =
+        Array.isArray(font.weights) && font.weights.length > 0
+          ? font.weights.filter((value: unknown) => typeof value === "number" && value >= 1 && value <= 1000)
+          : [];
+      const weightDecl = weights.length > 0 ? ` font-weight: ${weights.join(", ")};` : "";
+      const styleDecl = font.style === "italic" ? " font-style: italic;" : "";
+      const lower = source.toLowerCase();
+      const format = lower.endsWith(".woff2") ? "woff2" : lower.endsWith(".woff") ? "woff" : "truetype";
+      fontFaceCss +=
+        `    @font-face { font-family: "${family}"; src: url("/${source}") format("${format}");` +
+        `${weightDecl}${styleDecl} font-display: ${display}; }\n`;
+      fontFamilies.push(`"${family}"`);
+    }
+    const fallbackStack = '-apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif';
+    const fontStack = fontFamilies.length > 0 ? fontFamilies.join(", ") + ", " + fallbackStack : fallbackStack;
+
     // Animated Liquid / Fluid Background CSS Rules
     let animationCss = "";
     const animConfig = tokens.animation;
@@ -2672,18 +2709,19 @@ export class WebCompiler {
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>${title}</title>
   <style>
-    :root {
+    ${fontFaceCss}    :root {
       --nova-primary: ${primaryColor};
       --nova-secondary: ${secondaryColor};
       --nova-accent: ${accentColor};
       --nova-bg: ${bgBody};
       --nova-text: ${textBody};
       --nova-radius: ${borderRadius};
+      --nova-font: ${fontStack};
     }
 
     /* Default Nova Engine Canvas CSS */
     * { box-sizing: border-box; margin: 0; padding: 0; }
-    body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; background: ${bgBody}; color: ${textBody}; padding: 2rem; min-height: 100vh; }
+    body { font-family: var(--nova-font, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif); background: ${bgBody}; color: ${textBody}; padding: 2rem; min-height: 100vh; }
     .app-container { max-width: 800px; margin: 0 auto; background: ${bgContainer}; ${borderContainer} border-radius: var(--nova-radius); padding: 2rem; box-shadow: 0 4px 6px -1px rgb(0 0 0 / 0.1); backdrop-filter: blur(12px); }
     .hero-title { font-size: 2rem; font-weight: bold; margin-bottom: 1rem; color: ${primaryColor}; }
     .primary-btn { background: ${primaryColor}; color: ${btnText}; border: none; padding: 0.75rem 1.5rem; border-radius: var(--nova-radius); font-weight: 600; cursor: pointer; transition: background 0.2s, transform 0.15s; }
@@ -3610,6 +3648,8 @@ export interface PipelineOptions {
   enableReactivity?: boolean;
   theme?: "dark" | "light" | string;
   themeTokens?: NovaThemeTokens;
+  /** The self-hosted fonts: an @font-face per file, the first one is the page's font. */
+  fonts?: NovaFontSpec[];
   customCss?: string;
   port?: number;
   projectRevision?: number;
@@ -4347,6 +4387,7 @@ export class ProjectPipeline {
     const compiler = new WebCompiler();
     const effectiveTheme = options.theme || manifest.settings?.theme || "dark";
     const effectiveTokens = options.themeTokens || manifest.settings?.themeTokens;
+    const effectiveFonts = options.fonts || manifest.settings?.fonts;
     // A route can name a layout component: the route's content goes into the
     // layout's default slot, so the chrome is written once.
     let treeToRender = entryRoot;
@@ -4367,6 +4408,7 @@ export class ProjectPipeline {
       loads: entryLoads,
       theme: effectiveTheme,
       themeTokens: effectiveTokens,
+      fonts: effectiveFonts,
       customCss: options.customCss,
       port: options.port,
       componentResolver: (name) => graph.getComponent(name)?.root,
@@ -4709,6 +4751,7 @@ export class ProjectPipeline {
     const compiler = new WebCompiler();
     const effectiveTheme = options.theme || manifest.settings?.theme || "dark";
     const effectiveTokens = options.themeTokens || manifest.settings?.themeTokens;
+    const effectiveFonts = options.fonts || manifest.settings?.fonts;
     // A route can name a layout component: the route's content goes into the
     // layout's default slot, so the chrome is written once.
     let treeToRender = entryRoot;
@@ -4731,6 +4774,7 @@ export class ProjectPipeline {
       loads: entryLoads,
       theme: effectiveTheme,
       themeTokens: effectiveTokens,
+      fonts: effectiveFonts,
       customCss: options.customCss,
       port: options.port,
       componentResolver: (name) => graph.getComponent(name)?.root,

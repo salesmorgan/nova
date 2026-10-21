@@ -26,6 +26,24 @@ export interface NovaThemeTokens {
   animation?: NovaThemeAnimationConfig;
 }
 
+/**
+ * A self-hosted font file. Nova does not fetch fonts from a CDN: the file
+ * lives in the project's assets, so the page asks for it from its own origin
+ * and nothing about the user leaks to a third party.
+ */
+export interface NovaFontSpec {
+  /** The family name, as it is used in the CSS. */
+  family: string;
+  /** The project-relative path of the font file (a woff2). */
+  source: string;
+  /** The weights the file covers. A variable font covers them all. */
+  weights?: number[];
+  /** The style the file covers. */
+  style?: "normal" | "italic";
+  /** The font-display strategy. Defaults to "swap". */
+  display?: "auto" | "block" | "swap" | "fallback" | "optional";
+}
+
 export interface NovaProjectManifest {
   name: string;
   version: string;
@@ -48,6 +66,11 @@ export interface NovaProjectManifest {
   settings?: {
     theme?: string;
     themeTokens?: NovaThemeTokens;
+    /**
+     * The self-hosted fonts. The first one is the page's font; the rest are
+     * available to the CSS.
+     */
+    fonts?: NovaFontSpec[];
     targetBrowsers?: string[];
     mediaOptimization?: boolean;
     /**
@@ -345,8 +368,81 @@ export function validateProjectManifest(
         }
       }
 
+      // The self-hosted fonts.
+      if (s.fonts !== undefined) {
+        if (!Array.isArray(s.fonts)) {
+          diagnostics.push({
+            id: "diag-manifest-fonts",
+            code: DiagnosticCodes.PROJ_INVALID_CONFIG,
+            severity: "error",
+            impact: "blocking",
+            recovery: "needs-user-action",
+            origin: "nova-project-model",
+            title: "Invalid fonts",
+            message: "Setting 'fonts' must be an array of font declarations.",
+            fingerprint: `fp:${DiagnosticCodes.PROJ_INVALID_CONFIG}:${manifestUri}:settings:fonts`,
+            projectRevision,
+            primary: { uri: manifestUri, start: 0, end: 0 },
+          });
+        } else {
+          s.fonts.forEach((font: any, index: number) => {
+            if (!font || typeof font !== "object" || Array.isArray(font)) {
+              diagnostics.push({
+                id: `diag-manifest-font-${index}`,
+                code: DiagnosticCodes.PROJ_INVALID_CONFIG,
+                severity: "error",
+                impact: "blocking",
+                recovery: "needs-user-action",
+                origin: "nova-project-model",
+                title: "Invalid font",
+                message: `Font ${index} must be an object with a 'family' and a 'source'.`,
+                fingerprint: `fp:${DiagnosticCodes.PROJ_INVALID_CONFIG}:${manifestUri}:settings:fonts:${index}`,
+                projectRevision,
+                primary: { uri: manifestUri, start: 0, end: 0 },
+              });
+              return;
+            }
+            const family = typeof font.family === "string" ? font.family.trim() : "";
+            const source = typeof font.source === "string" ? font.source.trim() : "";
+            if (!family || !source) {
+              diagnostics.push({
+                id: `diag-manifest-font-${index}`,
+                code: DiagnosticCodes.PROJ_INVALID_CONFIG,
+                severity: "error",
+                impact: "blocking",
+                recovery: "needs-user-action",
+                origin: "nova-project-model",
+                title: "Invalid font",
+                message: `Font ${index} needs a 'family' and a 'source'.`,
+                fingerprint: `fp:${DiagnosticCodes.PROJ_INVALID_CONFIG}:${manifestUri}:settings:fonts:${index}`,
+                projectRevision,
+                primary: { uri: manifestUri, start: 0, end: 0 },
+              });
+              return;
+            }
+            // The source must be a project-relative path: a font is served
+            // from the project's own assets, never from a remote host.
+            if (/^[a-z][a-z0-9+.-]*:/i.test(source) || source.startsWith("//")) {
+              diagnostics.push({
+                id: `diag-manifest-font-${index}`,
+                code: DiagnosticCodes.PROJ_INVALID_CONFIG,
+                severity: "error",
+                impact: "blocking",
+                recovery: "needs-user-action",
+                origin: "nova-project-model",
+                title: "Invalid font source",
+                message: `Font ${index} must be a project-relative path, not a URL.`,
+                fingerprint: `fp:${DiagnosticCodes.PROJ_INVALID_CONFIG}:${manifestUri}:settings:fonts:${index}`,
+                projectRevision,
+                primary: { uri: manifestUri, start: 0, end: 0 },
+              });
+            }
+          });
+        }
+      }
+
       // Warn on unknown fields inside settings
-      const knownSettings = new Set(["theme", "themeTokens", "targetBrowsers", "mediaOptimization"]);
+      const knownSettings = new Set(["theme", "themeTokens", "targetBrowsers", "mediaOptimization", "fonts"]);
       for (const k of Object.keys(s)) {
         if (!knownSettings.has(k)) {
           diagnostics.push({
