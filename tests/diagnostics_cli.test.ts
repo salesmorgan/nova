@@ -119,7 +119,7 @@ describe("Nova diagnostic catalog", () => {
 
   it("filters the catalog by area", () => {
     expect(listDiagnosticCodes().length).toBe(DIAGNOSTIC_CATALOG.length);
-    expect(listDiagnosticCodes("lang").length).toBe(10);
+    expect(listDiagnosticCodes("lang").length).toBe(11);
     expect(listDiagnosticCodes("SYS").length).toBe(3);
     expect(listDiagnosticCodes("UNKNOWN").length).toBe(0);
   });

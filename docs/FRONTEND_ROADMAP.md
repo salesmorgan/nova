@@ -173,7 +173,13 @@ bundler, the 3D engine, the icon set) get **integrated**.
    served from the project's **own** assets 🟢, never from a CDN 🟢, so
    nothing about the user leaks to a third party 🟢; a remote source is
    rejected by the manifest 🟢.
-4. **An automated a11y audit** - the same rules the compiler knows, checked in CI.
+4. ~~**An automated a11y audit**~~ ✅ - `nova a11y` ✅ audits the project
+   over the **element trees** ✅, so the rules are exact ✅ and no HTML parser
+   is needed ✅. It catches what a compiler cannot see on its own ✅: an
+   image without an alternative ✅, a heading that skips a level ✅, a
+   control with no name ✅, a button or a link with no name ✅, a
+   duplicate id ✅, a positive tabindex ✅, a table with no header row
+   ✅, and a page with no `h1` or no `main` ✅. The CI runs it ✅.
 
 ---
 

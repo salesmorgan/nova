@@ -65,7 +65,10 @@ jobs:
         # after a forced collection, otherwise the number is just noise.
         run: pnpm benchmark
 
-      - name: Security scan (secrets and dependencies)
+      - name: Accessibility audit
+      run: node packages/cli/dist/bin.js a11y tests/fixtures/a11y-clean
+
+    - name: Security scan (secrets and dependencies)
         # Exits 1 when a finding is reported. An accepted finding needs a
         # documented reason in nova.toml (see the policy document).
         run: node packages/cli/dist/bin.js security

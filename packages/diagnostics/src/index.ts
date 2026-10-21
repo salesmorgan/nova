@@ -123,6 +123,7 @@ export const DiagnosticCodes = {
   LANG_DEPRECATED_FEATURE: "NOVA-LANG-2004",
   LANG_INVALID_ARIA_VALUE: "NOVA-LANG-2005",
   LANG_MISSING_ACCESSIBLE_NAME: "NOVA-LANG-2006",
+  LANG_A11Y_ISSUE: "NOVA-LANG-2007",
 
   // Motion & animation (1xxx)
   MOT_INVALID_KEYFRAME: "NOVA-MOT-1001",
@@ -433,6 +434,18 @@ export const DIAGNOSTIC_CATALOG: readonly DiagnosticCodeInfo[] = Object.freeze([
       "An interactive or image element has no programmatically determinable accessible name for assistive technology.",
     remedy:
       "Provide a 'label', 'content', 'title' or 'aria_label' (images require an 'alt' attribute, which may be empty for decorative images).",
+    recovery: "continue",
+  },
+  {
+    code: DiagnosticCodes.LANG_A11Y_ISSUE,
+    area: "LANG",
+    areaName: "Types, names and semantics",
+    defaultSeverity: "error",
+    title: "Accessibility problem",
+    summary:
+      "The accessibility audit found a problem the compiler cannot see on its own: an image without an alternative, a heading that skips a level, a control with no name, a duplicate id, or a page with no h1 and no main landmark.",
+    remedy:
+      "Run 'nova a11y' for the full list. Give the element a name, keep the heading levels in order, and give every page exactly one h1 and a main landmark.",
     recovery: "continue",
   },
 

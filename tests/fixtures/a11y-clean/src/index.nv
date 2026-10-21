@@ -1,0 +1,16 @@
+component App {
+  render {
+    main {
+      heading(level: 1, content: "The dashboard")
+      section {
+        text(content: "Everything here is labelled.")
+        image(src: "assets/chart.png", alt: "The revenue chart")
+        field(label: "Email", for: "email") {
+          input(name: "email", type: "email", id: "email")
+        }
+        button(onClick: "save", content: "Save")
+        link(href: "/reports", content: "The reports")
+      }
+    }
+  }
+}

@@ -4,7 +4,9 @@
  * Nova CLI Entry Point
  */
 
+import * as path from "node:path";
 import { fontsListResult, fontAddResult } from "./fonts.js";
+import { a11yProjectResult } from "./a11y.js";
 import {
   initProject,
   initProjectResult,
@@ -61,6 +63,8 @@ Commands:
                     (list, remove, permissions)
   fonts             List the font catalog, or self-host a family
                     (list, add <family> [--weight 400])
+  a11y              Audit the project for accessibility problems
+                    (--json, --strict)
   deploy            Publish the project (see Deploy options)
   lsp               Start the Nova language server on stdio (JSON-RPC for editors)
   build             Compile .nv component into HTML/CSS (--minify, --optimize-assets)
@@ -799,6 +803,18 @@ switch (command) {
     }
     process.stderr.write(`Error: Unknown 'nova fonts' subcommand '${sub}'. Use list or add.\n`);
     process.exit(2);
+    break;
+  }
+  case "a11y": {
+    // `nova a11y` - the accessibility audit, over the project's element trees.
+    const target = args.find((arg) => !arg.startsWith("-") && arg !== "a11y");
+    const result = a11yProjectResult(target ? path.resolve(process.cwd(), target) : process.cwd(), {
+      json: args.includes("--json"),
+      strict: args.includes("--strict"),
+    });
+    const stream = result.ok ? process.stdout : process.stderr;
+    stream.write(result.output.endsWith("\n") ? result.output : `${result.output}\n`);
+    if (!result.ok) process.exit(result.exitCode);
     break;
   }
   case "build": {

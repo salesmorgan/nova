@@ -1,0 +1,12 @@
+component App {
+  render {
+    view {
+      heading(level: 3, content: "Skipped a level")
+      image(src: "assets/chart.png")
+      button(onClick: "save")
+      input(name: "email", type: "email")
+      text(content: "The same id twice", id: "dup")
+      text(content: "The same id twice", id: "dup")
+    }
+  }
+}

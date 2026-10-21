@@ -1,0 +1,6 @@
+{
+  "name": "A11yClean",
+  "version": "0.1.0",
+  "schemaVersion": 1,
+  "entry": "src/index.nv"
+}

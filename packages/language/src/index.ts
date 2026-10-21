@@ -8,6 +8,8 @@ import { CancellationToken } from "@nova/core";
 import { CodeAction, Diagnostic, DiagnosticCodes } from "@nova/diagnostics";
 import { ElementNode } from "@nova/project-model";
 
+export * from "./a11y.js";
+
 export type TokenType =
   | "KEYWORD"
   | "IDENTIFIER"
