@@ -84,6 +84,11 @@ export const NOVA_ELEMENT_CATALOG: Record<string, NovaElementSpec> = {
   video: { html: "video", void: false },
   audio: { html: "audio", void: false },
   svg: { html: "svg", void: false },
+  // The component kit (GAP-APP-01 / F-06). These carry structure:
+  // the compiler turns them into more than one HTML node.
+  field: { html: "div", void: false },
+  stat: { html: "div", void: false },
+  badge: { html: "span", void: false },
   // Tables
   table: { html: "table", void: false },
   row: { html: "tr", void: false },

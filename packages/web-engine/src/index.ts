@@ -1054,6 +1054,122 @@ function initialStateOf(
   return { state: result, loads };
 }
 
+
+/**
+ * The component kit (F-06). These elements carry structure, so they compile
+ * to more than one HTML node: the author's children become the body.
+ *
+ * They are deliberately *structural* - they carry no behavior, so they need
+ * no runtime JavaScript and they work in the exported page, in the Studio
+ * preview and in the server-rendered output alike.
+ */
+const NOVA_COMPONENT_TAGS = new Set(["card", "field", "stat", "badge"]);
+const NOVA_BADGE_TONES = new Set(["success", "warning", "danger", "info", "neutral"]);
+const NOVA_DELTA_TONES = new Set(["up", "down"]);
+
+/**
+ * Render a component element, or return null when the node is not one.
+ */
+function renderNovaComponent(
+  node: ElementNode,
+  innerHtml: string,
+  scope: Record<string, any> | null,
+  enableStudioBridge: boolean
+): string | null {
+  const tag = String(node.tag || "").toLowerCase();
+  if (!NOVA_COMPONENT_TAGS.has(tag)) return null;
+
+  const raw = (name: string): string => {
+    const value = node.attributes ? (node.attributes as any)[name] : undefined;
+    if (value === undefined || value === null) return "";
+    let text = String(value);
+    const matches = text.match(INTERPOLATION_RE);
+    if (matches && scope) {
+      for (const m of matches) {
+        const varName = m.slice(1, -1);
+        const resolved = resolveValue(varName, scope);
+        if (resolved !== undefined) text = text.split(`{${varName}}`).join(String(resolved));
+      }
+    }
+    return text;
+  };
+
+  const authorClass = raw("class").trim();
+  const classAttr = (base: string): string =>
+    authorClass ? base + " " + escapeHtml(authorClass) : base;
+  const idAttr = (): string => {
+    const id = raw("id").trim();
+    return id ? ' id="' + escapeHtml(id) + '"' : "";
+  };
+  const bridgeAttr = (): string =>
+    enableStudioBridge && node.id ? ' data-nova-id="' + escapeHtml(node.id) + '"' : "";
+
+  if (tag === "badge") {
+    const toneRaw = raw("tone").trim().toLowerCase();
+    const tone = NOVA_BADGE_TONES.has(toneRaw) ? toneRaw : "neutral";
+    const text = raw("text") || raw("label") || raw("content");
+    return (
+      "<span" + idAttr() + bridgeAttr() + ' class="' + classAttr("nova-badge nova-badge--" + tone) +
+      '" data-nova-component="badge">' + escapeHtml(text) + "</span>"
+    );
+  }
+
+  if (tag === "stat") {
+    const label = raw("label");
+    const value = raw("value");
+    const delta = raw("delta");
+    const deltaRaw = raw("deltaTone").trim().toLowerCase();
+    const deltaTone = NOVA_DELTA_TONES.has(deltaRaw) ? deltaRaw : "up";
+    return (
+      "<div" + idAttr() + bridgeAttr() + ' class="' + classAttr("nova-stat") +
+      '" data-nova-component="stat">' +
+      (label ? '<span class="nova-stat-label">' + escapeHtml(label) + "</span>" : "") +
+      (value ? '<span class="nova-stat-value">' + escapeHtml(value) + "</span>" : "") +
+      (delta
+        ? '<span class="nova-stat-delta nova-stat-delta--' + deltaTone + '">' + escapeHtml(delta) + "</span>"
+        : "") +
+      "</div>"
+    );
+  }
+
+  if (tag === "field") {
+    const label = raw("label");
+    const help = raw("help");
+    const error = raw("error");
+    const forId = raw("for").trim();
+    return (
+      "<div" + idAttr() + bridgeAttr() + ' class="' + classAttr("nova-field") +
+      '" data-nova-component="field">' +
+      (label
+        ? '<label class="nova-field-label"' + (forId ? ' for="' + escapeHtml(forId) + '"' : "") + ">" +
+          escapeHtml(label) + "</label>"
+        : "") +
+      '<div class="nova-field-control">' + innerHtml + "</div>" +
+      (help ? '<p class="nova-field-help">' + escapeHtml(help) + "</p>" : "") +
+      (error ? '<p class="nova-field-error" role="alert">' + escapeHtml(error) + "</p>" : "") +
+      "</div>"
+    );
+  }
+
+  // card
+  const title = raw("title");
+  const subtitle = raw("subtitle");
+  const footer = raw("footer");
+  return (
+    "<div" + idAttr() + bridgeAttr() + ' class="' + classAttr("nova-card") +
+    '" data-nova-component="card">' +
+    (title || subtitle
+      ? '<div class="nova-card-header">' +
+        (title ? '<h3 class="nova-card-title">' + escapeHtml(title) + "</h3>" : "") +
+        (subtitle ? '<p class="nova-card-subtitle">' + escapeHtml(subtitle) + "</p>" : "") +
+        "</div>"
+      : "") +
+    '<div class="nova-card-body">' + innerHtml + "</div>" +
+    (footer ? '<div class="nova-card-footer">' + escapeHtml(footer) + "</div>" : "") +
+    "</div>"
+  );
+}
+
 export class WebCompiler {
   private activeFragmentCache: RenderFragmentCache | null = null;
   private activeRenderStats: RenderCacheStats | null = null;
@@ -2534,7 +2650,32 @@ export class WebCompiler {
       transition: none !important;
     }
 ${animationCss}
-${customCssBlock}${responsiveCssBlock}${motionCssBlock}  </style>
+${customCssBlock}${responsiveCssBlock}${motionCssBlock}
+    /* The Nova component kit */
+    .nova-card { background: var(--nova-surface, #ffffff); border: 1px solid var(--nova-border, #e2e8f0); border-radius: calc(var(--nova-radius) * 1.5); padding: 1.25rem; box-shadow: 0 1px 2px rgb(0 0 0 / 0.05); }
+    .nova-card-header { margin-bottom: .75rem; }
+    .nova-card-title { font-size: 1.05rem; font-weight: 650; color: var(--nova-text); }
+    .nova-card-subtitle { font-size: .875rem; color: var(--nova-muted, #64748b); margin-top: .2rem; }
+    .nova-card-body { font-size: .95rem; line-height: 1.55; }
+    .nova-card-footer { margin-top: 1rem; padding-top: .75rem; border-top: 1px solid var(--nova-border, #e2e8f0); font-size: .875rem; }
+    .nova-field { display: flex; flex-direction: column; gap: .35rem; margin-bottom: 1rem; }
+    .nova-field-label { font-size: .8rem; font-weight: 600; color: var(--nova-text); }
+    .nova-field-control input, .nova-field-control select, .nova-field-control textarea { width: 100%; padding: .5rem .65rem; border: 1px solid var(--nova-border, #cbd5e1); border-radius: var(--nova-radius); background: var(--nova-surface, #ffffff); color: var(--nova-text); font: inherit; }
+    .nova-field-control input:focus, .nova-field-control select:focus, .nova-field-control textarea:focus { outline: 2px solid var(--nova-primary); outline-offset: 1px; }
+    .nova-field-help { font-size: .78rem; color: var(--nova-muted, #64748b); }
+    .nova-field-error { font-size: .78rem; color: #dc2626; }
+    .nova-stat { display: flex; flex-direction: column; gap: .25rem; padding: 1rem 1.15rem; border: 1px solid var(--nova-border, #e2e8f0); border-radius: calc(var(--nova-radius) * 1.25); background: var(--nova-surface, #ffffff); }
+    .nova-stat-label { font-size: .72rem; text-transform: uppercase; letter-spacing: .05em; color: var(--nova-muted, #64748b); }
+    .nova-stat-value { font-size: 1.6rem; font-weight: 700; line-height: 1.1; color: var(--nova-text); }
+    .nova-stat-delta { font-size: .8rem; font-weight: 600; color: var(--nova-muted, #64748b); }
+    .nova-stat-delta--up { color: #16a34a; }
+    .nova-stat-delta--down { color: #dc2626; }
+    .nova-badge { display: inline-flex; align-items: center; gap: .3rem; padding: .15rem .5rem; border-radius: 999px; font-size: .75rem; font-weight: 600; background: #e2e8f0; color: #334155; }
+    .nova-badge--success { background: #dcfce7; color: #166534; }
+    .nova-badge--warning { background: #fef3c7; color: #92400e; }
+    .nova-badge--danger { background: #fee2e2; color: #991b1b; }
+    .nova-badge--info { background: #dbeafe; color: #1e40af; }
+  </style>
 </head>
 <body>
   ${bodyHtml}
@@ -2925,6 +3066,8 @@ ${customCssBlock}${responsiveCssBlock}${motionCssBlock}  </style>
       }
     }
 
+    const componentHtml = renderNovaComponent(node, content, mergedScope ?? null, enableStudioBridge);
+    if (componentHtml !== null) return componentHtml;
     return `<${htmlTag}${attrStr}>${content}</${htmlTag}>`;
   }
 
@@ -3362,6 +3505,8 @@ ${customCssBlock}${responsiveCssBlock}${motionCssBlock}  </style>
       }
     }
 
+    const componentHtml = renderNovaComponent(node, content, mergedScope ?? null, enableStudioBridge);
+    if (componentHtml !== null) return componentHtml;
     return `<${htmlTag}${attrStr}>${content}</${htmlTag}>`;
   }
 }

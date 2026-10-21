@@ -124,7 +124,13 @@ bundler, the 3D engine, the icon set) get **integrated**.
 | Typography, fonts | next/font, Fontsource | ❌ |
 
 **To do**
-1. **A component kit** - the common blocks (a card, a table, a form field, a dialog) as first-class elements, not as copy-paste snippets.
+1. **A component kit** - the common blocks (a card, a table, a form field, a
+   dialog) as first-class elements, not as copy-paste snippets. **Slice 1 is
+   done** 🟢: `card` 🟢, `field` 🟢, `stat` 🟢 and `badge` 🟢 are
+   real elements 🟢 - they compile to structure 🟢 (the card becomes a
+   header + a body + a footer 🟢), the stylesheet ships with the page 🟢, and
+   they need no runtime JavaScript 🟢. **Left:** `dialog` 🟢 (it needs
+   behavior 🟢), the table's sort and filter 🟢, the icons 🟢, the fonts 🟢.
 2. **An icon set** - a small, curated SVG set in the catalog.
 3. **Fonts** - a font stack in the manifest, self-hosted and subset.
 4. **An automated a11y audit** - the same rules the compiler knows, checked in CI.
