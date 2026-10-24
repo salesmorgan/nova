@@ -1,4 +1,4 @@
-/**
+﻿/**
  * @nova/web-engine - HTML/CSS Compiler, Unified Project Pipeline & Dev Server
  * Renders Nova ElementNode trees to standard web output without third-party frameworks.
  */
@@ -7,6 +7,7 @@ import * as http from "node:http";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import * as crypto from "node:crypto";
+import { execFileSync } from "node:child_process";
 import {
   CancellationToken,
   CancellationTokenSource,
@@ -17,6 +18,8 @@ import {
   isDevServerRssUnderBudget,
 } from "@nova/core";
 import type { MemoryGovernorSnapshot } from "@nova/core";
+import { Bundler, BundleParams } from "@nova/bundler";
+import type { BundleOutput } from "@nova/bundler";
 import {
   applyCodeAction,
   applyUndoEdits,
@@ -32,10 +35,21 @@ import {
   ElementNode,
   NovaProjectManifest,
   NovaThemeTokens,
+  NovaThemeMode,
+  NovaThemePalette,
+  NOVA_THEME_PRESETS,
+  resolveNovaThemePreset,
   NovaFontSpec,
+  NovaScriptSpec,
+  NovaStoreSpec,
   NovaThemeAnimationConfig,
+  NovaContract,
+  NovaRealtimeConfig,
   ProjectGraph,
   validateProjectManifest,
+  validateNovaContract,
+  validateNovaValue,
+  matchContractEndpoint,
   ProjectDocument,
   DocumentOperation,
   ComponentInstantiation,
@@ -98,9 +112,28 @@ export interface CompileOptions {
   loads?: Record<string, string>;
   props?: Record<string, string | number | boolean>;
   theme?: "dark" | "light" | string;
+  themePreset?: string;
   themeTokens?: NovaThemeTokens;
   /** The self-hosted fonts: an @font-face per file, the first one is the page's font. */
   fonts?: NovaFontSpec[];
+  /**
+   * The external libraries injected into every page (F-81): one `<script>`
+   * per entry, emitted before the page's own runtime.
+   */
+  scripts?: NovaScriptSpec[];
+  /** The shared stores: state every component can read and write. */
+  stores?: Record<string, NovaStoreSpec>;
+  /**
+   * The API contract: what each endpoint returns. The runtime checks every
+   * answer against it, so a backend that changed its shape is reported
+   * instead of quietly breaking the page (F-19).
+   */
+  contract?: NovaContract;
+  /**
+   * The real-time streams: an SSE endpoint whose events invalidate the
+   * queries they name (F-21).
+   */
+  realtime?: NovaRealtimeConfig;
   customCss?: string;
   port?: number;
   componentResolver?: ComponentResolver;
@@ -111,6 +144,11 @@ export interface CompileOptions {
   renderStats?: RenderCacheStats;
   /** Project-level motion document (GAP-MOT-01). */
   motion?: MotionDocument;
+  /**
+   * F-67 v1: session replay. Enabled pages record consented interaction
+   * streams to `/__nova_api/replay`; the runtime is inert without consent.
+   */
+  replay?: { enabled?: boolean; maxEvents?: number };
 }
 
 /**
@@ -600,12 +638,53 @@ const URL_ATTRIBUTES = new Set([
   "href", "src", "action", "formaction", "poster", "data", "background", "cite", "xlink:href", "codebase",
 ]);
 
-/** Merge component props over state into a single lookup scope for interpolation. */
+/**
+ * Merge the shared stores, the component props and the component state into
+ * a single lookup scope for interpolation.
+ *
+ * The stores come first: they are the widest scope, so a prop or a local
+ * state with the same name shadows the store.
+ */
 function mergeScope(
   props?: Record<string, string | number | boolean>,
-  state?: Record<string, string | number | boolean>
+  state?: Record<string, string | number | boolean>,
+  stores?: Record<string, any>
 ): Record<string, any> {
-  return { ...(props || {}), ...(state || {}) };
+  return { ...(stores || {}), ...(props || {}), ...(state || {}) };
+}
+
+/**
+ * The initial value of every store.
+ *
+ * A store that loads keeps the shape a data source has - { loading, data,
+ * error } - so the page can show a loading state, the data and an error
+ * without a rebuild.
+ */
+export function initialStoreValues(stores?: Record<string, NovaStoreSpec>): Record<string, any> {
+  const out: Record<string, any> = Object.create(null);
+  if (!stores) return out;
+  for (const [name, store] of Object.entries(stores)) {
+    if (!store || typeof store !== "object") continue;
+    if (typeof store.load === "string" && store.load.trim() !== "") {
+      out[name] = { loading: true, data: null, error: null };
+    } else {
+      out[name] = store.value === undefined ? null : store.value;
+    }
+  }
+  return out;
+}
+
+/** The URLs the stores load from, in the shape the runtime's data layer uses. */
+export function initialStoreLoads(stores?: Record<string, NovaStoreSpec>): Record<string, string> {
+  const out: Record<string, string> = Object.create(null);
+  if (!stores) return out;
+  for (const [name, store] of Object.entries(stores)) {
+    if (!store || typeof store !== "object") continue;
+    if (typeof store.load === "string" && store.load.trim() !== "") {
+      out[name] = store.load;
+    }
+  }
+  return out;
 }
 
 /**
@@ -784,6 +863,490 @@ export function findNovaFiles(dir: string, baseDir: string, collected: string[] 
     }
   }
   return collected;
+}
+
+/**
+ * The file a route's markup is split into (F-07): `routes/<name>.<hash>.html`,
+ * content-hashed so a changed route is a new file and the old one stays
+ * cacheable. Two routes that slug to the same name never collide.
+ */
+export function routeFragmentPath(route: string, html: string, used: Set<string>): string {
+  const base =
+    route === "/" || route === ""
+      ? "index"
+      : route
+          .replace(/[^a-zA-Z0-9]+/g, "-")
+          .replace(/^-+|-+$/g, "")
+          .toLowerCase() || "route";
+  let slug = base;
+  let n = 2;
+  while (used.has(slug)) slug = `${base}-${n++}`;
+  used.add(slug);
+  const hash8 = crypto.createHash("sha256").update(html).digest("hex").slice(0, 8);
+  return `routes/${slug}.${hash8}.html`;
+}
+
+// ---------------------------------------------------------------------------
+// The build manifest (F-08)
+// ---------------------------------------------------------------------------
+// Every file a build emits, with its content hash. The deploy reads it to
+// know what it is uploading, and to skip the chunks that did not change.
+
+/** The name of the build manifest in an output directory. */
+export const NOVA_BUILD_MANIFEST_FILE = "nova.manifest.json";
+
+export type BuildFileKind = "entry" | "runtime" | "route" | "asset" | "file";
+
+export interface BuildManifestFile {
+  /** The output-relative path, with forward slashes. */
+  path: string;
+  /** The SHA-256 of the content, hex. */
+  hash: string;
+  bytes: number;
+  kind: BuildFileKind;
+}
+
+export interface BuildManifest {
+  version: number;
+  /** The output-relative path of the page to serve. */
+  entry: string;
+  files: BuildManifestFile[];
+}
+
+function buildFileKindOf(relativePath: string): BuildFileKind {
+  const normalized = relativePath.replace(/\\/g, "/");
+  if (normalized === "index.html") return "entry";
+  if (/^routes\/[^/]+\.html$/.test(normalized)) return "route";
+  if (/^nova\.[0-9a-f]{8}\.js$/.test(normalized)) return "runtime";
+  if (/^(assets|images|videos)\//.test(normalized)) return "asset";
+  return "file";
+}
+
+/**
+ * The build manifest of an output directory: every emitted file, hashed.
+ * The manifest itself is not in it. Missing files are skipped: a manifest
+ * that lies is worse than a short one, and the deploy verifies what it reads.
+ */
+export function writeBuildManifest(targetOut: string): BuildManifest | undefined {
+  if (!fs.existsSync(targetOut)) return undefined;
+  const files: BuildManifestFile[] = [];
+  const walk = (dir: string): void => {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        walk(full);
+        continue;
+      }
+      if (!entry.isFile()) continue;
+      const relative = path.relative(targetOut, full).replace(/\\/g, "/");
+      if (relative === NOVA_BUILD_MANIFEST_FILE) continue;
+      const buf = fs.readFileSync(full);
+      files.push({
+        path: relative,
+        hash: crypto.createHash("sha256").update(buf).digest("hex"),
+        bytes: buf.byteLength,
+        kind: buildFileKindOf(relative),
+      });
+    }
+  };
+  walk(targetOut);
+  files.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+  const manifest: BuildManifest = { version: 1, entry: "index.html", files };
+  fs.writeFileSync(path.join(targetOut, NOVA_BUILD_MANIFEST_FILE), `${JSON.stringify(manifest, null, 2)}\n`, "utf-8");
+  return manifest;
+}
+
+/** The build manifest of an output directory, when there is one. */
+export function readBuildManifest(targetOut: string): BuildManifest | undefined {
+  const file = path.join(targetOut, NOVA_BUILD_MANIFEST_FILE);
+  if (!fs.existsSync(file)) return undefined;
+  try {
+    const parsed = JSON.parse(fs.readFileSync(file, "utf-8")) as BuildManifest;
+    if (!parsed || parsed.version !== 1 || !Array.isArray(parsed.files)) return undefined;
+    return parsed;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * The files of two build manifests that differ: a path that is new, or whose
+ * hash changed. This is what an incremental upload needs.
+ */
+export function diffBuildManifests(
+  previous: BuildManifest | undefined,
+  current: BuildManifest | undefined
+): { changed: string[]; unchanged: number } {
+  if (current === undefined) return { changed: [], unchanged: 0 };
+  const previousHashes = new Map<string, string>();
+  for (const file of previous?.files ?? []) previousHashes.set(file.path, file.hash);
+  const changed: string[] = [];
+  let unchanged = 0;
+  for (const file of current.files) {
+    if (previousHashes.get(file.path) === file.hash) unchanged++;
+    else changed.push(file.path);
+  }
+  return { changed, unchanged };
+}
+
+/**
+ * The inline runtime of the page, as a chunk (F-07 + F-08): the reactivity
+ * script and the action dispatcher become one cacheable `nova.<hash>.js`
+ * file, referenced where the inline scripts were. The theme boot script and
+ * the dev-only scripts stay inline.
+ */
+export function extractRuntimeChunk(html: string): { html: string; js: string } | null {
+  const reactivity = /<script id="__nova_reactivity">([\s\S]*?)<\/script>/.exec(html);
+  if (reactivity === null) return null;
+  const actions = /<script id="__nova_actions">([\s\S]*?)<\/script>/.exec(html);
+  const parts = [reactivity[1] ?? ""];
+  if (actions !== null && (actions[1] ?? "").trim() !== "") parts.push(actions[1] ?? "");
+  const js = parts.join("\n;\n") + "\n";
+  const token = "\u0000NOVA_RUNTIME_CHUNK\u0000";
+  let out = html.replace(reactivity[0], `<script src="${token}"></script>`);
+  if (actions !== null) out = out.replace(actions[0], "");
+  return { html: out, js };
+}
+
+/**
+ * The local file references of a route fragment (F-07): the fragment is
+ * served from `routes/`, so a relative reference would resolve one level
+ * too deep. References to project files become root-absolute, and with
+ * `optimizeAssets` they are content-hashed into `assets/` like the page's.
+ */
+export function rewriteFragmentAssetSources(
+  html: string,
+  projectDir: string,
+  options: { optimizeAssets?: boolean; warnings?: string[] } = {}
+): string {
+  let out = html;
+  const matches = Array.from(html.matchAll(/\ssrc="([^"]+)"/g));
+  for (const m of matches) {
+    const srcUrl = m[1];
+    if (
+      srcUrl.startsWith("http://") ||
+      srcUrl.startsWith("https://") ||
+      srcUrl.startsWith("//") ||
+      srcUrl.startsWith("data:")
+    ) {
+      continue;
+    }
+    let localAsset: string;
+    try {
+      localAsset = assertPathInside(projectDir, srcUrl.startsWith("/") ? `.${srcUrl}` : srcUrl, "Asset source");
+    } catch {
+      continue;
+    }
+    if (!fs.existsSync(localAsset) || !fs.statSync(localAsset).isFile()) continue;
+    const ext = path.extname(localAsset).toLowerCase();
+    if (options.optimizeAssets === true && (ext === ".png" || ext === ".jpg" || ext === ".jpeg" || ext === ".webp")) {
+      // The responsive ladder only runs over the page: a fragment image is
+      // reported instead of silently left unoptimized.
+      options.warnings?.push(
+        `Image in a route fragment left unoptimized: '${srcUrl}' (the image ladder covers the page only).`
+      );
+    }
+    if (options.optimizeAssets === true) {
+      const buf = fs.readFileSync(localAsset);
+      const hash8 = crypto.createHash("sha256").update(buf).digest("hex").slice(0, 8);
+      const baseName = path.basename(localAsset, path.extname(localAsset));
+      const hashed = `assets/${baseName}.${hash8}${path.extname(localAsset)}`;
+      out = out.split(m[0]).join(` src="${hashed}"`);
+    } else if (!srcUrl.startsWith("/")) {
+      out = out.split(m[0]).join(` src="/${srcUrl}"`);
+    }
+  }
+  return out;
+}
+
+/**
+ * The API contract of a project (F-25): the file the manifest points at,
+ * read and checked. A broken contract is a configuration error, so it is
+ * reported as a diagnostic and the project keeps its last good behavior.
+ */
+export function loadProjectContract(
+  projectDir: string,
+  contractPath: string | undefined,
+  projectRevision = 1
+): { contract?: NovaContract; diagnostics: Diagnostic[] } {
+  if (contractPath === undefined || contractPath.trim() === "") return { diagnostics: [] };
+  const diagnostics: Diagnostic[] = [];
+  let absolute: string;
+  try {
+    absolute = assertPathInside(projectDir, path.resolve(projectDir, contractPath), "Contract");
+  } catch (err) {
+    diagnostics.push({
+      id: "diag-contract-escape",
+      code: DiagnosticCodes.PROJ_INVALID_CONFIG,
+      severity: "error",
+      impact: "blocking",
+      recovery: "needs-user-action",
+      origin: "nova-project-pipeline",
+      title: "Invalid contract path",
+      message: String(err),
+      fingerprint: `fp:${DiagnosticCodes.PROJ_INVALID_CONFIG}:${contractPath}:escape`,
+      projectRevision,
+      primary: { uri: contractPath, start: 0, end: 0 },
+    });
+    return { diagnostics };
+  }
+  if (!fs.existsSync(absolute) || !fs.statSync(absolute).isFile()) {
+    diagnostics.push({
+      id: "diag-contract-missing",
+      code: DiagnosticCodes.PROJ_INVALID_CONFIG,
+      severity: "error",
+      impact: "blocking",
+      recovery: "needs-user-action",
+      origin: "nova-project-pipeline",
+      title: "Missing API contract",
+      message: `The contract file '${contractPath}' does not exist.`,
+      fingerprint: `fp:${DiagnosticCodes.PROJ_INVALID_CONFIG}:${contractPath}:missing`,
+      projectRevision,
+      primary: { uri: contractPath, start: 0, end: 0 },
+    });
+    return { diagnostics };
+  }
+  let raw: unknown;
+  try {
+    raw = JSON.parse(fs.readFileSync(absolute, "utf-8"));
+  } catch {
+    diagnostics.push({
+      id: "diag-contract-syntax",
+      code: DiagnosticCodes.PROJ_MALFORMED_FORMAT,
+      severity: "error",
+      impact: "blocking",
+      recovery: "needs-user-action",
+      origin: "nova-project-pipeline",
+      title: "Malformed contract JSON",
+      message: `Failed to parse '${contractPath}' as JSON.`,
+      fingerprint: `fp:${DiagnosticCodes.PROJ_MALFORMED_FORMAT}:${contractPath}:syntax`,
+      projectRevision,
+      primary: { uri: contractPath, start: 0, end: 0 },
+    });
+    return { diagnostics };
+  }
+  const validated = validateNovaContract(raw, contractPath, projectRevision);
+  diagnostics.push(...validated.diagnostics);
+  return validated.contract === undefined
+    ? { diagnostics }
+    : { contract: validated.contract, diagnostics };
+}
+
+/**
+ * The data sources of the project that the contract does not cover. A
+ * response that is not in the contract is not checked, so the gap is
+ * reported (F-19).
+ */
+export function collectUncoveredDataSources(
+  contract: NovaContract | undefined,
+  sources: readonly { url: string; uri: string }[]
+): { url: string; uri: string }[] {
+  if (contract === undefined) return [];
+  const uncovered: { url: string; uri: string }[] = [];
+  for (const source of sources) {
+    if (matchContractEndpoint(contract, source.url, "GET") === undefined) {
+      uncovered.push(source);
+    }
+  }
+  return uncovered;
+}
+
+// ---------------------------------------------------------------------------
+// F-82 islands: the entry-year helpers shared by the dev preview (bundles land
+// in the project asset store) and the export (bundles land in the artifact).
+// ---------------------------------------------------------------------------
+
+/** F-82 islands + F-84 stylesheet: module and CSS entry extensions. */
+const ISLAND_ENTRY_EXTENSIONS = [".ts", ".tsx", ".js", ".jsx", ".mts", ".mjs", ".css"];
+
+/** Minimal HTML-entity unescape for attribute values collected from HTML. */
+export function unescapeHtmlAttribute(value: string): string {
+  return value
+    .replace(/&quot;/g, '"')
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&#39;/g, "'")
+    .replace(/&apos;/g, "'")
+    .replace(/&amp;/g, "&");
+}
+
+/** F-82/F-84 bundler marker attributes: island JS entries and CSS entries. */
+const BUNDLED_SOURCE_ATTRS = ["data-nova-widget-src", "data-nova-css-src"] as const;
+
+/** `data-nova-widget-src` / `data-nova-css-src` values collected from HTML. */
+export function collectIslandEntries(
+  html: string
+): { raw: string; entry: string; attr: string; rawValue: string }[] {
+  const pairs: { raw: string; entry: string; attr: string; rawValue: string }[] = [];
+  const seen = new Set<string>();
+  const pattern = new RegExp(
+    `(${BUNDLED_SOURCE_ATTRS.join("|")})="([^"]*)"`,
+    "g"
+  );
+  for (const m of html.matchAll(pattern)) {
+    const entry = unescapeHtmlAttribute(m[2]).trim();
+    if (!entry || seen.has(m[0])) continue;
+    seen.add(m[0]);
+    pairs.push({ raw: m[0], entry, attr: m[1], rawValue: m[2] });
+  }
+  return pairs;
+}
+
+/**
+ * Resolve a widget entry against the project and refuse anything that escapes
+ * it (absolute paths, "..", URLs) or has a non-module extension.
+ */
+export function resolveIslandEntry(projectDir: string, entry: string): string {
+  if (/^[A-Za-z][A-Za-z0-9+.-]*:/.test(entry)) {
+    throw new Error(`Island entry '${entry}' must be a project-relative path (not a URL).`);
+  }
+  if (entry.startsWith("/") || /^\.\.($|\/)/.test(entry) || entry.split("/").includes("..")) {
+    throw new Error(`Island entry '${entry}' must stay inside the project.`);
+  }
+  if (!ISLAND_ENTRY_EXTENSIONS.includes(path.extname(entry).toLowerCase())) {
+    throw new Error(`Island entry '${entry}' must be a TS/JS module.`);
+  }
+  const abs = path.resolve(projectDir, entry);
+  const root = path.resolve(projectDir) + path.sep;
+  if (!abs.startsWith(root)) {
+    throw new Error(`Island entry '${entry}' must stay inside the project.`);
+  }
+  return abs;
+}
+
+/**
+ * Bundle the `widget` (JS island) and `stylesheet` (CSS) entries an HTML page
+ * references through the given callback and rewrite the attributes to the
+ * bundled asset paths. `bundleEntry` receives an absolute entry path and
+ * returns the content-addressed file name plus bytes.
+ */
+export async function rewriteIslandEntries(
+  html: string,
+  projectDir: string,
+  bundleEntry: (entryAbs: string) => Promise<{ fileName: string; bytes: Uint8Array }>
+): Promise<string> {
+  let result = html;
+  for (const { raw, entry, attr, rawValue } of collectIslandEntries(result)) {
+    let bundled: { fileName: string; bytes: Uint8Array };
+    try {
+      bundled = await bundleEntry(resolveIslandEntry(projectDir, entry));
+    } catch (err) {
+      throw new Error(`Island '${entry}' could not be bundled: ${err instanceof Error ? err.message : String(err)}`);
+    }
+    const bundledAttr = `${attr}="assets/bundles/${bundled.fileName}"`;
+    result = result.split(raw).join(bundledAttr);
+    // A stylesheet also carries the visible <link href>: point it at the
+    // bundled sheet, otherwise the page would 404 on the raw source path.
+    if (attr === "data-nova-css-src") {
+      result = result
+        .split(`href="${rawValue}"`)
+        .join(`href="assets/bundles/${bundled.fileName}"`);
+    }
+  }
+  return result;
+}
+
+/**
+ * F-54: the official model-viewer island Nova ships. It is written into the
+ * project's `.nova/islands/` directory when a page uses a `model` element, so
+ * the project's own esbuild resolution finds the project's installed `three`.
+ * It deliberately depends on nothing Nova hosts: the viewer hosts whatever
+ * Three.js version the project installed.
+ */
+const MODEL_VIEWER_ISLAND_SOURCE = `// Generated by Nova (F-54): the official model viewer island.
+// Hosts the installed Three.js inside a "model" element. Nova regenerates
+// this file on every build that uses a model element.
+import * as THREE from "three";
+import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
+
+export default function mount(api: {
+  root: HTMLElement;
+  props: { src?: string; background?: string };
+}): void {
+  var root: HTMLElement = api.root;
+  var props = api.props || {};
+  root.textContent = "";
+  var width = root.clientWidth || 480;
+  var height = root.clientHeight || 360;
+  var renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+  renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+  renderer.setSize(width, height);
+  renderer.domElement.style.width = "100%";
+  renderer.domElement.style.display = "block";
+  root.appendChild(renderer.domElement);
+
+  var scene = new THREE.Scene();
+  if (props.background) {
+    scene.background = new THREE.Color(String(props.background));
+  }
+  var camera = new THREE.PerspectiveCamera(45, width / height, 0.1, 1000);
+  camera.position.set(0, 1.5, 4);
+
+  scene.add(new THREE.HemisphereLight(0xffffff, 0x333344, 1.5));
+  scene.add(new THREE.DirectionalLight(0xffffff, 0.8));
+
+  var loader = new GLTFLoader();
+  var model: THREE.Object3D | null = null;
+  var raf = 0;
+  var render = function (): void {
+    if (model) model.rotation.y += 0.012;
+    renderer.render(scene, camera);
+    raf = requestAnimationFrame(render);
+  };
+  loader.load(
+    String(props.src),
+    function (gltf: { scene: THREE.Object3D }) {
+      model = gltf.scene;
+      scene.add(model);
+    }
+  );
+  render();
+}
+`;
+
+/** Write the shipped viewer into the project; returns its entry path. */
+function shippedModelViewerEntry(projectDir: string): string {
+  const dir = path.join(projectDir, ".nova", "islands");
+  fs.mkdirSync(dir, { recursive: true });
+  const file = path.join(dir, "nova-model-viewer.ts");
+  fs.writeFileSync(file, MODEL_VIEWER_ISLAND_SOURCE, "utf8");
+  return file;
+}
+
+/** One bundle of the shipped viewer: resolved once per page. */
+async function bundleShippedModelViewer(
+  bundler: { bundle: (req: { kind: "bundle.entry"; entry: string; params: { format: "esm"; minify: boolean } }) => Promise<{ bytes: Uint8Array; hash: string }> },
+  projectDir: string
+): Promise<string> {
+  const entry = shippedModelViewerEntry(projectDir);
+  const output = await bundler.bundle({
+    kind: "bundle.entry",
+    entry,
+    params: { format: "esm", minify: true },
+  });
+  const fileName = `nova-model-viewer-${output.hash.slice(0, 12)}.js`;
+  importAsset(projectDir, fileName, output.bytes, { subdir: "bundles" });
+  return fileName;
+}
+
+/**
+ * F-54: turn every `data-nova-model-src` marker into a widget mount of the
+ * shipped model-viewer island. The marker stays (it carries the alt text's
+ * aria context for tests and future tooling); props.src becomes the page
+ * URL of the model file.
+ */
+export function rewriteModelViewers(html: string, viewerBundleFile: string): string {
+  return html.replace(/data-nova-model-src="([^"]*)"/g, (_m, rawSrc: string) => {
+    const srcPath = unescapeHtmlAttribute(rawSrc).trim();
+    const url = srcPath.startsWith("/") ? srcPath : "/" + srcPath;
+    let props = "";
+    try {
+      props = escapeHtml(JSON.stringify({ src: url }));
+    } catch {
+      props = escapeHtml('{"src":"' + url + '"}');
+    }
+    return `${_m} data-nova-widget-src="assets/bundles/${viewerBundleFile}" data-nova-widget-props="${props}"`;
+  });
 }
 
 // Short-lived cache for interactive Studio API listings. The pipeline itself always rescans to
@@ -1268,7 +1831,10 @@ export class WebCompiler {
   private activeResponsiveDecls: Map<string, string[]> | null = null;
   private activeResponsiveSelectors: Set<string> | null = null;
   private activeMotion: MotionDocument | null = null;
+  /** The shared stores of the page being rendered. */
+  private activeStores: Record<string, any> = {};
   private activeMotionNames: Set<string> | null = null;
+  private activeTableDepth = 0;
 
   /**
    * Compiles an ElementNode tree into valid semantic HTML5 with strict context escaping.
@@ -1295,6 +1861,9 @@ export class WebCompiler {
   }
 
   private beginRender(options: CompileOptions): void {
+    // The stores are in scope for every component, so a template can read
+    // them wherever it is.
+    this.activeStores = initialStoreValues(options.stores);
     this.activeFragmentCache = options.fragmentCache ?? null;
     this.activeRenderStats = options.renderStats ?? null;
     this.staticSigMemo = this.activeFragmentCache ? new Map() : null;
@@ -1415,6 +1984,45 @@ export class WebCompiler {
   }
 
   private wrapHtml(title: string, bodyHtml: string, options: CompileOptions): string {
+    // The external library scripts (F-81): one tag per manifest entry, in the
+    // head (the default) or at the end of the body. The src was validated by
+    // the manifest (https or a root-relative path) and is escaped again here,
+    // so the attribute cannot break out.
+    let scriptsHeadHtml = "";
+    let scriptsBodyHtml = "";
+    for (const script of Array.isArray(options.scripts) ? options.scripts : []) {
+      if (!script || typeof script.src !== "string") continue;
+      const src = escapeHtml(script.src.trim());
+      if (!src) continue;
+      const attrs = [`src="${src}"`];
+      if (script.async === true) attrs.push("async");
+      if (script.defer === true) attrs.push("defer");
+      if (typeof script.integrity === "string" && script.integrity) {
+        attrs.push(`integrity="${escapeHtml(script.integrity)}"`);
+      }
+      if (typeof script.crossorigin === "string" && script.crossorigin) {
+        attrs.push(`crossorigin="${escapeHtml(script.crossorigin)}"`);
+      }
+      const tag = `    <script ${attrs.join(" ")}></script>`;
+      if (script.placement === "body") {
+        scriptsBodyHtml += tag + "\n";
+      } else {
+        scriptsHeadHtml += tag + "\n";
+      }
+    }
+
+    // F-67 v1: session replay. The runtime script is present on every page,
+    // but it records only when the page carries this boot config (the project
+    // enabled it through `settings.replay` or `--replay`) AND the visitor
+    // consented. Without the config the runtime is inert by construction.
+    const replayConfig =
+      options.replay && options.replay.enabled === true
+        ? { enabled: true, maxEvents: Number(options.replay.maxEvents ?? 400) }
+        : null;
+    const REPLAY_BOOT_SCRIPT = replayConfig
+      ? `\n  <script>window.__NOVA_REPLAY__=${safeJsonForScript(replayConfig)};</script>`
+      : "";
+
     // The dialog runtime: a dialog opens, it closes, it takes the focus
     // and it answers the Escape key.
     const dialogRuntime = bodyHtml.indexOf('data-nova-component="dialog"') >= 0
@@ -1765,6 +2373,9 @@ export class WebCompiler {
         });
 
         window.addEventListener("click", (e) => {
+          // A form is interactive surface, not something to select. Let clicks
+          // inside it reach inputs and the submit button so previews work.
+          if (e.target && e.target.closest && e.target.closest("[data-nova-submit]")) return;
           let curr = e.target;
           while (curr && curr !== document.body && curr !== document.documentElement) {
             const id = curr.getAttribute("data-nova-id");
@@ -1772,8 +2383,13 @@ export class WebCompiler {
               // An element that carries an action is a button, not a thing to
               // select: the author clicks it to see what it does. This handler runs
               // in the capture phase, so swallowing the click here would stop the
-              // action before it ever fires.
-              if (curr.hasAttribute("data-nova-action") || curr.hasAttribute("data-nova-submit")) return;
+              // action before it ever fires. An island's (widget) content belongs
+              // to the bundled TS, not to the canvas selection: clicks inside a
+              // widget are the island's interactive surface.
+              if (curr.hasAttribute("data-nova-action") || curr.hasAttribute("data-nova-submit") || curr.hasAttribute("data-nova-widget-src") || (curr.hasAttribute("data-nova-header-cell") && curr.closest && curr.closest("[data-nova-table-sort]"))) return;
+              // While an element is being edited inline, clicks inside it
+              // belong to the editor, not to selection.
+              if (editingEl && (curr === editingEl || (editingEl.contains && editingEl.contains(curr)))) return;
               e.preventDefault();
               e.stopPropagation();
               updateOverlay(id);
@@ -1782,6 +2398,89 @@ export class WebCompiler {
             }
             curr = curr.parentElement;
           }
+        }, true);
+
+        // ------------------------------------------------------------------
+        // Canvas text editing (double-click to edit)
+        //
+        // A double-click on an element whose text is its own content (a text,
+        // a heading, a button label, ...) turns that element into a
+        // free-form editor. On blur or Enter the Studio gets a
+        // "nova:text_change" message and writes it back as a set_attribute
+        // operation, so undo, sync and source write-back all go through the
+        // normal document pipeline.
+        // ------------------------------------------------------------------
+        let editingEl = null;
+        let editingRestoreStyles = "";
+        let editingOriginalText = "";
+
+        function isTextEditableTag(tag) {
+          return tag === "P" || /^H[1-6]$/.test(tag) || tag === "BUTTON" || tag === "A" || tag === "LABEL" || tag === "SPAN" || tag === "TD";
+        }
+
+        function commitInlineEdit() {
+          const el = editingEl;
+          if (!el) return;
+          editingEl = null;
+          const id = el.getAttribute("data-nova-id");
+          const text = (el.innerText || el.textContent || "").replace(/\u00a0/g, " ").trim();
+          el.removeAttribute("contenteditable");
+          el.setAttribute("style", editingRestoreStyles);
+          if (text === editingOriginalText) return;
+          try {
+            window.parent.postMessage({ type: "nova:text_change", id: id, key: el.tagName === "BUTTON" || el.tagName === "LABEL" ? "label" : "content", text: text, original: editingOriginalText }, "*");
+          } catch (err) {}
+        }
+
+        function beginInlineEdit(el) {
+          if (editingEl) commitInlineEdit();
+          editingEl = el;
+          editingRestoreStyles = el.getAttribute("style") || "";
+          editingOriginalText = (el.innerText || el.textContent || "").replace(/\u00a0/g, " ").trim();
+          el.setAttribute("contenteditable", "true");
+          el.setAttribute("style", editingRestoreStyles + "; outline:2px dashed #38bdf8; outline-offset:2px; cursor:text;");
+          el.focus();
+          try {
+            const range = document.createRange();
+            range.selectNodeContents(el);
+            const sel = window.getSelection();
+            if (sel) { sel.removeAllRanges(); sel.addRange(range); }
+          } catch (err) {}
+        }
+
+        document.addEventListener("dblclick", (e) => {
+          let curr = e.target;
+          while (curr && curr !== document.body && curr !== document.documentElement) {
+            const id = curr.getAttribute && curr.getAttribute("data-nova-id");
+            if (id) {
+              if (curr.hasAttribute("data-nova-action") || curr.hasAttribute("data-nova-submit")) return;
+              if (!isTextEditableTag(curr.tagName)) return;
+              e.preventDefault();
+              e.stopPropagation();
+              updateOverlay(id);
+              beginInlineEdit(curr);
+              return;
+            }
+            curr = curr.parentElement;
+          }
+        }, true);
+
+        document.addEventListener("keydown", (e) => {
+          if (!editingEl) return;
+          if (e.key === "Enter" && !e.shiftKey) {
+            e.preventDefault();
+            commitInlineEdit();
+          } else if (e.key === "Escape") {
+            e.preventDefault();
+            const el = editingEl;
+            editingEl = null;
+            el.removeAttribute("contenteditable");
+            el.setAttribute("style", editingRestoreStyles);
+          }
+        }, true);
+
+        document.addEventListener("blur", () => {
+          if (editingEl) commitInlineEdit();
         }, true);
 
         // Right-click context menu: report the target node + media state to the parent Studio.
@@ -1793,7 +2492,7 @@ export class WebCompiler {
           updateOverlay(target.id);
           let currentTime = 0;
           let duration = 0;
-          if (target.el && target.el.tagName === "VIDEO") {
+          if (target.el && (target.el.tagName === "VIDEO" || target.el.tagName === "AUDIO")) {
             currentTime = target.el.currentTime || 0;
             duration = isFinite(target.el.duration) ? target.el.duration : 0;
           }
@@ -1945,12 +2644,76 @@ export class WebCompiler {
     </script>`
       : "";
 
-    const hasReactivity = Boolean(options.enableReactivity || (options.state && Object.keys(options.state).length > 0));
+    // F-82 islands: a page that carries a `widget` element boots its bundled
+    // JS islands. Each module's default export is a mount function receiving
+    // the bridge: { root, props, state, setState, action, onState }.
+    // F-54: a `model` element is rewritten to a widget mount at bundle time,
+    // so its marker counts here too.
+    const islandsRuntimeScript = bodyHtml.indexOf("data-nova-widget-src") >= 0
+      || bodyHtml.indexOf("data-nova-model-src") >= 0
+      ? `
+    <script id="__nova_islands_runtime">
+      (() => {
+        function __novaIslandApi(root, mod) {
+          var props = {};
+          try { props = JSON.parse(root.getAttribute('data-nova-widget-props') || '{}'); } catch (err) {}
+          var api = {
+            root: root,
+            props: props,
+            getState: function (name) {
+              return window.__nova_state ? window.__nova_state[name] : undefined;
+            },
+            setState: function (name, value) {
+              if (typeof window.setNovaState === 'function') window.setNovaState(name, value);
+              return value;
+            },
+            action: function (actionStr) {
+              if (typeof window.__nova_eval_action === 'function') {
+                return window.__nova_eval_action(String(actionStr));
+              }
+              window.dispatchEvent(new CustomEvent('nova:action', { detail: { action: String(actionStr), elementId: root.getAttribute('data-nova-id') } }));
+            },
+            onState: null
+          };
+          window.addEventListener('nova:state-changed', function (ev) {
+            if (typeof api.onState === 'function') {
+              try { api.onState(ev && ev.detail ? ev.detail : null); } catch (err) {}
+            }
+          });
+          return api;
+        }
+        var mounts = Array.prototype.slice.call(document.querySelectorAll('[data-nova-widget-src]'));
+        mounts.forEach(function (root) {
+          var src = root.getAttribute('data-nova-widget-src');
+          if (!src) return;
+          // A bare 'assets/...' specifier is not a valid import, so it is
+          // resolved against the page's base URI first.
+          var specifier = void 0;
+          try { specifier = new URL(src, document.baseURI).href; } catch (err) { specifier = src; }
+          import(specifier).then(function (mod) {
+            var mount = mod && (mod.default || mod.mount || mod.render);
+            if (typeof mount !== 'function') return;
+            var api = __novaIslandApi(root, mod);
+            try { mount(api); } catch (err) { console.error('[nova-island]', src, err); }
+          }, function (err) {
+            console.error('[nova-island]', src, err);
+          });
+        });
+      })();
+    </script>`
+      : "";
+
+    const hasStores = Boolean(options.stores && Object.keys(options.stores).length > 0);
+    const hasReactivity = Boolean(
+      options.enableReactivity ||
+      hasStores ||
+      (options.state && Object.keys(options.state).length > 0)
+    );
     const reactivityScript = hasReactivity
       ? `
     <script id="__nova_reactivity">
       (() => {
-        window.__nova_state = Object.assign({}, ${safeJsonForScript(options.state || {})});
+        window.__nova_state = Object.assign({}, ${safeJsonForScript(initialStoreValues(options.stores))}, ${safeJsonForScript(options.state || {})});
 
         // ------------------------------------------------------------------
         // Data sources
@@ -1967,6 +2730,8 @@ export class WebCompiler {
         // refreshed in the background, a request is cancelled when it is
         // replaced, and a failed request is retried with a backoff.
         var __novaCache = {};
+        var __novaLoadUrls = {};
+        var __novaLoadMoreBusy = {};
         var __novaRetryLimit = 3;
         var __novaStaleMs = 30000;
 
@@ -1978,11 +2743,44 @@ export class WebCompiler {
           return entry;
         }
 
+        function __novaCursorOf(data) {
+          if (!data || typeof data !== 'object' || Array.isArray(data)) return null;
+          var cursor = data.nextCursor;
+          if (cursor === undefined) cursor = data.next_cursor;
+          if (cursor === undefined) cursor = data.next;
+          if (cursor === undefined) cursor = data.cursor;
+          return cursor === undefined ? null : cursor;
+        }
+
+        function __novaRowsOf(data) {
+          if (Array.isArray(data)) return data;
+          if (!data || typeof data !== 'object') return [];
+          if (Array.isArray(data.rows)) return data.rows;
+          if (Array.isArray(data.items)) return data.items;
+          if (Array.isArray(data.data)) return data.data;
+          return [];
+        }
+
+        function __novaWithRows(data, items, nextCursor) {
+          if (Array.isArray(data)) return data.concat(items);
+          if (data && typeof data === 'object') {
+            var merged = Object.assign({}, data);
+            var key = Array.isArray(data.rows) ? 'rows' : Array.isArray(data.items) ? 'items' : Array.isArray(data.data) ? 'data' : 'rows';
+            merged[key] = (Array.isArray(data[key]) ? data[key] : []).concat(items);
+            merged.nextCursor = nextCursor;
+            return merged;
+          }
+          return items;
+        }
+
         function __novaStateOf(url, key, loading, data, error) {
+          var entry = __novaCacheEntry(url);
           return {
             loading: loading,
             data: data,
             error: error,
+            contractViolation: entry.violation || null,
+            nextCursor: __novaCursorOf(data),
             refresh: function() { __novaFetch(url, key, 0, true); },
           };
         }
@@ -1996,6 +2794,76 @@ export class WebCompiler {
           for (var key in entry.keys) {
             window.setNovaState(key, __novaStateOf(url, key, loading, data, error), true, 'load ' + url);
           }
+        }
+
+        // ------------------------------------------------------------------
+        // The API contract (F-19)
+        // ------------------------------------------------------------------
+        // The contract says what each endpoint returns. Every answer is
+        // checked against it, so a backend that changed its shape is reported
+        // instead of quietly breaking the page.
+        var __novaContract = ${safeJsonForScript(options.contract ?? null)};
+
+        // The path a URL is routed on: the pathname, without the scheme, the
+        // host, the query string or the fragment.
+        function __novaUrlPath(url) {
+          var rest = String(url);
+          var scheme = rest.indexOf('://');
+          if (scheme !== -1) {
+            rest = rest.slice(scheme + 3);
+            var slash = rest.indexOf('/');
+            rest = slash === -1 ? '/' : rest.slice(slash);
+          }
+          var withoutFragment = rest.split('#')[0];
+          var withoutQuery = withoutFragment.split('?')[0];
+          return withoutQuery === '' ? '/' : withoutQuery;
+        }
+
+        function __novaContractPath(pattern, actual) {
+          if (pattern === actual) return true;
+          var expected = pattern.split('/');
+          var got = actual.split('/');
+          if (expected.length !== got.length) return false;
+          for (var i = 0; i < expected.length; i++) {
+            var part = expected[i] || '';
+            if (part.charAt(0) === '{' && part.charAt(part.length - 1) === '}') {
+              if (!(got[i] || '')) return false;
+              continue;
+            }
+            if (part !== (got[i] || '')) return false;
+          }
+          return true;
+        }
+
+        function __novaContractEndpoint(url) {
+          if (!__novaContract || !__novaContract.endpoints) return null;
+          var path = __novaUrlPath(url);
+          for (var name in __novaContract.endpoints) {
+            var endpoint = __novaContract.endpoints[name];
+            if (endpoint && __novaContractPath(endpoint.path, path)) return endpoint;
+          }
+          return null;
+        }
+
+        // The checker is the same code the CLI uses, embedded by value so the
+        // page and the build never disagree about what the contract means.
+        var __novaValidate = ${validateNovaValue.toString()};
+
+        function __novaCheckContract(url, data) {
+          if (!__novaContract || !__novaContract.schemas) return null;
+          var endpoint = __novaContractEndpoint(url);
+          if (!endpoint || !endpoint.response) return null;
+          var problem = __novaValidate(data, endpoint.response, '', __novaContract.schemas);
+          if (!problem) return null;
+          var violation = {
+            code: '${DiagnosticCodes.RUN_CONTRACT_VIOLATION}',
+            url: url,
+            endpoint: endpoint.path,
+            message: 'The response from ' + url + ' does not match the contract: ' + problem,
+            detail: problem
+          };
+          window.dispatchEvent(new CustomEvent('nova:contract-violation', { detail: violation, bubbles: true }));
+          return violation;
         }
 
         function __novaFetch(url, key, attempt, force) {
@@ -2028,6 +2896,9 @@ export class WebCompiler {
               return res.json();
             })
             .then(function(data) {
+              var violation = __novaCheckContract(url, data);
+              var entry = __novaCacheEntry(url);
+              entry.violation = violation;
               __novaPublish(url, false, data, null);
             })
             .catch(function(err) {
@@ -2042,7 +2913,323 @@ export class WebCompiler {
           return entry.promise;
         }
 
+        function __novaLoadMore(key, url) {
+          if (!key || !window.__nova_state[key]) return false;
+          if (__novaLoadMoreBusy[key]) return false;
+          var current = window.__nova_state[key];
+          var cursor = current.nextCursor;
+          if (cursor === undefined || cursor === null) cursor = __novaCursorOf(current.data);
+          if (cursor === undefined || cursor === null || cursor === '') return false;
+          var base = url || __novaLoadUrls[key] || '';
+          if (!base) return false;
+          if (base.indexOf('http://') !== 0 && base.indexOf('https://') !== 0 && base.charAt(0) !== '/') return false;
+          var target = base.indexOf('{cursor}') !== -1
+            ? base.split('{cursor}').join(encodeURIComponent(String(cursor)))
+            : base + (base.indexOf('?') === -1 ? '?' : '&') + 'cursor=' + encodeURIComponent(String(cursor));
+
+          __novaLoadMoreBusy[key] = true;
+          window.setNovaState(key, Object.assign({}, current, {
+            loading: false,
+            loadingMore: true,
+            error: null,
+          }), true, 'loadMore ' + target);
+
+          fetch(target, {
+            headers: { accept: 'application/json' },
+            credentials: 'same-origin',
+          })
+            .then(function(res) {
+              if (!res.ok) {
+                var err = new Error('The request to ' + target + ' failed with status ' + res.status + '.');
+                err.status = res.status;
+                throw err;
+              }
+              return res.json();
+            })
+            .then(function(data) {
+              var merged = __novaWithRows(current.data, __novaRowsOf(data), __novaCursorOf(data));
+              var cacheUrl = __novaLoadUrls[key] || base;
+              var entry = __novaCacheEntry(cacheUrl);
+              entry.data = merged;
+              entry.error = null;
+              entry.at = Date.now();
+              __novaPublish(cacheUrl, false, merged, null);
+              if (!entry.keys[key]) {
+                window.setNovaState(key, __novaStateOf(cacheUrl, key, false, merged, null), true, 'loadMore ' + target);
+              }
+            })
+            .catch(function(err) {
+              window.setNovaState(key, Object.assign({}, window.__nova_state[key], {
+                loading: false,
+                loadingMore: false,
+                error: err && err.message ? err.message : String(err),
+              }), true, 'loadMore ' + target);
+            })
+            .then(function() {
+              delete __novaLoadMoreBusy[key];
+            });
+          return true;
+        }
+
+        // Form validation. A form with validate: "errors" keeps a map of
+        // field name -> message in that state key; the same validation also
+        // blocks a submit even when the form has no state key.
+        function __novaFormFields(form) {
+          if (!form || typeof form.querySelectorAll !== 'function') return [];
+          var all = form.querySelectorAll('input, textarea, select');
+          var fields = [];
+          for (var i = 0; i < all.length; i++) {
+            var field = all[i];
+            var type = (field.type || '').toString().toLowerCase();
+            if (type === 'submit' || type === 'button' || type === 'reset' || type === 'image') continue;
+            if (field.disabled) continue;
+            fields.push(field);
+          }
+          return fields;
+        }
+
+        function __novaFieldKey(field) {
+          if (!field || typeof field.getAttribute !== 'function') return '';
+          var name = field.getAttribute('name');
+          if (!name) name = field.getAttribute('data-nova-model');
+          if (!name) name = field.id || '';
+          return name || '';
+        }
+
+        function __novaFieldMessage(field) {
+          if (field.validationMessage) return field.validationMessage;
+          var validity = field.validity || {};
+          if (validity.valueMissing) return 'This field is required.';
+          if (validity.typeMismatch) return 'Enter a valid value.';
+          if (validity.patternMismatch) return 'Use the requested format.';
+          if (validity.tooShort) return 'This value is too short.';
+          if (validity.tooLong) return 'This value is too long.';
+          if (validity.rangeUnderflow) return 'This value is too small.';
+          if (validity.rangeOverflow) return 'This value is too large.';
+          if (validity.stepMismatch) return 'Enter a valid step.';
+          if (validity.badInput) return 'Enter a valid number.';
+          return 'This field is invalid.';
+        }
+
+        function __novaValidateForm(form) {
+          var fields = __novaFormFields(form);
+          var errors = {};
+          var invalid = [];
+          var firstInvalid = null;
+          for (var i = 0; i < fields.length; i++) {
+            var field = fields[i];
+            var valid = true;
+            if (typeof field.checkValidity === 'function') {
+              try { valid = field.checkValidity(); } catch (e) { valid = true; }
+            }
+            if (valid) {
+              if (typeof field.removeAttribute === 'function') {
+                field.removeAttribute('aria-invalid');
+                field.removeAttribute('data-nova-invalid');
+              }
+              continue;
+            }
+            var key = __novaFieldKey(field);
+            var message = __novaFieldMessage(field);
+            if (key) errors[key] = message;
+            invalid.push({ name: key, message: message });
+            if (!firstInvalid) firstInvalid = field;
+            if (typeof field.setAttribute === 'function') {
+              field.setAttribute('aria-invalid', 'true');
+              field.setAttribute('data-nova-invalid', 'true');
+            }
+          }
+          var stateKey = form && typeof form.getAttribute === 'function' ? form.getAttribute('data-nova-validate') : '';
+          if (stateKey) window.setNovaState(stateKey, errors, false, 'validate ' + stateKey);
+          return { valid: invalid.length === 0, errors: errors, invalid: invalid, firstInvalid: firstInvalid };
+        }
+
+        function __novaValidateEvent(event) {
+          var field = event && event.target ? event.target : null;
+          if (!field || typeof field.closest !== 'function') return;
+          var form = field.closest('form[data-nova-validate]');
+          if (form) __novaValidateForm(form);
+        }
+
+        function __novaClone(value) {
+          try { return JSON.parse(JSON.stringify(value)); } catch (e) { return value; }
+        }
+
+        // ------------------------------------------------------------------
+        // Offline and queued writes (F-22)
+        // ------------------------------------------------------------------
+        // A write that cannot reach the network is not lost: it is queued
+        // and sent when the browser is back online.
+        var __novaWriteQueue = [];
+        var __novaQueueKey = 'nova:write-queue';
+
+        function __novaIsOffline() {
+          try {
+            return !!(window.navigator && window.navigator.onLine === false);
+          } catch (e) {
+            return false;
+          }
+        }
+
+        function __novaQueueStore() {
+          try {
+            if (!window.localStorage) return;
+            window.localStorage.setItem(__novaQueueKey, JSON.stringify(__novaWriteQueue));
+          } catch (e) {}
+        }
+
+        function __novaQueueLoad() {
+          try {
+            if (!window.localStorage) return;
+            var raw = window.localStorage.getItem(__novaQueueKey);
+            if (!raw) return;
+            var parsed = JSON.parse(raw);
+            if (Array.isArray(parsed)) __novaWriteQueue = parsed;
+          } catch (e) {}
+        }
+
+        function __novaQueueWrite(url, body, method) {
+          __novaWriteQueue.push({ url: url, body: body, method: method || 'POST', at: Date.now() });
+          __novaQueueStore();
+          window.dispatchEvent(new CustomEvent('nova:write-queued', {
+            detail: {
+              code: '${DiagnosticCodes.RUN_WRITE_QUEUED}',
+              url: url,
+              queued: __novaWriteQueue.length,
+              offline: __novaIsOffline()
+            },
+            bubbles: true
+          }));
+          return true;
+        }
+
+        function __novaSendQueued(entry) {
+          return fetch(entry.url, {
+            method: entry.method || 'POST',
+            headers: { 'content-type': 'application/json', accept: 'application/json' },
+            credentials: 'same-origin',
+            body: entry.body
+          }).then(function(res) {
+            return { ok: !!res && res.ok, status: res ? res.status : 0 };
+          });
+        }
+
+        // The queue is flushed when the browser is back online.
+        window.__nova_flush_queue = function() {
+          if (__novaWriteQueue.length === 0) return 0;
+          if (__novaIsOffline()) return 0;
+          var pending = __novaWriteQueue.slice();
+          __novaWriteQueue = [];
+          __novaQueueStore();
+          var flushed = 0;
+          var chain = Promise.resolve();
+          for (var i = 0; i < pending.length; i++) {
+            (function(entry) {
+              chain = chain.then(function() {
+                return __novaSendQueued(entry).then(function(result) {
+                  if (!result.ok) {
+                    // The server is still refusing it: keep the write queued.
+                    __novaWriteQueue.push(entry);
+                    __novaQueueStore();
+                    window.dispatchEvent(new CustomEvent('nova:write-failed', {
+                      detail: { url: entry.url, status: result.status },
+                      bubbles: true
+                    }));
+                    return;
+                  }
+                  flushed++;
+                  window.dispatchEvent(new CustomEvent('nova:write-replayed', {
+                    detail: { url: entry.url },
+                    bubbles: true
+                  }));
+                }).catch(function() {
+                  __novaWriteQueue.push(entry);
+                  __novaQueueStore();
+                });
+              });
+            })(pending[i]);
+          }
+          return pending.length;
+        };
+
+        if (window.addEventListener) {
+          window.addEventListener('online', function() {
+            window.dispatchEvent(new CustomEvent('nova:online', { detail: {}, bubbles: true }));
+            window.__nova_flush_queue();
+          });
+          window.addEventListener('offline', function() {
+            window.dispatchEvent(new CustomEvent('nova:offline', { detail: {}, bubbles: true }));
+          });
+        }
+        __novaQueueLoad();
+
+        // Optimistic update: optimistic(key, value, "/api/...") writes the
+        // value first, then rolls it back when the server refuses the write.
+        function __novaOptimistic(key, value, url) {
+          if (!key || !url) return false;
+          if (url.indexOf('http://') !== 0 && url.indexOf('https://') !== 0 && url.charAt(0) !== '/') return false;
+          var previous = __novaClone(window.__nova_state[key]);
+          var next = __novaClone(value);
+          window.setNovaState(key, next, false, 'optimistic ' + url);
+          var body = null;
+          try { body = JSON.stringify(next); } catch (e) { body = JSON.stringify({ value: next }); }
+          if (__novaIsOffline()) {
+            // The browser knows it is offline: the write waits in the queue.
+            __novaQueueWrite(url, body, 'POST');
+            return true;
+          }
+          fetch(url, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json', accept: 'application/json' },
+            credentials: 'same-origin',
+            body: body
+          })
+            .then(function(res) {
+              if (!res.ok) {
+                var err = new Error('The request to ' + url + ' failed with status ' + res.status + '.');
+                err.status = res.status;
+                throw err;
+              }
+              if (typeof res.text === 'function') return res.text();
+              if (typeof res.json === 'function') return res.json();
+              return null;
+            })
+            .then(function(data) {
+              if (typeof data === 'string' && data) {
+                try { data = JSON.parse(data); } catch (e) { data = null; }
+              }
+              if (data && typeof data === 'object' && data.ok === false) {
+                throw new Error(data.error || 'The server refused the update.');
+              }
+              window.dispatchEvent(new CustomEvent('nova:optimistic-commit', {
+                detail: { key: key, value: next, previous: previous, url: url, data: data },
+                bubbles: true
+              }));
+            })
+            .catch(function(err) {
+              // A failure without a status is the network: the write is
+              // queued rather than rolled back.
+              if (!err || err.status === undefined) {
+                __novaQueueWrite(url, body, 'POST');
+                return;
+              }
+              window.setNovaState(key, previous, false, 'optimistic rollback ' + url);
+              window.dispatchEvent(new CustomEvent('nova:optimistic-rollback', {
+                detail: {
+                  key: key,
+                  value: previous,
+                  optimistic: next,
+                  url: url,
+                  error: err && err.message ? err.message : String(err)
+                },
+                bubbles: true
+              }));
+            });
+          return true;
+        }
+
         window.__nova_load = function(url, key) {
+          __novaLoadUrls[key] = url;
           var entry = __novaCacheEntry(url);
           entry.keys[key] = true;
 
@@ -2056,12 +3243,15 @@ export class WebCompiler {
           return __novaStateOf(url, key, !hasData, hasData ? entry.data : null, entry.error);
         };
 
+        window.__nova_load_more = __novaLoadMore;
+
         // ------------------------------------------------------------------
         // Client-side routing
         // ------------------------------------------------------------------
-        // The compiler emits every route's markup as a template, so the app
-        // switches the route without a reload: the query cache - and with it
-        // the data that was already fetched - survives the navigation.
+        // The compiler emits every route's markup as a template (or, in a
+        // split build, as a file the runtime fetches), so the app switches
+        // the route without a reload: the query cache - and with it the data
+        // that was already fetched - survives the navigation.
         function __novaRouteHolder() {
           var holder = document.querySelector('[data-nova-route-templates]');
           if (holder) return holder;
@@ -2077,16 +3267,33 @@ export class WebCompiler {
           return holder;
         }
 
-        window.__nova_navigate = function(route, push) {
-          var tpl = document.querySelector('template[data-nova-route="' + route + '"]');
-          if (!tpl) {
-            window.location.href = route;
-            return;
+        // The fetched fragments of a split build, kept for the session.
+        window.__nova_fragments = {};
+        var __novaNavToken = 0;
+
+        // The route's own state: keys the page has not seen yet are seeded,
+        // so a binding in the route has a value, and its data sources start
+        // through the query cache (a repeat visit is served from the cache).
+        function __novaApplyRouteState(info) {
+          var state = (info && info.state) || {};
+          for (var key in state) {
+            if (!Object.prototype.hasOwnProperty.call(window.__nova_state, key)) {
+              // A copy: the page mutates its own state, not the route table.
+              window.__nova_state[key] = __novaClone(state[key]);
+            }
           }
+          var loads = (info && info.loads) || {};
+          for (var loadKey in loads) {
+            window.__nova_state[loadKey] = window.__nova_load(loads[loadKey], loadKey);
+          }
+        }
+
+        function __novaSwapRoute(route, html, info, push) {
+          __novaApplyRouteState(info);
           var holder = __novaRouteHolder();
           var content = document.createElement('div');
           content.setAttribute('data-nova-route-content', '');
-          content.innerHTML = tpl.innerHTML;
+          content.innerHTML = html;
           var body = document.body;
           var keep = [];
           for (var i = 0; i < body.children.length; i++) {
@@ -2106,14 +3313,48 @@ export class WebCompiler {
           if (push !== false && window.history && window.history.pushState) {
             window.history.pushState({ route: route }, '', route);
           }
-          // The data the route needs is loaded (and prefetched) through the
-          // query cache, so it is there when the route appears.
+          // The route's runtime parts (branches, repeats, bindings) follow
+          // the state, the same way the first page's do.
+          try { __novaApplyRuntimeParts(content); } catch (e) {}
+          try { __novaRefreshBindings(content, undefined); } catch (e) {}
+          window.dispatchEvent(new CustomEvent('nova:navigated', {
+            detail: { route: route },
+            bubbles: true
+          }));
+        }
+
+        window.__nova_navigate = function(route, push) {
           var info = (window.__nova_routes || {})[route];
-          if (info && info.loads) {
-            for (var k = 0; k < info.loads.length; k++) {
-              window.__nova_prefetch(info.loads[k]);
-            }
+          var tpl = document.querySelector('template[data-nova-route="' + route + '"]');
+          if (!tpl && !(info && info.src)) {
+            window.location.href = route;
+            return;
           }
+          if (tpl) {
+            __novaSwapRoute(route, tpl.innerHTML, info, push);
+            return;
+          }
+          // A split build: the route is a file, fetched once and kept.
+          var cached = window.__nova_fragments[route];
+          if (typeof cached === 'string') {
+            __novaSwapRoute(route, cached, info, push);
+            return;
+          }
+          var token = ++__novaNavToken;
+          fetch(info.src)
+            .then(function(res) {
+              if (!res.ok) throw new Error('The route ' + route + ' failed with status ' + res.status + '.');
+              return res.text();
+            })
+            .then(function(text) {
+              if (token !== __novaNavToken) return;
+              window.__nova_fragments[route] = text;
+              __novaSwapRoute(route, text, info, push);
+            })
+            .catch(function() {
+              // The fragment could not be fetched: a full navigation gets it.
+              if (token === __novaNavToken) window.location.href = route;
+            });
         };
 
         // The capture phase, like the Studio's element picker: the picker
@@ -2125,24 +3366,38 @@ export class WebCompiler {
           if (link.getAttribute('target')) return;
           var href = link.getAttribute('href') || '';
           if (href.charAt(0) !== '/') return;
-          if (!document.querySelector('template[data-nova-route="' + href + '"]')) return;
+          var info = (window.__nova_routes || {})[href];
+          if (!info && !document.querySelector('template[data-nova-route="' + href + '"]')) return;
           event.preventDefault();
           window.__nova_navigate(href, true);
         }, true);
 
-        // The prefetch: hovering a link warms the cache for the route, so
-        // the data is already there when the route appears.
+        // The prefetch: hovering a link warms the cache for the route (its
+        // fragment and its data), so both are there when the route appears.
+        function __novaPrefetchRoute(href) {
+          var info = (window.__nova_routes || {})[href];
+          if (!info) return;
+          if (info.src && window.__nova_fragments[href] === undefined) {
+            fetch(info.src)
+              .then(function(res) { return res.ok ? res.text() : null; })
+              .then(function(text) {
+                if (typeof text === 'string') window.__nova_fragments[href] = text;
+              })
+              .catch(function() {});
+          }
+          var loads = info.loads || {};
+          for (var key in loads) {
+            window.__nova_prefetch(loads[key]);
+          }
+        }
+
         document.addEventListener('pointerover', function(event) {
           var target = event.target;
           var link = target && target.closest ? target.closest('a[href]') : null;
           if (!link) return;
           var href = link.getAttribute('href') || '';
           if (href.charAt(0) !== '/') return;
-          var info = (window.__nova_routes || {})[href];
-          if (!info || !info.loads) return;
-          for (var i = 0; i < info.loads.length; i++) {
-            window.__nova_prefetch(info.loads[i]);
-          }
+          __novaPrefetchRoute(href);
         }, { passive: true });
 
         document.addEventListener('focusin', function(event) {
@@ -2151,11 +3406,7 @@ export class WebCompiler {
           if (!link) return;
           var href = link.getAttribute('href') || '';
           if (href.charAt(0) !== '/') return;
-          var info = (window.__nova_routes || {})[href];
-          if (!info || !info.loads) return;
-          for (var j = 0; j < info.loads.length; j++) {
-            window.__nova_prefetch(info.loads[j]);
-          }
+          __novaPrefetchRoute(href);
         }, { passive: true });
 
         window.addEventListener('popstate', function() {
@@ -2169,6 +3420,90 @@ export class WebCompiler {
           if (entry.data !== undefined) return;
           __novaFetch(url, '__prefetch__', 0, false);
         };
+
+        // ------------------------------------------------------------------
+        // Invalidation and real-time (F-21)
+        // ------------------------------------------------------------------
+        // A query is invalidated by its URL: the cached value is dropped and
+        // every state that uses it is fetched again. The events of a stream
+        // name the queries they invalidate, so the page refreshes itself.
+        window.__nova_invalidate = function(urls) {
+          var list = Array.isArray(urls) ? urls : [urls];
+          var refreshed = [];
+          for (var i = 0; i < list.length; i++) {
+            var target = String(list[i] || '');
+            if (!target) continue;
+            // The cache is keyed by the full URL, so the queries are matched
+            // by their path: '/api/orders' invalidates the query of
+            // 'https://api.example.com/api/orders' too.
+            var targetPath = __novaUrlPath(target);
+            var matched = [];
+            for (var url in __novaCache) {
+              if (url === target || __novaUrlPath(url) === targetPath) matched.push(url);
+            }
+            for (var m = 0; m < matched.length; m++) {
+              var entry = __novaCacheEntry(matched[m]);
+              entry.data = undefined;
+              entry.error = null;
+              entry.at = 0;
+              for (var key in entry.keys) {
+                __novaFetch(matched[m], key, 0, true);
+              }
+              refreshed.push(matched[m]);
+            }
+          }
+          window.dispatchEvent(new CustomEvent('nova:invalidated', {
+            detail: { urls: refreshed },
+            bubbles: true
+          }));
+          return refreshed;
+        };
+
+        function __novaInvalidateFromEvent(stream, raw) {
+          var names = null;
+          if (raw && typeof raw === 'object') {
+            if (Array.isArray(raw.invalidate)) names = raw.invalidate;
+            else if (typeof raw.invalidate === 'string') names = [raw.invalidate];
+            else if (typeof raw.url === 'string') names = [raw.url];
+          }
+          if (!names && stream && Array.isArray(stream.invalidates)) names = stream.invalidates;
+          if (!names || names.length === 0) return [];
+          return window.__nova_invalidate(names);
+        }
+
+        function __novaConnectStreams() {
+          var config = ${safeJsonForScript(options.realtime ?? null)};
+          if (!config || !Array.isArray(config.streams) || config.streams.length === 0) return;
+          if (typeof EventSource !== 'function') return;
+          for (var i = 0; i < config.streams.length; i++) {
+            (function(stream) {
+              if (!stream || !stream.url) return;
+              var source;
+              try {
+                source = new EventSource(stream.url);
+              } catch (e) {
+                return;
+              }
+              source.addEventListener('message', function(event) {
+                var payload = null;
+                try {
+                  payload = JSON.parse(event.data);
+                } catch (e) {
+                  payload = event.data;
+                }
+                __novaInvalidateFromEvent(stream, payload);
+              });
+              source.addEventListener('error', function() {
+                window.dispatchEvent(new CustomEvent('nova:stream-error', {
+                  detail: { url: stream.url },
+                  bubbles: true
+                }));
+              });
+              window.__nova_streams = window.__nova_streams || [];
+              window.__nova_streams.push(source);
+            })(config.streams[i]);
+          }
+        }
 
         function __novaSafeAttrValue(prop, value) {
           var p = String(prop).toLowerCase();
@@ -2203,11 +3538,20 @@ export class WebCompiler {
 
         function __novaSubstitute(template) {
           var res = template;
-          res.replace(/\\{([A-Za-z0-9_.]+)\\}/g, function(match, name) {
+          res = res.replace(/\\{([A-Za-z0-9_.]+)\\}/g, function(match, name) {
             var value = __novaResolve(name);
             return value === undefined || value === null ? match : String(value);
           });
           return res;
+        }
+
+        function __novaEscapeHtml(value) {
+          return String(value)
+            .replace(/&/g, '&amp;')
+            .replace(/</g, '&lt;')
+            .replace(/>/g, '&gt;')
+            .replace(/"/g, '&quot;')
+            .replace(/'/g, '&#39;');
         }
 
         // ------------------------------------------------------------------
@@ -2234,10 +3578,17 @@ export class WebCompiler {
           return curr;
         }
 
-        function __novaSubstituteIn(template, scope) {
+        function __novaSubstituteText(template, scope) {
           return String(template).replace(/\\{([A-Za-z0-9_.]+)\\}/g, function(match, name) {
             var value = __novaResolveIn(scope, name);
             return value === undefined || value === null ? match : String(value);
+          });
+        }
+
+        function __novaSubstituteIn(template, scope) {
+          return String(template).replace(/\\{([A-Za-z0-9_.]+)\\}/g, function(match, name) {
+            var value = __novaResolveIn(scope, name);
+            return value === undefined || value === null ? match : __novaEscapeHtml(value);
           });
         }
 
@@ -2293,31 +3644,395 @@ export class WebCompiler {
           return !!__novaValue(e, scope);
         }
 
-        function __novaApplyRuntimeParts() {
+        // ------------------------------------------------------------------
+        // Tables: sort and filter the rendered rows
+        // ------------------------------------------------------------------
+        // The table controller is declarative: table(sort: "sort",
+        // filter: "query") names the state keys, and the runtime reorders or
+        // hides the rows that are already in the DOM. It does not rebuild the
+        // page and it does not need a second copy of the data.
+        function __novaTableCells(row) {
+          var cells = row.querySelectorAll('[data-nova-cell], [data-nova-header-cell]');
+          if (!cells || !cells.length) cells = row.children || [];
+          return cells;
+        }
+
+        function __novaTableRows(table) {
+          var all = table.querySelectorAll('tr[data-nova-row]');
+          var rows = [];
+          for (var i = 0; i < all.length; i++) {
+            var row = all[i];
+            if (row.closest && row.closest('[data-nova-table]') !== table) continue;
+            if (row.querySelector('[data-nova-header-cell]')) continue;
+            rows.push(row);
+          }
+          return rows;
+        }
+
+        function __novaTableCellText(row, index) {
+          var cells = __novaTableCells(row);
+          var cell = cells[index];
+          return cell ? String(cell.textContent || '') : '';
+        }
+
+        function __novaTableCompare(a, b) {
+          var an = Number(a);
+          var bn = Number(b);
+          if (a !== '' && b !== '' && !isNaN(an) && !isNaN(bn)) return an - bn;
+          return String(a).localeCompare(String(b), undefined, { numeric: true, sensitivity: 'base' });
+        }
+
+        function __novaTableApply(table, scope) {
+          if (!table) return;
+          // A virtual table owns its own window of rows; the controller must
+          // not sort or hide that window as if it were the whole collection.
+          if (table.querySelector && table.querySelector('[data-nova-virtual]')) return;
+
+          var filterKey = table.getAttribute('data-nova-table-filter');
+          var sortKey = table.getAttribute('data-nova-table-sort');
+          var orderKey = table.getAttribute('data-nova-table-order');
+          var rawQuery = filterKey ? __novaResolveIn(scope, filterKey) : '';
+          var query = rawQuery === undefined || rawQuery === null ? '' : String(rawQuery).toLowerCase();
+          var rows = __novaTableRows(table);
+          var i;
+
+          for (i = 0; i < rows.length; i++) {
+            var text = String(rows[i].textContent || '').toLowerCase();
+            if (!query || text.indexOf(query) !== -1) {
+              rows[i].removeAttribute('hidden');
+              rows[i].setAttribute('data-nova-match', '');
+            } else {
+              rows[i].setAttribute('hidden', '');
+              rows[i].removeAttribute('data-nova-match');
+            }
+          }
+
+          if (sortKey) {
+            var rawColumn = __novaResolveIn(scope, sortKey);
+            var column = parseInt(rawColumn, 10);
+            if (!isNaN(column)) {
+              var direction = orderKey
+                ? String(__novaResolveIn(scope, orderKey) || 'asc').toLowerCase()
+                : String(table.getAttribute('data-nova-table-direction') || 'asc').toLowerCase();
+              if (direction !== 'desc') direction = 'asc';
+
+              rows.sort(function(a, b) {
+                var cmp = __novaTableCompare(__novaTableCellText(a, column), __novaTableCellText(b, column));
+                return direction === 'desc' ? -cmp : cmp;
+              });
+
+              if (rows.length > 0 && rows[0].parentNode) {
+                var parent = rows[0].parentNode;
+                for (i = 0; i < rows.length; i++) parent.appendChild(rows[i]);
+              }
+
+              var headers = table.querySelectorAll('[data-nova-header-cell]');
+              for (i = 0; i < headers.length; i++) {
+                var header = headers[i];
+                if (header.closest && header.closest('[data-nova-table]') !== table) continue;
+                var headerRow = header.parentNode;
+                var index = -1;
+                if (headerRow) {
+                  var children = headerRow.children || [];
+                  for (var c = 0; c < children.length; c++) {
+                    if (children[c] === header) { index = c; break; }
+                  }
+                }
+                if (index === column) header.setAttribute('aria-sort', direction === 'desc' ? 'descending' : 'ascending');
+                else header.removeAttribute('aria-sort');
+              }
+            }
+          }
+
+          var pageKey = table.getAttribute('data-nova-table-page');
+          if (!pageKey) return;
+          var pageSizeKey = table.getAttribute('data-nova-table-page-size');
+          var perPage = pageSizeKey ? parseInt(__novaResolveIn(scope, pageSizeKey), 10) : 10;
+          if (isNaN(perPage) || perPage < 1) perPage = 10;
+          var rawPage = parseInt(__novaResolveIn(scope, pageKey), 10);
+          var page = isNaN(rawPage) ? 1 : rawPage;
+          if (page < 1) page = 1;
+
+          var matched = [];
+          for (i = 0; i < rows.length; i++) {
+            if (rows[i].hasAttribute('data-nova-match')) matched.push(rows[i]);
+          }
+          var totalPages = Math.max(1, Math.ceil(matched.length / perPage));
+          if (page > totalPages) page = totalPages;
+          if (String(page) !== String(__novaResolveIn(scope, pageKey)) && window.setNovaState) {
+            window.setNovaState(pageKey, page, false, 'table page');
+          }
+          var start = (page - 1) * perPage;
+          var end = start + perPage;
+          for (i = 0; i < rows.length; i++) {
+            var pos = matched.indexOf(rows[i]);
+            if (pos >= start && pos < end) rows[i].removeAttribute('hidden');
+            else if (pos >= 0) rows[i].setAttribute('hidden', '');
+          }
+        }
+
+        // ------------------------------------------------------------------
+        // Virtualization: a long loop keeps only a window of rows in the DOM
+        // ------------------------------------------------------------------
+        // A loop declared as for (row in rows, virtual: "44") renders the
+        // rows around the viewport and replaces them as the container
+        // scrolls. Two spacer rows preserve the scroll height, so the
+        // scrollbar behaves as if the whole collection were present.
+        function __novaVirtualConfig(loop) {
+          var rawHeight = parseFloat(loop.getAttribute('data-nova-virtual') || '');
+          if (isNaN(rawHeight) || rawHeight <= 0) return null;
+          var rawOverscan = parseInt(loop.getAttribute('data-nova-virtual-overscan') || '3', 10);
+          if (isNaN(rawOverscan) || rawOverscan < 0) rawOverscan = 3;
+          return { itemHeight: rawHeight, overscan: rawOverscan };
+        }
+
+        function __novaVirtualCollection(loop, scope) {
+          var collection = __novaResolveIn(scope, loop.getAttribute('data-nova-for') || '');
+          if (typeof collection === 'number') {
+            var count = collection;
+            collection = [];
+            for (var q = 0; q < count; q++) collection.push(q + 1);
+          } else if (collection && !Array.isArray(collection) && typeof collection === 'object') {
+            collection = Object.keys(collection).map(function(key) { return collection[key]; });
+          }
+          if (!Array.isArray(collection)) collection = [];
+          return collection;
+        }
+
+        function __novaVirtualViewport(loop) {
+          var node = loop.parentNode;
+          while (node && node.nodeType === 1) {
+            var style = window.getComputedStyle ? window.getComputedStyle(node) : null;
+            var overflowY = style ? style.overflowY : '';
+            if ((overflowY === 'auto' || overflowY === 'scroll' || overflowY === 'overlay') && node.clientHeight > 0) {
+              var rect = node.getBoundingClientRect ? node.getBoundingClientRect() : { top: 0 };
+              return { node: node, top: rect.top || 0, height: node.clientHeight };
+            }
+            node = node.parentNode;
+          }
+          return {
+            node: null,
+            top: 0,
+            height: window.innerHeight || (document.documentElement && document.documentElement.clientHeight) || 600
+          };
+        }
+
+        function __novaVirtualItemHtml(state, index, item) {
+          var itemScope = __novaScope(state.scope);
+          itemScope[state.each] = item;
+          itemScope[state.each + '_index'] = index;
+          itemScope['index'] = index;
+          var piece = __novaSubstituteIn(state.body, itemScope);
+          if (!document.createElement) return piece;
+          var holder = document.createElement(state.tableRows ? 'tbody' : 'div');
+          holder.innerHTML = piece;
+          __novaApplyRuntimeParts(holder, itemScope);
+          __novaRefreshBindings(holder, itemScope);
+          var descendants = holder.querySelectorAll('*');
+          var urlAttrs = ['href', 'src', 'action', 'formaction', 'poster', 'data', 'background', 'cite', 'xlink:href', 'codebase'];
+          for (var d = 0; d < descendants.length; d++) {
+            for (var a = 0; a < urlAttrs.length; a++) {
+              var attr = urlAttrs[a];
+              if (descendants[d].hasAttribute && descendants[d].hasAttribute(attr)) {
+                descendants[d].setAttribute(attr, __novaSafeAttrValue(attr, descendants[d].getAttribute(attr)));
+              }
+            }
+          }
+          return holder.innerHTML;
+        }
+
+        function __novaVirtualRange(loop, state) {
+          var total = state.collection.length;
+          var view = __novaVirtualViewport(loop);
+          var rect = loop.getBoundingClientRect ? loop.getBoundingClientRect() : { top: 0 };
+          var startPx = view.node ? (view.top - (rect.top || 0)) : -(rect.top || 0);
+          if (!isFinite(startPx) || startPx < 0) startPx = 0;
+          var endPx = startPx + view.height;
+          var start = Math.floor(startPx / state.itemHeight) - state.overscan;
+          var end = Math.ceil(endPx / state.itemHeight) + state.overscan;
+          if (start < 0) start = 0;
+          if (end > total) end = total;
+          if (end < start) end = start;
+          return { start: start, end: end };
+        }
+
+        function __novaVirtualBind(loop, state) {
+          if (state.bound) return;
+          state.bound = true;
+          state.handler = function() {
+            if (state.frame) return;
+            var run = function() {
+              state.frame = 0;
+              __novaVirtualRender(loop, state.scope, false);
+            };
+            if (window.requestAnimationFrame) state.frame = window.requestAnimationFrame(run);
+            else state.frame = window.setTimeout ? window.setTimeout(run, 16) : 0;
+          };
+          var view = __novaVirtualViewport(loop);
+          state.container = view.node;
+          if (view.node && view.node.addEventListener) {
+            view.node.addEventListener('scroll', state.handler, { passive: true });
+          } else if (window.addEventListener) {
+            window.addEventListener('scroll', state.handler, { passive: true });
+          }
+          if (window.addEventListener) window.addEventListener('resize', state.handler);
+        }
+
+        function __novaVirtualRender(loop, scope, force) {
+          var config = __novaVirtualConfig(loop);
+          if (!config) return false;
+          var body = loop.querySelector('template[data-nova-for-body]');
+          if (!body) return false;
+          var tableRows = loop.hasAttribute('data-nova-for-table-body');
+          var content = tableRows ? loop : loop.querySelector('[data-nova-for-content]');
+          if (!content) return false;
+
+          var state = loop.__novaVirtualState;
+          if (!state) {
+            state = { range: null, bound: false, frame: 0 };
+            loop.__novaVirtualState = state;
+          }
+          state.itemHeight = config.itemHeight;
+          state.overscan = config.overscan;
+          state.each = loop.getAttribute('data-nova-each') || 'item';
+          state.tableRows = tableRows;
+          state.scope = scope;
+          state.body = body.innerHTML;
+          state.collection = __novaVirtualCollection(loop, scope);
+
+          var range = __novaVirtualRange(loop, state);
+          if (
+            !force &&
+            state.range &&
+            state.range.start === range.start &&
+            state.range.end === range.end &&
+            state.range.total === state.collection.length
+          ) {
+            __novaVirtualBind(loop, state);
+            return true;
+          }
+          state.range = { start: range.start, end: range.end, total: state.collection.length };
+
+          var html = '';
+          for (var i = range.start; i < range.end; i++) {
+            html += __novaVirtualItemHtml(state, i, state.collection[i]);
+          }
+          var top = range.start * state.itemHeight;
+          var bottom = Math.max(0, (state.collection.length - range.end) * state.itemHeight);
+
+          if (tableRows) {
+            var columns = 1;
+            var table = loop.closest ? loop.closest('[data-nova-table]') : null;
+            if (table) {
+              var header = table.querySelector('[data-nova-header-cell]');
+              var headerRow = header ? header.parentNode : null;
+              if (headerRow && headerRow.children) columns = headerRow.children.length || 1;
+            }
+            html =
+              '<tr data-nova-virtual-spacer="top" aria-hidden="true"><td colspan="' + columns + '" style="height:' + top + 'px;padding:0;border:0;"></td></tr>' +
+              html +
+              '<tr data-nova-virtual-spacer="bottom" aria-hidden="true"><td colspan="' + columns + '" style="height:' + bottom + 'px;padding:0;border:0;"></td></tr>' +
+              '<template data-nova-for-body>' + state.body + '</template>';
+          } else {
+            html =
+              '<div data-nova-virtual-spacer="top" aria-hidden="true" style="height:' + top + 'px"></div>' +
+              html +
+              '<div data-nova-virtual-spacer="bottom" aria-hidden="true" style="height:' + bottom + 'px"></div>';
+          }
+          content.innerHTML = html;
+          __novaVirtualBind(loop, state);
+          return true;
+        }
+
+        window.__nova_virtual_render = __novaVirtualRender;
+
+        document.addEventListener('click', function(event) {
+          var target = event.target;
+          var cell = target && target.closest ? target.closest('[data-nova-header-cell]') : null;
+          if (!cell) return;
+          var table = cell.closest('[data-nova-table]');
+          if (!table) return;
+          var sortKey = table.getAttribute('data-nova-table-sort');
+          if (!sortKey) return;
+
+          var row = cell.parentNode;
+          var children = row ? row.children || [] : [];
+          var column = -1;
+          for (var i = 0; i < children.length; i++) {
+            if (children[i] === cell) { column = i; break; }
+          }
+          if (column < 0) return;
+
+          var orderKey = table.getAttribute('data-nova-table-order');
+          var current = __novaResolve(sortKey);
+          var direction = orderKey
+            ? String(__novaResolve(orderKey) || 'asc').toLowerCase()
+            : String(table.getAttribute('data-nova-table-direction') || 'asc').toLowerCase();
+          var next = String(current) === String(column) && direction === 'asc' ? 'desc' : 'asc';
+
+          table.setAttribute('data-nova-table-direction', next);
+          if (orderKey) window.setNovaState(orderKey, next, false, 'table sort');
+          window.setNovaState(sortKey, column, false, 'table sort');
+        });
+
+        function __novaRefreshBindings(root, scope) {
+          var els = root.querySelectorAll('[data-nova-bind]');
+          for (var i = 0; i < els.length; i++) {
+            var el = els[i];
+            if (el.closest && el.closest('[data-nova-for]')) continue;
+            var bindingAttr = el.getAttribute('data-nova-bind') || '';
+            var bindings = bindingAttr.split(',');
+            for (var b = 0; b < bindings.length; b++) {
+              var parts = bindings[b].trim().split(':');
+              var prop = parts[0];
+              if (prop === 'content' || prop === 'text') {
+                var tmpl = el.getAttribute('data-nova-tmpl');
+                if (tmpl) el.textContent = __novaSubstituteText(tmpl, scope);
+              } else {
+                var attrTmpl = el.getAttribute('data-nova-tmpl-' + prop);
+                if (attrTmpl) el.setAttribute(prop, __novaSafeAttrValue(prop, __novaSubstituteText(attrTmpl, scope)));
+              }
+            }
+          }
+        }
+
+        function __novaApplyRuntimeParts(root, scope) {
+          root = root || document;
+          scope = scope || __novaScope();
+
           // The conditions: show the branch whose condition holds.
-          var nodes = document.querySelectorAll('[data-nova-if]');
+          var nodes = root.querySelectorAll('[data-nova-if]');
           for (var i = 0; i < nodes.length; i++) {
             var node = nodes[i];
             var content = node.querySelector('[data-nova-if-content]');
             if (!content) continue;
-            var holds = __novaEvalCondition(node.getAttribute('data-nova-if') || '', __novaScope());
+            var holds = __novaEvalCondition(node.getAttribute('data-nova-if') || '', scope);
             var branch = holds ? 'then' : 'else';
             if (content.getAttribute('data-nova-branch') === branch) continue;
             var tpl = node.querySelector('template[data-nova-branch="' + branch + '"]');
             if (!tpl) continue;
             content.innerHTML = tpl.innerHTML;
             content.setAttribute('data-nova-branch', branch);
+            __novaApplyRuntimeParts(content, scope);
+            __novaRefreshBindings(content, scope);
           }
 
           // The repeats: one copy of the body per item.
-          var loops = document.querySelectorAll('[data-nova-for]');
+          var loops = root.querySelectorAll('[data-nova-for]');
           for (var j = 0; j < loops.length; j++) {
             var loop = loops[j];
+            if (loop.hasAttribute('data-nova-virtual')) {
+              __novaVirtualRender(loop, scope, true);
+              continue;
+            }
+            var tableRows = loop.hasAttribute('data-nova-for-table-body');
             var loopContent = loop.querySelector('[data-nova-for-content]');
+            if (!loopContent && tableRows) loopContent = loop;
             var body = loop.querySelector('template[data-nova-for-body]');
             if (!loopContent || !body) continue;
+            var bodyTemplate = body.innerHTML;
             var each = loop.getAttribute('data-nova-each') || 'item';
-            var collection = __novaResolveIn(__novaScope(), loop.getAttribute('data-nova-for') || '');
+            var collection = __novaResolveIn(scope, loop.getAttribute('data-nova-for') || '');
             if (typeof collection === 'number') {
               var count = collection;
               collection = [];
@@ -2328,20 +4043,46 @@ export class WebCompiler {
             if (!Array.isArray(collection)) collection = [];
             var html = '';
             for (var m = 0; m < collection.length; m++) {
-              var scope = __novaScope();
-              scope[each] = collection[m];
-              scope[each + '_index'] = m;
-              scope['index'] = m;
-              html += __novaSubstituteIn(body.innerHTML, scope);
+              var itemScope = __novaScope(scope);
+              itemScope[each] = collection[m];
+              itemScope[each + '_index'] = m;
+              itemScope['index'] = m;
+              var piece = __novaSubstituteIn(body.innerHTML, itemScope);
+              if (document.createElement) {
+                var holder = document.createElement(tableRows ? 'tbody' : 'div');
+                holder.innerHTML = piece;
+                __novaApplyRuntimeParts(holder, itemScope);
+                __novaRefreshBindings(holder, itemScope);
+                var descendants = holder.querySelectorAll('*');
+                var urlAttrs = ['href', 'src', 'action', 'formaction', 'poster', 'data', 'background', 'cite', 'xlink:href', 'codebase'];
+                for (var d = 0; d < descendants.length; d++) {
+                  for (var a = 0; a < urlAttrs.length; a++) {
+                    var attr = urlAttrs[a];
+                    if (descendants[d].hasAttribute && descendants[d].hasAttribute(attr)) {
+                      descendants[d].setAttribute(attr, __novaSafeAttrValue(attr, descendants[d].getAttribute(attr)));
+                    }
+                  }
+                }
+                piece = holder.innerHTML;
+              }
+              html += piece;
             }
-            loopContent.innerHTML = html;
+            loopContent.innerHTML = tableRows
+              ? html + '<template data-nova-for-body>' + bodyTemplate + '</template>'
+              : html;
           }
+
+          // The tables follow the state too: the rows are already in the DOM,
+          // so this reorders or hides them instead of rebuilding the table.
+          var tables = root.querySelectorAll('[data-nova-table]');
+          for (var t = 0; t < tables.length; t++) __novaTableApply(tables[t], scope);
         }
 
         // The evaluator and the applier are exposed: a test can drive them,
         // and an app can use the evaluator for its own conditions.
         window.__nova_eval = __novaEvalCondition;
         window.__nova_apply_parts = __novaApplyRuntimeParts;
+        window.__nova_apply_table = __novaTableApply;
 
         // The error boundary: an unexpected error in the runtime must not
         // take the rest of the page with it. The data sources are isolated per
@@ -2364,6 +4105,66 @@ export class WebCompiler {
           } catch (e) {}
         });
 
+        // F-65: the client telemetry ring buffer. Every runtime event lands
+        // here so dev tooling can read the recent history and an embedder can
+        // hook the error names through window.__novaOnError.
+        try {
+          (function () {
+            var subs = [];
+            var buf = [];
+            var seq = 0;
+            var api = {
+              max: 40,
+              startedAt: Date.now(),
+              events: buf,
+              onEvent: function (fn) {
+                try {
+                  if (typeof fn === 'function') {
+                    subs.push(fn);
+                    return function () {
+                      var i = subs.indexOf(fn);
+                      if (i >= 0) subs.splice(i, 1);
+                    };
+                  }
+                } catch (e) {}
+                return function () {};
+              }
+            };
+            window.__novaTelemetry = api;
+            var push = function (name, detail) {
+              try {
+                var data = detail || {};
+                var json = JSON.stringify(data);
+                if (json.length > 2048) {
+                  data = { truncated: true, preview: json.slice(0, 2048) };
+                }
+                var entry = { name: name, at: Date.now(), data: data, seq: ++seq };
+                buf.push(entry);
+                while (buf.length > api.max) buf.shift();
+                if ((name === 'nova:runtime-error' || name === 'nova:stream-error') && typeof window.__novaOnError === 'function') {
+                  try { window.__novaOnError(entry); } catch (e) {}
+                }
+                for (var i = 0; i < subs.length; i++) {
+                  try { subs[i](entry); } catch (e) {}
+                }
+              } catch (e) {}
+            };
+            var names = [
+              'nova:state-changed',
+              'nova:form-result',
+              'nova:runtime-error',
+              'nova:action',
+              'nova:invalidated',
+              'nova:stream-error'
+            ];
+            for (var n = 0; n < names.length; n++) {
+              (function (name) {
+                window.addEventListener(name, function (ev) { push(name, ev && ev.detail); });
+              })(names[n]);
+            }
+          })();
+        } catch (e) {}
+
         window.setNovaState = function(key, val, skipPost, actionName) {
           const oldVal = window.__nova_state[key];
           window.__nova_state[key] = val;
@@ -2372,7 +4173,7 @@ export class WebCompiler {
             const bindings = bindingAttr.split(',');
             bindings.forEach(binding => {
               const [prop, stateKey] = binding.trim().split(':');
-              if (stateKey === key) {
+              if (stateKey === key || stateKey.indexOf(key + '.') === 0) {
                 if (prop === 'content' || prop === 'text') {
                   const tmpl = el.getAttribute('data-nova-tmpl');
                   if (tmpl) {
@@ -2447,6 +4248,32 @@ export class WebCompiler {
           }
         });
 
+        // Theme mode: light, dark, or system. The palette lives in CSS, so a
+        // switch is an attribute change and never a rebuild.
+        function __novaSetTheme(mode) {
+          if (mode !== 'light' && mode !== 'dark' && mode !== 'system') return false;
+          document.documentElement.setAttribute('data-nova-theme', mode);
+          try { localStorage.setItem('nova:theme', mode); } catch (e) {}
+          window.dispatchEvent(new CustomEvent('nova:theme-changed', {
+            detail: { theme: mode },
+            bubbles: true
+          }));
+          return true;
+        }
+        function __novaToggleTheme() {
+          var current = document.documentElement.getAttribute('data-nova-theme') || 'dark';
+          if (current === 'system') {
+            var prefersDark = true;
+            try {
+              prefersDark = !window.matchMedia || window.matchMedia('(prefers-color-scheme: dark)').matches;
+            } catch (e) {}
+            current = prefersDark ? 'dark' : 'light';
+          }
+          return __novaSetTheme(current === 'dark' ? 'light' : 'dark');
+        }
+        window.setNovaTheme = __novaSetTheme;
+        window.toggleNovaTheme = __novaToggleTheme;
+
         function evaluateAction(actionStr) {
           const trimmed = actionStr.trim();
           const opMatch = trimmed.match(/^([a-zA-Z0-9_]+)\\s*(\\+=|-=|\\*=|\\/=)\\s*(-?[0-9.]+)$/);
@@ -2490,6 +4317,48 @@ export class WebCompiler {
             window.setNovaState(key, nextVal, false, actionStr);
             return true;
           }
+
+          // Optimistic update: optimistic(done, true, "/api/todos/1")
+          const optimisticMatch = trimmed.match(/^optimistic\\(\\s*([A-Za-z_][A-Za-z0-9_]*)\\s*,\\s*(.+?)\\s*,\\s*["']([^"']+)["']\\s*\\)$/);
+          if (optimisticMatch) {
+            const key = optimisticMatch[1];
+            const rawValue = optimisticMatch[2].trim();
+            const url = optimisticMatch[3].trim();
+            let value;
+            let resolved = true;
+            if ((rawValue.startsWith('"') && rawValue.endsWith('"')) || (rawValue.startsWith("'") && rawValue.endsWith("'"))) {
+              value = rawValue.slice(1, -1);
+            } else if (rawValue === 'true') {
+              value = true;
+            } else if (rawValue === 'false') {
+              value = false;
+            } else if (rawValue === 'null') {
+              value = null;
+            } else if (!isNaN(Number(rawValue)) && rawValue !== '') {
+              value = Number(rawValue);
+            } else if (/^[A-Za-z_][A-Za-z0-9_]*(\\.[A-Za-z_][A-Za-z0-9_]*)*$/.test(rawValue)) {
+              const parts = rawValue.split('.');
+              value = window.__nova_state[parts[0]];
+              for (let i = 1; i < parts.length && value !== undefined && value !== null; i++) {
+                value = value[parts[i]];
+              }
+              resolved = value !== undefined;
+            } else {
+              resolved = false;
+            }
+            if (resolved) return __novaOptimistic(key, value, url);
+          }
+
+          // Pagination: loadMore(rows) or loadMore(rows, "/api/rows?cursor={cursor}")
+          const loadMoreMatch = trimmed.match(/^loadMore\\(\\s*([A-Za-z_][A-Za-z0-9_]*)\\s*(?:,\\s*["']([^"']+)["']\\s*)?\\)$/);
+          if (loadMoreMatch) {
+            return __novaLoadMore(loadMoreMatch[1], loadMoreMatch[2] || '');
+          }
+
+          // Theme: setTheme('light' | 'dark' | 'system') or toggleTheme()
+          const setThemeMatch = trimmed.match(/^setTheme\\(\\s*["'](light|dark|system)["']\\s*\\)$/);
+          if (setThemeMatch) return window.setNovaTheme(setThemeMatch[1]);
+          if (/^toggleTheme\\(\\s*\\)$/.test(trimmed)) return window.toggleNovaTheme();
 
           // Navigation: navigate('/route') or navigate("path")
           const navMatch = trimmed.match(/^navigate\\(\\s*["']([^"']+)["']\\s*\\)$/);
@@ -2566,10 +4435,12 @@ export class WebCompiler {
         } else {
           try { __novaInitModels(); } catch (e) {}
         }
+        document.addEventListener('input', __novaValidateEvent);
+        document.addEventListener('change', __novaValidateEvent);
         // The data sources are fetched last: the runtime has to exist before
         // the first one publishes its state.
         (function() {
-          var loads = ${safeJsonForScript(options.loads || {})};
+          var loads = Object.assign({}, ${safeJsonForScript(initialStoreLoads(options.stores))}, ${safeJsonForScript(options.loads || {})});
           for (var key in loads) {
             window.__nova_state[key] = window.__nova_load(loads[key], key);
           }
@@ -2578,9 +4449,11 @@ export class WebCompiler {
         if (document.readyState === 'loading') {
           document.addEventListener('DOMContentLoaded', function () {
             try { __novaApplyRuntimeParts(); } catch (e) {}
+            try { __novaConnectStreams(); } catch (e) {}
           });
         } else {
           try { __novaApplyRuntimeParts(); } catch (e) {}
+          try { __novaConnectStreams(); } catch (e) {}
         }
         window.addEventListener('nova:state-changed', function (e) {
           var detail = e && e.detail ? e.detail : {};
@@ -2594,12 +4467,16 @@ export class WebCompiler {
         });
 
         window.__nova_eval_action = evaluateAction;
+        window.__nova_validate_form = __novaValidateForm;
+        window.__nova_clone = __novaClone;
+        window.__nova_queue_write = __novaQueueWrite;
+        window.__nova_is_offline = __novaIsOffline;
       })();
     </script>`
       : "";
 
     const actionDispatcherScript = `
-    <script>
+    <script id="__nova_actions">
       // Nova Declarative Action Dispatcher (Safe event model without inline scripts)
       document.addEventListener('click', (event) => {
         const target = event.target ? event.target.closest('[data-nova-action]') : null;
@@ -2624,6 +4501,34 @@ export class WebCompiler {
         if (!form && !apiForm) return;
         event.preventDefault();
 
+        const target = form || apiForm;
+        const validation = window.__nova_validate_form
+          ? window.__nova_validate_form(target)
+          : { valid: true, errors: {}, invalid: [], firstInvalid: null };
+        if (!validation.valid) {
+          if (typeof target.reportValidity === 'function') {
+            try { target.reportValidity(); } catch (e) {}
+          }
+          if (validation.firstInvalid && typeof validation.firstInvalid.focus === 'function') {
+            try { validation.firstInvalid.focus(); } catch (e) {}
+          }
+          window.dispatchEvent(new CustomEvent('nova:form-invalid', {
+            detail: {
+              errors: validation.errors,
+              fields: validation.invalid,
+              elementId: target.id || null,
+              originalEvent: event,
+              form: target
+            },
+            bubbles: true
+          }));
+          return;
+        }
+        window.dispatchEvent(new CustomEvent('nova:form-valid', {
+          detail: { elementId: target.id || null, originalEvent: event, form: target },
+          bubbles: true
+        }));
+
         if (form) {
           const actionId = form.getAttribute('data-nova-submit');
           if (actionId && window.__nova_eval_action) {
@@ -2637,13 +4542,13 @@ export class WebCompiler {
 
         // A form with an action posts its fields as JSON to that URL, and the
         // response lands in the state named by the 'result' attribute.
-        const target = form || apiForm;
         const url = target && target.getAttribute('action') ? target.getAttribute('action') : '';
         if (!url) return;
         const isRemote = /^https?:\/\//.test(url) || url.charAt(0) === '/';
         if (!isRemote) return;
 
         const resultKey = target.getAttribute('result') || '';
+        const optimisticKey = target.getAttribute('data-nova-optimistic') || '';
         const method = (target.getAttribute('method') || 'post').toLowerCase() === 'get' ? 'GET' : 'POST';
         const payload = {};
         const fields = target.querySelectorAll('input, textarea, select');
@@ -2654,28 +4559,109 @@ export class WebCompiler {
           payload[name] = field.type === 'checkbox' ? field.checked : field.value;
         }
 
+        // The write lands in state before the request leaves. A list state
+        // gets the new record appended; every other state gets the payload.
+        let previousOptimistic;
+        let optimisticValue;
+        if (optimisticKey) {
+          const clone = window.__nova_clone || function(value) {
+            try { return JSON.parse(JSON.stringify(value)); } catch (e) { return value; }
+          };
+          previousOptimistic = clone(window.__nova_state[optimisticKey]);
+          optimisticValue = Array.isArray(previousOptimistic)
+            ? previousOptimistic.concat([payload])
+            : payload;
+          window.setNovaState(optimisticKey, optimisticValue, false, 'form optimistic ' + url);
+        }
+        const rollback = function(err) {
+          if (!optimisticKey) return;
+          window.setNovaState(optimisticKey, previousOptimistic, false, 'form rollback ' + url);
+          window.dispatchEvent(new CustomEvent('nova:optimistic-rollback', {
+            detail: {
+              key: optimisticKey,
+              value: previousOptimistic,
+              optimistic: optimisticValue,
+              url: url,
+              error: err && err.message ? err.message : String(err),
+              form: target
+            },
+            bubbles: true
+          }));
+        };
+
+        const formBody = method === 'GET' ? undefined : JSON.stringify(payload);
+        if (method !== 'GET' && window.__nova_queue_write && window.__nova_is_offline && window.__nova_is_offline()) {
+          // The browser is offline: the write waits in the queue.
+          window.__nova_queue_write(url, formBody, method);
+          window.dispatchEvent(new CustomEvent('nova:form-result', {
+            detail: { ok: false, queued: true, url: url, result: resultKey, optimistic: optimisticKey || null },
+            bubbles: true
+          }));
+          return;
+        }
         fetch(url, {
           method: method,
           headers: { 'content-type': 'application/json', accept: 'application/json' },
           credentials: 'same-origin',
-          body: method === 'GET' ? undefined : JSON.stringify(payload)
+          body: formBody
         })
           .then(function(res) {
-            return res.json().then(function(data) { return { ok: res.ok, data: data }; });
-          })
+            // A rejected fetch is the network; a rejected json() is a bad body.
+            return res.json().then(
+              function(data) { return { ok: res.ok, status: res.status, data: data }; },
+              function(err) { err.network = false; throw err; }
+            );
+          }, function(err) { err.network = true; throw err; })
           .then(function(res) {
+            // F-33: an expired session is a distinct refusal — the auth
+            // runtime turns it into an event and possibly a login redirect.
+            if (window.__novaHandleAuth) window.__novaHandleAuth(res.status, url);
+            const refused = !res.ok || (res.data && typeof res.data === 'object' && res.data.ok === false);
+            if (refused) {
+              rollback(new Error((res.data && res.data.error) || ('The form request to ' + url + ' was refused.')));
+              if (resultKey && resultKey !== optimisticKey) {
+                window.setNovaState(resultKey, res.data, false, 'form ' + url);
+              }
+              window.dispatchEvent(new CustomEvent('nova:form-result', {
+                detail: { ok: false, data: res.data, url: url, result: resultKey, optimistic: optimisticKey || null },
+                bubbles: true
+              }));
+              return;
+            }
             if (resultKey) window.setNovaState(resultKey, res.data, false, 'form ' + url);
+            if (optimisticKey) {
+              window.dispatchEvent(new CustomEvent('nova:optimistic-commit', {
+                detail: { key: optimisticKey, value: optimisticValue, previous: previousOptimistic, url: url, data: res.data, form: target },
+                bubbles: true
+              }));
+            }
             window.dispatchEvent(new CustomEvent('nova:form-result', {
-              detail: { ok: res.ok, data: res.data, url: url, result: resultKey },
+              detail: { ok: true, data: res.data, url: url, result: resultKey, optimistic: optimisticKey || null },
               bubbles: true
             }));
           })
           .catch(function(err) {
-            if (resultKey) {
+            // The network is down: the write is queued, not lost.
+            if (err && err.network === true && window.__nova_queue_write && method !== 'GET') {
+              window.__nova_queue_write(url, formBody, method);
+              window.dispatchEvent(new CustomEvent('nova:form-result', {
+                detail: { ok: false, queued: true, url: url, result: resultKey, optimistic: optimisticKey || null },
+                bubbles: true
+              }));
+              return;
+            }
+            rollback(err);
+            if (resultKey && resultKey !== optimisticKey) {
               window.setNovaState(resultKey, { error: err && err.message ? err.message : String(err) }, false, 'form ' + url);
             }
             window.dispatchEvent(new CustomEvent('nova:form-result', {
-              detail: { ok: false, error: err && err.message ? err.message : String(err), url: url, result: resultKey },
+              detail: {
+                ok: false,
+                error: err && err.message ? err.message : String(err),
+                url: url,
+                result: resultKey,
+                optimistic: optimisticKey || null
+              },
               bubbles: true
             }));
           });
@@ -2683,16 +4669,75 @@ export class WebCompiler {
     </script>`;
 
     const tokens = options.themeTokens || {};
-    const isLightTheme = options.theme === "light";
-    const bgBody = sanitizeThemeValue(tokens.backgroundColor, isLightTheme ? "#f8fafc" : "#0f172a");
-    const textBody = sanitizeThemeValue(tokens.textColor, isLightTheme ? "#0f172a" : "#f8fafc");
-    const bgContainer = isLightTheme ? "#ffffff" : "#1e293b";
-    const borderContainer = isLightTheme ? "border: 1px solid #e2e8f0;" : "";
-    const primaryColor = sanitizeThemeValue(tokens.primaryColor, isLightTheme ? "#0284c7" : "#38bdf8");
-    const secondaryColor = sanitizeThemeValue(tokens.secondaryColor, isLightTheme ? "#38bdf8" : "#818cf8");
-    const accentColor = sanitizeThemeValue(tokens.accentColor, isLightTheme ? "#f59e0b" : "#ec4899");
+    const themePreset = resolveNovaThemePreset(options.themePreset);
+    const themeMode: NovaThemeMode =
+      options.theme === "light" || options.theme === "system" ? options.theme : "dark";
+    const isLightTheme = themeMode === "light";
+
+    const defaultPalette = (mode: "light" | "dark"): NovaThemePalette =>
+      mode === "light"
+        ? {
+            primaryColor: "#0284c7",
+            secondaryColor: "#6366f1",
+            accentColor: "#f59e0b",
+            backgroundColor: "#f8fafc",
+            surfaceColor: "#ffffff",
+            textColor: "#0f172a",
+            borderColor: "#e2e8f0",
+            mutedColor: "#64748b",
+            onPrimaryColor: "#ffffff",
+          }
+        : {
+            primaryColor: "#38bdf8",
+            secondaryColor: "#818cf8",
+            accentColor: "#ec4899",
+            backgroundColor: "#0f172a",
+            surfaceColor: "#1e293b",
+            textColor: "#f8fafc",
+            borderColor: "#334155",
+            mutedColor: "#94a3b8",
+            onPrimaryColor: "#0f172a",
+          };
+
+    const resolvePalette = (mode: "light" | "dark"): NovaThemePalette => {
+      const base = themePreset ? themePreset[mode] : defaultPalette(mode);
+      return {
+        primaryColor: sanitizeThemeValue(tokens.primaryColor, base.primaryColor),
+        secondaryColor: sanitizeThemeValue(tokens.secondaryColor, base.secondaryColor),
+        accentColor: sanitizeThemeValue(tokens.accentColor, base.accentColor),
+        backgroundColor: sanitizeThemeValue(tokens.backgroundColor, base.backgroundColor),
+        surfaceColor: sanitizeThemeValue(tokens.surfaceColor, base.surfaceColor),
+        textColor: sanitizeThemeValue(tokens.textColor, base.textColor),
+        borderColor: sanitizeThemeValue(tokens.borderColor, base.borderColor),
+        mutedColor: sanitizeThemeValue(tokens.mutedColor, base.mutedColor),
+        onPrimaryColor: sanitizeThemeValue(tokens.onPrimaryColor, base.onPrimaryColor),
+      };
+    };
+
+    const lightPalette = resolvePalette("light");
+    const darkPalette = resolvePalette("dark");
+    const effectivePalette = isLightTheme ? lightPalette : darkPalette;
+    const paletteDeclarations = (palette: NovaThemePalette): string =>
+      `      --nova-primary: ${palette.primaryColor};
+      --nova-secondary: ${palette.secondaryColor};
+      --nova-accent: ${palette.accentColor};
+      --nova-bg: ${palette.backgroundColor};
+      --nova-surface: ${palette.surfaceColor};
+      --nova-text: ${palette.textColor};
+      --nova-border: ${palette.borderColor};
+      --nova-muted: ${palette.mutedColor};
+      --nova-on-primary: ${palette.onPrimaryColor};
+`;
+
+    const bgBody = effectivePalette.backgroundColor;
+    const textBody = effectivePalette.textColor;
+    const bgContainer = effectivePalette.surfaceColor;
+    const borderContainer = `border: 1px solid ${effectivePalette.borderColor};`;
+    const primaryColor = effectivePalette.primaryColor;
+    const secondaryColor = effectivePalette.secondaryColor;
+    const accentColor = effectivePalette.accentColor;
     const borderRadius = sanitizeThemeValue(tokens.borderRadius, "12px");
-    const btnText = isLightTheme ? "#ffffff" : "#0f172a";
+    const btnText = effectivePalette.onPrimaryColor;
 
     // The gradient. The compiler builds the CSS from the parts, so a colour
     // stop can never break out of the declaration - and a designer can pick
@@ -2843,29 +4888,47 @@ export class WebCompiler {
       : "";
 
     return `<!DOCTYPE html>
-<html lang="en">
+<html lang="en" data-nova-theme="${themeMode}">
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="color-scheme" content="dark light">
   <title>${title}</title>
+  <script id="__nova_theme_boot">
+try {
+  var savedTheme = localStorage.getItem('nova:theme');
+  if (savedTheme === 'light' || savedTheme === 'dark' || savedTheme === 'system') {
+    document.documentElement.setAttribute('data-nova-theme', savedTheme);
+  }
+} catch (e) {}
+  </script>
   <style>
     ${fontFaceCss}${gradientCss}    :root {
-      --nova-primary: ${primaryColor};
-      --nova-secondary: ${secondaryColor};
-      --nova-accent: ${accentColor};
-      --nova-bg: ${bgBody};
-      --nova-text: ${textBody};
-      --nova-radius: ${borderRadius};
+${paletteDeclarations(effectivePalette)}      --nova-radius: ${borderRadius};
       --nova-font: ${fontStack};
       --nova-gradient: ${gradientValue || "none"};
     }
 
+    :root[data-nova-theme="light"] {
+${paletteDeclarations(lightPalette)}    }
+
+    :root[data-nova-theme="dark"] {
+${paletteDeclarations(darkPalette)}    }
+
+    :root[data-nova-theme="system"] {
+${paletteDeclarations(lightPalette)}    }
+
+    @media (prefers-color-scheme: dark) {
+      :root[data-nova-theme="system"] {
+${paletteDeclarations(darkPalette)}      }
+    }
+
     /* Default Nova Engine Canvas CSS */
     * { box-sizing: border-box; margin: 0; padding: 0; }
-    body { font-family: var(--nova-font, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif); background: ${bgBody}; color: ${textBody}; padding: 2rem; min-height: 100vh; }
-    .app-container { max-width: 800px; margin: 0 auto; background: ${bgContainer}; ${borderContainer} border-radius: var(--nova-radius); padding: 2rem; box-shadow: 0 4px 6px -1px rgb(0 0 0 / 0.1); backdrop-filter: blur(12px); }
-    .hero-title { font-size: 2rem; font-weight: bold; margin-bottom: 1rem; color: ${primaryColor}; }
-    .primary-btn { background: ${primaryColor}; color: ${btnText}; border: none; padding: 0.75rem 1.5rem; border-radius: var(--nova-radius); font-weight: 600; cursor: pointer; transition: background 0.2s, transform 0.15s; }
+    body { font-family: var(--nova-font, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif); background: ${bgBody}; color: ${textBody}; padding: 2rem; min-height: 100vh; background: var(--nova-bg); color: var(--nova-text); }
+    .app-container { max-width: 800px; margin: 0 auto; background: ${bgContainer}; ${borderContainer} border-radius: var(--nova-radius); padding: 2rem; box-shadow: 0 4px 6px -1px rgb(0 0 0 / 0.1); backdrop-filter: blur(12px); background: var(--nova-surface); border-color: var(--nova-border); }
+    .hero-title { font-size: 2rem; font-weight: bold; margin-bottom: 1rem; color: ${primaryColor}; color: var(--nova-primary); }
+    .primary-btn { background: ${primaryColor}; color: ${btnText}; border: none; padding: 0.75rem 1.5rem; border-radius: var(--nova-radius); font-weight: 600; cursor: pointer; transition: background 0.2s, transform 0.15s; background: var(--nova-primary); color: var(--nova-on-primary); }
     .primary-btn:hover { opacity: 0.9; transform: translateY(-1px); }
 
     /* Low-GPU Optimization Rules */
@@ -2888,6 +4951,7 @@ ${customCssBlock}${responsiveCssBlock}${motionCssBlock}
     .nova-field-control input:focus, .nova-field-control select:focus, .nova-field-control textarea:focus { outline: 2px solid var(--nova-primary); outline-offset: 1px; }
     .nova-field-help { font-size: .78rem; color: var(--nova-muted, #64748b); }
     .nova-field-error { font-size: .78rem; color: #dc2626; }
+    [data-nova-invalid="true"] { border-color: #dc2626 !important; }
     .nova-stat { display: flex; flex-direction: column; gap: .25rem; padding: 1rem 1.15rem; border: 1px solid var(--nova-border, #e2e8f0); border-radius: calc(var(--nova-radius) * 1.25); background: var(--nova-surface, #ffffff); }
     .nova-stat-label { font-size: .72rem; text-transform: uppercase; letter-spacing: .05em; color: var(--nova-muted, #64748b); }
     .nova-stat-value { font-size: 1.6rem; font-weight: 700; line-height: 1.1; color: var(--nova-text); }
@@ -2910,16 +4974,23 @@ ${customCssBlock}${responsiveCssBlock}${motionCssBlock}
     .nova-badge--warning { background: #fef3c7; color: #92400e; }
     .nova-badge--danger { background: #fee2e2; color: #991b1b; }
     .nova-badge--info { background: #dbeafe; color: #1e40af; }
+    .nova-widget { min-height: 1.5rem; }
   </style>
-</head>
+${scriptsHeadHtml}</head>
 <body>
   ${bodyHtml}
-  ${reactivityScript}
+${scriptsBodyHtml}  ${reactivityScript}
   ${actionDispatcherScript}
+  ${islandsRuntimeScript}
   ${studioBridgeScript}
   ${motionRuntimeScript}
   ${dialogRuntime}
   ${liveReloadScript}
+  ${FLAG_RUNTIME_SCRIPT}
+  ${ANALYTICS_RUNTIME_SCRIPT}
+  ${REPLAY_BOOT_SCRIPT}
+  ${REPLAY_RUNTIME_SCRIPT}
+  ${AUTH_RUNTIME_SCRIPT}
 </body>
 </html>`;
   }
@@ -2932,7 +5003,8 @@ ${customCssBlock}${responsiveCssBlock}${motionCssBlock}
     state: { visited: number },
     enableStudioBridge = false,
     componentState?: Record<string, string | number | boolean>,
-    componentProps?: Record<string, string | number | boolean>
+    componentProps?: Record<string, string | number | boolean>,
+    tableRowLoop = false
   ): Promise<string> {
     const cache = this.activeFragmentCache;
     if (cache) {
@@ -2951,7 +5023,8 @@ ${customCssBlock}${responsiveCssBlock}${motionCssBlock}
           cancellationToken,
           enableStudioBridge,
           componentState,
-          componentProps
+          componentProps,
+          tableRowLoop
         );
         cache.set(sig, html, html.length * 2 + 64);
         if (this.activeRenderStats) this.activeRenderStats.misses++;
@@ -2966,7 +5039,8 @@ ${customCssBlock}${responsiveCssBlock}${motionCssBlock}
       state,
       enableStudioBridge,
       componentState,
-      componentProps
+      componentProps,
+      tableRowLoop
     );
   }
 
@@ -2978,7 +5052,8 @@ ${customCssBlock}${responsiveCssBlock}${motionCssBlock}
     state: { visited: number },
     enableStudioBridge = false,
     componentState?: Record<string, string | number | boolean>,
-    componentProps?: Record<string, string | number | boolean>
+    componentProps?: Record<string, string | number | boolean>,
+    tableRowLoop = false
   ): Promise<string> {
     state.visited++;
     if (state.visited % 256 === 0) {
@@ -3035,6 +5110,7 @@ ${customCssBlock}${responsiveCssBlock}${motionCssBlock}
     // Directives: if / for
     if (node.tag === "if") {
       const mergedScope: Record<string, any> = {
+        ...this.activeStores,
         ...(componentProps || {}),
         ...(componentState || {}),
       };
@@ -3091,11 +5167,19 @@ ${customCssBlock}${responsiveCssBlock}${motionCssBlock}
     }
     if (node.tag === "for") {
       const mergedScope: Record<string, any> = {
+        ...this.activeStores,
         ...(componentProps || {}),
         ...(componentState || {}),
       };
       const eachVar = String(node.attributes?.each || "item").trim();
       const inExpr = String(node.attributes?.in || "").trim();
+      const virtualHeight = Number(node.attributes?.virtual);
+      const isVirtual = Number.isFinite(virtualHeight) && virtualHeight > 0;
+      const rawOverscan = parseInt(String(node.attributes?.overscan ?? "3"), 10);
+      const virtualOverscan = Number.isFinite(rawOverscan) && rawOverscan >= 0 ? rawOverscan : 3;
+      const virtualAttrs = isVirtual
+        ? ` data-nova-virtual="${virtualHeight}" data-nova-virtual-overscan="${virtualOverscan}"`
+        : "";
 
       let collection = resolveValue(inExpr, mergedScope);
       if (typeof collection === "number") {
@@ -3111,16 +5195,17 @@ ${customCssBlock}${responsiveCssBlock}${motionCssBlock}
       // The loop body is rendered once and kept as a template: the runtime
       // instantiates it per item, so a list of fetched rows can appear
       // without rebuilding the page.
-      const renderBody = async (items: any[]): Promise<string> => {
+      const renderBody = async (items: any[] | null): Promise<string> => {
         let body = "";
-        for (let idx = 0; idx < items.length; idx++) {
+        const count = items ? items.length : 1;
+        for (let idx = 0; idx < count; idx++) {
           cancellationToken?.throwIfCancelled();
-          const item = items[idx];
+          const item = items ? items[idx] : undefined;
           const loopScope = {
             ...mergedScope,
             [eachVar]: item,
-            index: idx,
-            [`${eachVar}_index`]: idx,
+            index: items ? idx : undefined,
+            [`${eachVar}_index`]: items ? idx : undefined,
           };
           for (const child of node.children || []) {
             cancellationToken?.throwIfCancelled();
@@ -3142,31 +5227,94 @@ ${customCssBlock}${responsiveCssBlock}${motionCssBlock}
         }
         return body;
       };
-      const activeBody = await renderBody(collection as any[]);
+      // A virtual loop keeps only a small first window in the initial HTML;
+      // the runtime replaces it with the rows around the viewport.
+      const initialItems = isVirtual ? (collection as any[]).slice(0, 20) : (collection as any[]);
+      const activeBody = await renderBody(initialItems);
+      // The template keeps the loop variable unresolved, so the runtime can
+      // substitute each fetched item. An empty collection at build time still
+      // has a body to clone when the data arrives.
+      const templateBody = await renderBody(null);
       const bridgeAttr = enableStudioBridge && node.id ? ` data-nova-id="${escapeHtml(node.id)}"` : "";
+      if (tableRowLoop) {
+        return (
+          `<tbody data-nova-for="${escapeHtml(inExpr)}" data-nova-each="${escapeHtml(eachVar)}"${bridgeAttr} data-nova-for-table-body${virtualAttrs}>` +
+          activeBody +
+          `<template data-nova-for-body>${templateBody}</template>` +
+          `</tbody>`
+        );
+      }
       return (
-        `<div data-nova-for="${escapeHtml(inExpr)}" data-nova-each="${escapeHtml(eachVar)}"${bridgeAttr} style="display: contents;">` +
+        `<div data-nova-for="${escapeHtml(inExpr)}" data-nova-each="${escapeHtml(eachVar)}"${bridgeAttr}${virtualAttrs} style="display: ${isVirtual ? "block" : "contents"};">` +
         `<div data-nova-for-content>${activeBody}</div>` +
-        `<template data-nova-for-body>${activeBody}</template>` +
+        `<template data-nova-for-body>${templateBody}</template>` +
         `</div>`
       );
     }
 
+    const headingLevel =
+      node.tag === "heading" && /[1-6]/.test(String((node.attributes as Record<string, unknown>)["level"] ?? ""))
+        ? "h" + String((node.attributes as Record<string, unknown>)["level"])
+        : undefined;
     const elementSpec = NOVA_ELEMENT_CATALOG[node.tag];
-    const htmlTag = elementSpec ? elementSpec.html : "div";
+    const htmlTag =
+      node.tag === "header" && this.activeTableDepth > 0
+        ? "th"
+        : elementSpec
+          ? (headingLevel ?? elementSpec.html)
+          : "div";
     const isVoid = elementSpec ? elementSpec.void : false;
+    // A script element's content is code, not text: emitted raw (still
+    // interpolated), and element children are not allowed inside it.
+    const isScriptTag = node.tag === "script";
 
     const attrs: string[] = [];
     const bindingParts: string[] = [];
+    let tableController = false;
     if (enableStudioBridge && node.id) {
       attrs.push(`data-nova-id="${escapeHtml(node.id)}"`);
     }
+    if (node.tag === "row") attrs.push("data-nova-row");
+    else if (node.tag === "cell") attrs.push("data-nova-cell");
+    else if (node.tag === "header" && this.activeTableDepth > 0) attrs.push("data-nova-header-cell");
 
     let mergedScope: Record<string, any> | null = null;
+
+    // F-54: the model viewer mount. `src` routes the file to the shipped island
+    // via data-nova-model-src; the fallback children keep working without JS.
+    let modelSrc: string | null = null;
+    let modelAlt: string | null = null;
+    let modelBg: string | null = null;
 
     for (const [k, v] of Object.entries(node.attributes)) {
       cancellationToken?.throwIfCancelled();
       if (k === "content" || k === "label" || k.toLowerCase() === "style") continue;
+      if (node.tag === "model") {
+        const key = k.toLowerCase();
+        if (key === "src" && String(v).trim()) {
+          modelSrc = String(v).trim();
+          continue;
+        }
+        if (key === "alt" && String(v).trim()) {
+          modelAlt = String(v).trim();
+          continue;
+        }
+        if (key === "background" && String(v).trim()) {
+          modelBg = String(v).trim();
+          continue;
+        }
+      }
+      // The heading level is consumed by the tag mapping, not an HTML attribute.
+      if (k === "level" && node.tag === "heading") continue;
+      if (node.tag === "table" && ["sort", "order", "filter", "page", "pagesize"].includes(k.toLowerCase())) {
+        const key = String(v).trim();
+        if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)) {
+          tableController = true;
+          const marker = k.toLowerCase() === "pagesize" ? "page-size" : k.toLowerCase();
+          attrs.push(`data-nova-table-${marker}="${escapeHtml(key)}"`);
+        }
+        continue;
+      }
       if (k.toLowerCase() === "onclick") {
         const actionStr = String(v).trim();
         if (actionStr && !/^javascript:/i.test(actionStr)) {
@@ -3187,11 +5335,48 @@ ${customCssBlock}${responsiveCssBlock}${motionCssBlock}
         if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)) attrs.push(`data-nova-model="${escapeHtml(key)}"`);
         continue;
       }
+      // Form validation and optimistic form state.
+      if (node.tag === "form" && (k.toLowerCase() === "validate" || k.toLowerCase() === "optimistic")) {
+        const key = String(v).trim();
+        if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)) {
+          if (k.toLowerCase() === "validate") {
+            attrs.push(`data-nova-validate="${escapeHtml(key)}"`);
+            attrs.push("novalidate");
+          } else {
+            attrs.push(`data-nova-optimistic="${escapeHtml(key)}"`);
+          }
+        }
+        continue;
+      }
       // Motion reference: `animation: "fadeIn, slideUp"` -> data-nv-anim.
       if (k.toLowerCase() === "animation") {
         let names = parseAnimationNames(v);
         if (this.activeMotionNames) names = names.filter((n) => this.activeMotionNames!.has(n));
         if (names.length > 0) attrs.push(`${MOTION_ATTR}="${escapeHtml(names.join(" "))}"`);
+        continue;
+      }
+      // F-82 islands: the entry flows to the bundler via data-nova-widget-src
+      // and the serialized props via data-nova-widget-props - neither leaks
+      // through as a plain attribute.
+      if (node.tag === "widget" && (k.toLowerCase() === "src" || k.toLowerCase() === "props")) {
+        const widgetVal = String(v).trim();
+        if (widgetVal) {
+          attrs.push(
+            k.toLowerCase() === "src"
+              ? `data-nova-widget-src="${escapeHtml(widgetVal)}"`
+              : `data-nova-widget-props="${escapeHtml(widgetVal)}"`
+          );
+        }
+        continue;
+      }
+      // F-84: a stylesheet's src does not leak as a plain attribute - the
+      // element is a link carrying the raw entry plus the bundler marker.
+      if (node.tag === "stylesheet" && k.toLowerCase() === "src") {
+        const cssVal = String(v).trim();
+        if (cssVal) {
+          const cssEsc = escapeHtml(cssVal);
+          attrs.push('rel="stylesheet"', `href="${cssEsc}"`, `data-nova-css-src="${cssEsc}"`);
+        }
         continue;
       }
       const safeAttrName = sanitizeAttributeName(novaAttributeToHtmlName(k));
@@ -3204,7 +5389,7 @@ ${customCssBlock}${responsiveCssBlock}${motionCssBlock}
         for (const match of varMatches) {
           const varName = match.slice(1, -1);
           bindingParts.push(`${safeAttrName}:${varName}`);
-          const rVal = resolveValue(varName, (mergedScope ??= mergeScope(componentProps, componentState)));
+          const rVal = resolveValue(varName, (mergedScope ??= mergeScope(componentProps, componentState, this.activeStores)));
           if (rVal !== undefined) {
             rawVal = rawVal.split(`{${varName}}`).join(String(rVal));
           }
@@ -3213,6 +5398,13 @@ ${customCssBlock}${responsiveCssBlock}${motionCssBlock}
 
       const sanitizedVal = sanitizeAttributeValue(safeAttrName, rawVal);
       if (sanitizedVal !== "") attrs.push(`${escapeHtml(safeAttrName)}="${sanitizedVal}"`);
+    }
+
+    if (node.tag === "model" && modelSrc) {
+      attrs.push(`data-nova-model-src="${sanitizeAttributeValue("src", modelSrc)}"`);
+      attrs.push('role="img"', `aria-label="${escapeHtml(modelAlt ?? "3D model")}"`);
+      attrs.push('style="width: 100%; aspect-ratio: 4 / 3; min-height: 10rem;"');
+      if (modelBg) attrs.push(`data-nova-model-bg="${escapeHtml(modelBg)}"`);
     }
 
     const responsive = this.activeResponsiveDecls ? this.collectResponsiveStyles(node) : null;
@@ -3245,13 +5437,13 @@ ${customCssBlock}${responsiveCssBlock}${motionCssBlock}
           if (!contentBoundVars.includes(varName)) {
             contentBoundVars.push(varName);
           }
-          const rVal = resolveValue(varName, (mergedScope ??= mergeScope(componentProps, componentState)));
+          const rVal = resolveValue(varName, (mergedScope ??= mergeScope(componentProps, componentState, this.activeStores)));
           if (rVal !== undefined) {
             resolvedContent = resolvedContent.split(`{${varName}}`).join(String(rVal));
           }
         }
       }
-      content += escapeHtml(resolvedContent);
+      content += isScriptTag ? resolvedContent : escapeHtml(resolvedContent);
     }
 
     if (contentBoundVars.length > 0) {
@@ -3266,40 +5458,48 @@ ${customCssBlock}${responsiveCssBlock}${motionCssBlock}
     if (bindingParts.length > 0) {
       attrs.push(`data-nova-bind="${escapeHtml(bindingParts.join(","))}"`);
     }
+    if (tableController) attrs.push("data-nova-table");
 
     const attrStr = attrs.length > 0 ? " " + attrs.join(" ") : "";
     if (isVoid) return `<${htmlTag}${attrStr} />`;
 
-    for (const child of node.children) {
-      cancellationToken?.throwIfCancelled();
-      if (typeof child === "string") {
-        state.visited++;
-        if (state.visited % 256 === 0) await new Promise<void>((resolve) => setImmediate(resolve));
+    const previousTableDepth = this.activeTableDepth;
+    if (node.tag === "table") this.activeTableDepth = previousTableDepth + 1;
+    try {
+      for (const child of node.children) {
         cancellationToken?.throwIfCancelled();
-        let textVal = child;
-        const matches = child.match(INTERPOLATION_RE);
-        if (matches) {
-          for (const m of matches) {
-            const varName = m.slice(1, -1);
-            const rVal = resolveValue(varName, (mergedScope ??= mergeScope(componentProps, componentState)));
-            if (rVal !== undefined) {
-              textVal = textVal.split(`{${varName}}`).join(String(rVal));
+        if (typeof child === "string") {
+          state.visited++;
+          if (state.visited % 256 === 0) await new Promise<void>((resolve) => setImmediate(resolve));
+          cancellationToken?.throwIfCancelled();
+          let textVal = child;
+          const matches = child.match(INTERPOLATION_RE);
+          if (matches) {
+            for (const m of matches) {
+              const varName = m.slice(1, -1);
+              const rVal = resolveValue(varName, (mergedScope ??= mergeScope(componentProps, componentState, this.activeStores)));
+              if (rVal !== undefined) {
+                textVal = textVal.split(`{${varName}}`).join(String(rVal));
+              }
             }
           }
+          content += isScriptTag ? textVal : escapeHtml(textVal);
+        } else if (!isScriptTag) {
+          content += await this.renderNodeAsync(
+            child,
+            componentResolver,
+            expansionDepth,
+            cancellationToken,
+            state,
+            enableStudioBridge,
+            componentState,
+            componentProps,
+            node.tag === "table" && child.tag === "for"
+          );
         }
-        content += escapeHtml(textVal);
-      } else {
-        content += await this.renderNodeAsync(
-          child,
-          componentResolver,
-          expansionDepth,
-          cancellationToken,
-          state,
-          enableStudioBridge,
-          componentState,
-          componentProps
-        );
       }
+    } finally {
+      this.activeTableDepth = previousTableDepth;
     }
 
     const componentHtml = renderNovaComponent(node, content, mergedScope ?? null, enableStudioBridge, this.activeMotionNames);
@@ -3314,7 +5514,8 @@ ${customCssBlock}${responsiveCssBlock}${motionCssBlock}
     cancellationToken?: CancellationToken,
     enableStudioBridge = false,
     componentState?: Record<string, string | number | boolean>,
-    componentProps?: Record<string, string | number | boolean>
+    componentProps?: Record<string, string | number | boolean>,
+    tableRowLoop = false
   ): string {
     const cache = this.activeFragmentCache;
     if (cache) {
@@ -3333,7 +5534,8 @@ ${customCssBlock}${responsiveCssBlock}${motionCssBlock}
           cancellationToken,
           enableStudioBridge,
           componentState,
-          componentProps
+          componentProps,
+          tableRowLoop
         );
         cache.set(sig, html, html.length * 2 + 64);
         if (this.activeRenderStats) this.activeRenderStats.misses++;
@@ -3347,7 +5549,8 @@ ${customCssBlock}${responsiveCssBlock}${motionCssBlock}
       cancellationToken,
       enableStudioBridge,
       componentState,
-      componentProps
+      componentProps,
+      tableRowLoop
     );
   }
 
@@ -3413,7 +5616,8 @@ ${customCssBlock}${responsiveCssBlock}${motionCssBlock}
     cancellationToken?: CancellationToken,
     enableStudioBridge = false,
     componentState?: Record<string, string | number | boolean>,
-    componentProps?: Record<string, string | number | boolean>
+    componentProps?: Record<string, string | number | boolean>,
+    tableRowLoop = false
   ): string {
     cancellationToken?.throwIfCancelled();
 
@@ -3460,6 +5664,7 @@ ${customCssBlock}${responsiveCssBlock}${motionCssBlock}
     // Directives: if / for
     if (node.tag === "if") {
       const mergedScope: Record<string, any> = {
+        ...this.activeStores,
         ...(componentProps || {}),
         ...(componentState || {}),
       };
@@ -3517,11 +5722,19 @@ ${customCssBlock}${responsiveCssBlock}${motionCssBlock}
 
     if (node.tag === "for") {
       const mergedScope: Record<string, any> = {
+        ...this.activeStores,
         ...(componentProps || {}),
         ...(componentState || {}),
       };
       const eachVar = String(node.attributes?.each || "item").trim();
       const inExpr = String(node.attributes?.in || "").trim();
+      const virtualHeight = Number(node.attributes?.virtual);
+      const isVirtual = Number.isFinite(virtualHeight) && virtualHeight > 0;
+      const rawOverscan = parseInt(String(node.attributes?.overscan ?? "3"), 10);
+      const virtualOverscan = Number.isFinite(rawOverscan) && rawOverscan >= 0 ? rawOverscan : 3;
+      const virtualAttrs = isVirtual
+        ? ` data-nova-virtual="${virtualHeight}" data-nova-virtual-overscan="${virtualOverscan}"`
+        : "";
 
       let collection = resolveValue(inExpr, mergedScope);
       if (typeof collection === "number") {
@@ -3537,16 +5750,17 @@ ${customCssBlock}${responsiveCssBlock}${motionCssBlock}
       // The loop body is rendered once and kept as a template: the runtime
       // instantiates it per item, so a list of fetched rows can appear
       // without rebuilding the page.
-      const renderBody = (items: any[]): string => {
+      const renderBody = (items: any[] | null): string => {
         let body = "";
-        for (let idx = 0; idx < items.length; idx++) {
+        const count = items ? items.length : 1;
+        for (let idx = 0; idx < count; idx++) {
           cancellationToken?.throwIfCancelled();
-          const item = items[idx];
+          const item = items ? items[idx] : undefined;
           const loopScope = {
             ...mergedScope,
             [eachVar]: item,
-            index: idx,
-            [`${eachVar}_index`]: idx,
+            index: items ? idx : undefined,
+            [`${eachVar}_index`]: items ? idx : undefined,
           };
           for (const child of node.children || []) {
             cancellationToken?.throwIfCancelled();
@@ -3567,34 +5781,92 @@ ${customCssBlock}${responsiveCssBlock}${motionCssBlock}
         }
         return body;
       };
-      const activeBody = renderBody(collection as any[]);
+      const initialItems = isVirtual ? (collection as any[]).slice(0, 20) : (collection as any[]);
+      const activeBody = renderBody(initialItems);
+      // The template keeps the loop variable unresolved, so the runtime can
+      // substitute each fetched item. An empty collection at build time still
+      // has a body to clone when the data arrives.
+      const templateBody = renderBody(null);
       const bridgeAttr = enableStudioBridge && node.id ? ` data-nova-id="${escapeHtml(node.id)}"` : "";
+      if (tableRowLoop) {
+        return (
+          `<tbody data-nova-for="${escapeHtml(inExpr)}" data-nova-each="${escapeHtml(eachVar)}"${bridgeAttr} data-nova-for-table-body${virtualAttrs}>` +
+          activeBody +
+          `<template data-nova-for-body>${templateBody}</template>` +
+          `</tbody>`
+        );
+      }
       return (
-        `<div data-nova-for="${escapeHtml(inExpr)}" data-nova-each="${escapeHtml(eachVar)}"${bridgeAttr} style="display: contents;">` +
+        `<div data-nova-for="${escapeHtml(inExpr)}" data-nova-each="${escapeHtml(eachVar)}"${bridgeAttr}${virtualAttrs} style="display: ${isVirtual ? "block" : "contents"};">` +
         `<div data-nova-for-content>${activeBody}</div>` +
-        `<template data-nova-for-body>${activeBody}</template>` +
+        `<template data-nova-for-body>${templateBody}</template>` +
         `</div>`
       );
     }
 
     // Safe tag mapping: unknown tags fall back to <div>, so arbitrary/unsafe
     // tags (<script>, <iframe>, ...) can never be emitted.
+    const headingLevel =
+      node.tag === "heading" && /[1-6]/.test(String((node.attributes as Record<string, unknown>)["level"] ?? ""))
+        ? "h" + String((node.attributes as Record<string, unknown>)["level"])
+        : undefined;
     const elementSpec = NOVA_ELEMENT_CATALOG[node.tag];
-    const htmlTag = elementSpec ? elementSpec.html : "div";
+    const htmlTag =
+      node.tag === "header" && this.activeTableDepth > 0
+        ? "th"
+        : elementSpec
+          ? (headingLevel ?? elementSpec.html)
+          : "div";
     const isVoid = elementSpec ? elementSpec.void : false;
+    // A script element's content is code, not text: emitted raw (still
+    // interpolated), and element children are not allowed inside it.
+    const isScriptTag = node.tag === "script";
 
     const attrs: string[] = [];
     const bindingParts: string[] = [];
+    let tableController = false;
     if (enableStudioBridge && node.id) {
       attrs.push(`data-nova-id="${escapeHtml(node.id)}"`);
     }
+    if (node.tag === "row") attrs.push("data-nova-row");
+    else if (node.tag === "cell") attrs.push("data-nova-cell");
+    else if (node.tag === "header" && this.activeTableDepth > 0) attrs.push("data-nova-header-cell");
 
     let mergedScope: Record<string, any> | null = null;
 
+    let modelSrc: string | null = null;
+    let modelAlt: string | null = null;
+    let modelBg: string | null = null;
+
     for (const [k, v] of Object.entries(node.attributes)) {
       if (k === "content" || k === "label") continue; // Rendered into element inner content
+      if (k === "level" && node.tag === "heading") continue; // Consumed by the tag mapping
+      if (node.tag === "model") {
+        const key = k.toLowerCase();
+        if (key === "src" && String(v).trim()) {
+          modelSrc = String(v).trim();
+          continue;
+        }
+        if (key === "alt" && String(v).trim()) {
+          modelAlt = String(v).trim();
+          continue;
+        }
+        if (key === "background" && String(v).trim()) {
+          modelBg = String(v).trim();
+          continue;
+        }
+      }
       // Explicitly reject raw 'style' attribute regardless of origin; styles must come from node.styles
       if (k.toLowerCase() === "style") continue;
+      if (node.tag === "table" && ["sort", "order", "filter", "page", "pagesize"].includes(k.toLowerCase())) {
+        const key = String(v).trim();
+        if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)) {
+          tableController = true;
+          const marker = k.toLowerCase() === "pagesize" ? "page-size" : k.toLowerCase();
+          attrs.push(`data-nova-table-${marker}="${escapeHtml(key)}"`);
+        }
+        continue;
+      }
 
       // Handle declarative action attribute: onClick -> data-nova-action
       if (k.toLowerCase() === "onclick") {
@@ -3620,6 +5892,19 @@ ${customCssBlock}${responsiveCssBlock}${motionCssBlock}
         if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)) attrs.push(`data-nova-model="${escapeHtml(key)}"`);
         continue;
       }
+      // Form validation and optimistic form state.
+      if (node.tag === "form" && (k.toLowerCase() === "validate" || k.toLowerCase() === "optimistic")) {
+        const key = String(v).trim();
+        if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)) {
+          if (k.toLowerCase() === "validate") {
+            attrs.push(`data-nova-validate="${escapeHtml(key)}"`);
+            attrs.push("novalidate");
+          } else {
+            attrs.push(`data-nova-optimistic="${escapeHtml(key)}"`);
+          }
+        }
+        continue;
+      }
 
       // Motion reference: `animation: "fadeIn, slideUp"` -> data-nv-anim.
       if (k.toLowerCase() === "animation") {
@@ -3629,6 +5914,30 @@ ${customCssBlock}${responsiveCssBlock}${motionCssBlock}
         continue;
       }
 
+      // F-82 islands: the entry flows to the bundler via data-nova-widget-src
+      // and the serialized props via data-nova-widget-props - neither leaks
+      // through as a plain attribute.
+      if (node.tag === "widget" && (k.toLowerCase() === "src" || k.toLowerCase() === "props")) {
+        const widgetVal = String(v).trim();
+        if (widgetVal) {
+          attrs.push(
+            k.toLowerCase() === "src"
+              ? `data-nova-widget-src="${escapeHtml(widgetVal)}"`
+              : `data-nova-widget-props="${escapeHtml(widgetVal)}"`
+          );
+        }
+        continue;
+      }
+      // F-84: a stylesheet's src does not leak as a plain attribute - the
+      // element is a link carrying the raw entry plus the bundler marker.
+      if (node.tag === "stylesheet" && k.toLowerCase() === "src") {
+        const cssVal = String(v).trim();
+        if (cssVal) {
+          const cssEsc = escapeHtml(cssVal);
+          attrs.push('rel="stylesheet"', `href="${cssEsc}"`, `data-nova-css-src="${cssEsc}"`);
+        }
+        continue;
+      }
       const safeAttrName = sanitizeAttributeName(novaAttributeToHtmlName(k));
       if (!safeAttrName) continue;
 
@@ -3639,7 +5948,7 @@ ${customCssBlock}${responsiveCssBlock}${motionCssBlock}
         for (const match of varMatches) {
           const varName = match.slice(1, -1);
           bindingParts.push(`${safeAttrName}:${varName}`);
-          const rVal = resolveValue(varName, (mergedScope ??= mergeScope(componentProps, componentState)));
+          const rVal = resolveValue(varName, (mergedScope ??= mergeScope(componentProps, componentState, this.activeStores)));
           if (rVal !== undefined) {
             rawVal = rawVal.split(`{${varName}}`).join(String(rVal));
           }
@@ -3650,6 +5959,13 @@ ${customCssBlock}${responsiveCssBlock}${motionCssBlock}
       if (sanitizedVal !== "") {
         attrs.push(`${escapeHtml(safeAttrName)}="${sanitizedVal}"`);
       }
+    }
+
+    if (node.tag === "model" && modelSrc) {
+      attrs.push(`data-nova-model-src="${sanitizeAttributeValue("src", modelSrc)}"`);
+      attrs.push('role="img"', `aria-label="${escapeHtml(modelAlt ?? "3D model")}"`);
+      attrs.push('style="width: 100%; aspect-ratio: 4 / 3; min-height: 10rem;"');
+      if (modelBg) attrs.push(`data-nova-model-bg="${escapeHtml(modelBg)}"`);
     }
 
     const responsive = this.activeResponsiveDecls ? this.collectResponsiveStyles(node) : null;
@@ -3686,13 +6002,13 @@ ${customCssBlock}${responsiveCssBlock}${motionCssBlock}
           if (!contentBoundVars.includes(varName)) {
             contentBoundVars.push(varName);
           }
-          const rVal = resolveValue(varName, (mergedScope ??= mergeScope(componentProps, componentState)));
+          const rVal = resolveValue(varName, (mergedScope ??= mergeScope(componentProps, componentState, this.activeStores)));
           if (rVal !== undefined) {
             resolvedContent = resolvedContent.split(`{${varName}}`).join(String(rVal));
           }
         }
       }
-      content += escapeHtml(resolvedContent);
+      content += isScriptTag ? resolvedContent : escapeHtml(resolvedContent);
     }
 
     if (contentBoundVars.length > 0) {
@@ -3707,38 +6023,46 @@ ${customCssBlock}${responsiveCssBlock}${motionCssBlock}
     if (bindingParts.length > 0) {
       attrs.push(`data-nova-bind="${escapeHtml(bindingParts.join(","))}"`);
     }
+    if (tableController) attrs.push("data-nova-table");
 
     const attrStr = attrs.length > 0 ? " " + attrs.join(" ") : "";
     if (isVoid) {
       return `<${htmlTag}${attrStr} />`;
     }
 
-    for (const child of node.children) {
-      cancellationToken?.throwIfCancelled();
-      if (typeof child === "string") {
-        let textVal = child;
-        const matches = child.match(INTERPOLATION_RE);
-        if (matches) {
-          for (const m of matches) {
-            const varName = m.slice(1, -1);
-            const rVal = resolveValue(varName, (mergedScope ??= mergeScope(componentProps, componentState)));
-            if (rVal !== undefined) {
-              textVal = textVal.split(`{${varName}}`).join(String(rVal));
+    const previousTableDepth = this.activeTableDepth;
+    if (node.tag === "table") this.activeTableDepth = previousTableDepth + 1;
+    try {
+      for (const child of node.children) {
+        cancellationToken?.throwIfCancelled();
+        if (typeof child === "string") {
+          let textVal = child;
+          const matches = child.match(INTERPOLATION_RE);
+          if (matches) {
+            for (const m of matches) {
+              const varName = m.slice(1, -1);
+              const rVal = resolveValue(varName, (mergedScope ??= mergeScope(componentProps, componentState, this.activeStores)));
+              if (rVal !== undefined) {
+                textVal = textVal.split(`{${varName}}`).join(String(rVal));
+              }
             }
           }
+          content += isScriptTag ? textVal : escapeHtml(textVal);
+        } else if (!isScriptTag) {
+          content += this.renderNode(
+            child,
+            componentResolver,
+            expansionDepth,
+            cancellationToken,
+            enableStudioBridge,
+            componentState,
+            componentProps,
+            node.tag === "table" && child.tag === "for"
+          );
         }
-        content += escapeHtml(textVal);
-      } else {
-        content += this.renderNode(
-          child,
-          componentResolver,
-          expansionDepth,
-          cancellationToken,
-          enableStudioBridge,
-          componentState,
-          componentProps
-        );
       }
+    } finally {
+      this.activeTableDepth = previousTableDepth;
     }
 
     const componentHtml = renderNovaComponent(node, content, mergedScope ?? null, enableStudioBridge, this.activeMotionNames);
@@ -3801,9 +6125,14 @@ export interface PipelineOptions {
   enableStudioBridge?: boolean;
   enableReactivity?: boolean;
   theme?: "dark" | "light" | string;
+  themePreset?: string;
   themeTokens?: NovaThemeTokens;
   /** The self-hosted fonts: an @font-face per file, the first one is the page's font. */
   fonts?: NovaFontSpec[];
+  /** The external library scripts injected into every page (F-81). */
+  scripts?: NovaScriptSpec[];
+  /** F-67 v1: session replay config, overriding the manifest's settings. */
+  replay?: { enabled?: boolean; maxEvents?: number };
   customCss?: string;
   port?: number;
   projectRevision?: number;
@@ -3811,6 +6140,13 @@ export interface PipelineOptions {
   entryFile?: string;
   /** The layout component of the route: the content goes into its default slot. */
   layout?: string;
+  /**
+   * Route-level code splitting (F-07): every route's markup becomes its own
+   * file (`routes/<name>.<hash>.html`) that the runtime fetches on
+   * navigation, instead of being inlined into the page. The Studio's preview
+   * never splits: its templates stay inline for the element picker.
+   */
+  splitRoutes?: boolean;
 }
 
 /**
@@ -3823,6 +6159,11 @@ export interface BuildOptions extends PipelineOptions {
   minify?: boolean;
   /** Generate the responsive image ladder and content-hash the assets. */
   optimizeAssets?: boolean;
+  /**
+   * Route-level code splitting (F-07): each route becomes its own file and
+   * the inline runtime becomes one cacheable `nova.<hash>.js` chunk.
+   */
+  split?: boolean;
 }
 
 export interface PipelineResult {
@@ -3836,6 +6177,12 @@ export interface PipelineResult {
   entryRoot?: ElementNode;
   /** Initial state of the entry component (used for reactivity bootstrapping). */
   entryState?: Record<string, string | number | boolean>;
+  /**
+   * The route fragments of a split build (F-07): the file each route's
+   * markup was written to, relative to the output directory. The page's
+   * `window.__nova_routes` points at them.
+   */
+  routeFragments?: Record<string, string>;
   /**
    * Non-fatal problems that occurred while producing the output (e.g. an image
    * ladder that could not be generated because a codec is unavailable). The
@@ -3869,6 +6216,26 @@ function fileNameOfOperation(op: DocumentOperation): string {
  * reference (a capitalised tag) that no component in the project defines.
  * A typo in a component name otherwise renders as an empty `<div>`.
  */
+/**
+ * Walks an element tree and reports whether any node has a declarative action.
+ * Actions are dispatched by the runtime, so a page with an action and no state
+ * still needs the reactivity script.
+ */
+function treeHasRuntimeActions(root: ElementNode): boolean {
+  const visit = (node: ElementNode): boolean => {
+    for (const key of Object.keys(node.attributes ?? {})) {
+      const name = key.toLowerCase();
+      if (name === "onclick" || name === "onsubmit") return true;
+    }
+    for (const child of node.children ?? []) {
+      if (typeof child === "string") continue;
+      if (visit(child)) return true;
+    }
+    return false;
+  };
+  return visit(root);
+}
+
 function collectUnknownComponentDiagnostics(
   root: ElementNode,
   known: Set<string>,
@@ -4343,6 +6710,17 @@ export class ProjectPipeline {
     }
     const projectMotion = motionVal.motion;
 
+    // The API contract: what each endpoint returns. The runtime checks every
+    // answer against it, so a backend that changed its shape is reported.
+    const contractResult = loadProjectContract(projectDir, manifest.contract, revision);
+    diagnostics.push(...contractResult.diagnostics);
+    const projectContract = contractResult.contract;
+    // The real-time streams: the SSE endpoints whose events invalidate queries.
+    const projectRealtime: NovaRealtimeConfig | undefined =
+      manifest.realtime && Array.isArray(manifest.realtime.streams) && manifest.realtime.streams.length > 0
+        ? { streams: manifest.realtime.streams }
+        : undefined;
+
     const entrySpec = options.entryFile || manifest.entry;
     let entryFile: string;
     try {
@@ -4404,6 +6782,8 @@ export class ProjectPipeline {
     let totalTokens = 0;
     let entryComponentName: string | undefined;
     let entryRoot: ElementNode | undefined;
+    /** Every `load("...")` of the project, with the file that declares it. */
+    const dataSources: { url: string; uri: string }[] = [];
 
     for (const filePath of novaFiles) {
       options.cancellationToken?.throwIfCancelled();
@@ -4459,6 +6839,13 @@ export class ProjectPipeline {
       }));
       diagnostics.push(...refreshedDiagnostics);
 
+      // The data sources of this file: the contract says what they return.
+      for (const state of cached.parseResult.state ?? []) {
+        if (state.load !== undefined) {
+          dataSources.push({ url: state.load, uri: relPath });
+        }
+      }
+
       // Accessibility analysis (GAP-LANG-03): non-blocking warnings for a11y gaps
       if (cached.parseResult.root) {
         diagnostics.push(
@@ -4485,6 +6872,24 @@ export class ProjectPipeline {
 
     const graphValidation = graph.validateGraph(entryComponentName, revision, options.cancellationToken);
     diagnostics.push(...graphValidation.diagnostics);
+
+    // A data source the contract does not cover is not checked at runtime,
+    // so the gap is reported (F-19).
+    for (const uncovered of collectUncoveredDataSources(projectContract, dataSources)) {
+      diagnostics.push({
+        id: `diag-uncovered-data-source-${uncovered.uri}-${uncovered.url}`,
+        code: DiagnosticCodes.PROJ_UNCOVERED_DATA_SOURCE,
+        severity: "warning",
+        impact: "advisory",
+        recovery: "continue",
+        origin: "nova-project-pipeline",
+        title: "Data source is not covered by the contract",
+        message: `The data source '${uncovered.url}' in '${uncovered.uri}' has no entry in the API contract, so its response is not checked.`,
+        fingerprint: `fp:${DiagnosticCodes.PROJ_UNCOVERED_DATA_SOURCE}:${uncovered.uri}:${uncovered.url}`,
+        projectRevision: revision,
+        primary: { uri: uncovered.uri, start: 0, end: 0 },
+      });
+    }
 
     if (projectMotion && graph) {
       const motionNames = new Set(projectMotion.animations.map((a) => a.name));
@@ -4541,7 +6946,9 @@ export class ProjectPipeline {
     const compiler = new WebCompiler();
     const effectiveTheme = options.theme || manifest.settings?.theme || "dark";
     const effectiveTokens = options.themeTokens || manifest.settings?.themeTokens;
+    const effectivePreset = options.themePreset || manifest.settings?.themePreset;
     const effectiveFonts = options.fonts || manifest.settings?.fonts;
+    const effectiveScripts = options.scripts || manifest.settings?.scripts;
     // A route can name a layout component: the route's content goes into the
     // layout's default slot, so the chrome is written once.
     let treeToRender = entryRoot;
@@ -4557,12 +6964,18 @@ export class ProjectPipeline {
       title: manifest.name,
       enableLiveReload: options.enableLiveReload,
       enableStudioBridge: options.enableStudioBridge,
-      enableReactivity: entryState !== undefined || options.enableReactivity,
+      enableReactivity:
+        entryState !== undefined || options.enableReactivity || treeHasRuntimeActions(treeToRender),
       state: entryState,
       loads: entryLoads,
       theme: effectiveTheme,
+      themePreset: effectivePreset,
       themeTokens: effectiveTokens,
       fonts: effectiveFonts,
+      scripts: effectiveScripts,
+      stores: manifest.stores,
+      contract: projectContract,
+      realtime: projectRealtime,
       customCss: options.customCss,
       port: options.port,
       componentResolver: (name) => graph.getComponent(name)?.root,
@@ -4575,11 +6988,17 @@ export class ProjectPipeline {
     // The routes: every route's markup is emitted as a template, so the
     // runtime can switch the route without a reload. The exported app is where
     // this matters: the Studio's preview consumes the clicks (the element
-    // picker), but the exported app is a normal page.
+    // picker), but the exported app is a normal page. A split build (F-07)
+    // writes each route as its own file instead, and the runtime fetches it.
     let htmlWithRoutes = html;
+    const routeFragments: Record<string, string> = {};
     if (hasRoutes && graph) {
       const templates: string[] = [];
-      const routeLoads: Record<string, { loads: string[] }> = {};
+      const routeInfos: Record<
+        string,
+        { src?: string; loads: Record<string, string>; state: Record<string, unknown> }
+      > = {};
+      const usedSlugs = new Set<string>();
       for (const [route, file] of Object.entries(manifest.routes!)) {
         if (typeof file !== "string" || file.length === 0) continue;
         const componentName = path.basename(file).replace(/\.nv$/i, "");
@@ -4597,11 +7016,22 @@ export class ProjectPipeline {
           built.state as Record<string, string | number | boolean>,
           undefined
         );
-        templates.push(`<template data-nova-route="${escapeHtml(route)}">${routeHtml}</template>`);
-        routeLoads[route] = { loads: Object.values(built.loads) };
+        const info: {
+          src?: string;
+          loads: Record<string, string>;
+          state: Record<string, unknown>;
+        } = { loads: built.loads, state: built.state };
+        if (options.splitRoutes === true) {
+          const fragmentPath = routeFragmentPath(route, routeHtml, usedSlugs);
+          routeFragments[fragmentPath] = routeHtml;
+          info.src = fragmentPath;
+        } else {
+          templates.push(`<template data-nova-route="${escapeHtml(route)}">${routeHtml}</template>`);
+        }
+        routeInfos[route] = info;
       }
-      if (templates.length > 0) {
-        const script = `<script>window.__nova_routes=${safeJsonForScript(routeLoads)};</script>`;
+      if (Object.keys(routeInfos).length > 0) {
+        const script = `<script>window.__nova_routes=${safeJsonForScript(routeInfos)};</script>`;
         htmlWithRoutes = html.includes("</body>")
           ? html.replace("</body>", `${templates.join("")}\n${script}\n</body>`)
           : html + templates.join("") + script;
@@ -4618,6 +7048,7 @@ export class ProjectPipeline {
       totalTokens,
       entryRoot,
       entryState,
+      routeFragments,
     };
   }
 
@@ -4706,6 +7137,17 @@ export class ProjectPipeline {
     }
     const projectMotion = motionVal.motion;
 
+    // The API contract: what each endpoint returns. The runtime checks every
+    // answer against it, so a backend that changed its shape is reported.
+    const contractResult = loadProjectContract(projectDir, manifest.contract, revision);
+    diagnostics.push(...contractResult.diagnostics);
+    const projectContract = contractResult.contract;
+    // The real-time streams: the SSE endpoints whose events invalidate queries.
+    const projectRealtime: NovaRealtimeConfig | undefined =
+      manifest.realtime && Array.isArray(manifest.realtime.streams) && manifest.realtime.streams.length > 0
+        ? { streams: manifest.realtime.streams }
+        : undefined;
+
     const entrySpec = options.entryFile || manifest.entry;
     let entryFile: string;
     try {
@@ -4767,6 +7209,8 @@ export class ProjectPipeline {
     let totalTokens = 0;
     let entryComponentName: string | undefined;
     let entryRoot: ElementNode | undefined;
+    /** Every `load("...")` of the project, with the file that declares it. */
+    const dataSources: { url: string; uri: string }[] = [];
 
     for (const filePath of novaFiles) {
       // Cooperative yield to Node.js event loop
@@ -4823,6 +7267,13 @@ export class ProjectPipeline {
       }));
       diagnostics.push(...refreshedDiagnostics);
 
+      // The data sources of this file: the contract says what they return.
+      for (const state of cached.parseResult.state ?? []) {
+        if (state.load !== undefined) {
+          dataSources.push({ url: state.load, uri: relPath });
+        }
+      }
+
       // Accessibility analysis (GAP-LANG-03): non-blocking warnings for a11y gaps
       if (cached.parseResult.root) {
         diagnostics.push(
@@ -4849,6 +7300,24 @@ export class ProjectPipeline {
 
     const graphValidation = graph.validateGraph(entryComponentName, revision, options.cancellationToken);
     diagnostics.push(...graphValidation.diagnostics);
+
+    // A data source the contract does not cover is not checked at runtime,
+    // so the gap is reported (F-19).
+    for (const uncovered of collectUncoveredDataSources(projectContract, dataSources)) {
+      diagnostics.push({
+        id: `diag-uncovered-data-source-${uncovered.uri}-${uncovered.url}`,
+        code: DiagnosticCodes.PROJ_UNCOVERED_DATA_SOURCE,
+        severity: "warning",
+        impact: "advisory",
+        recovery: "continue",
+        origin: "nova-project-pipeline",
+        title: "Data source is not covered by the contract",
+        message: `The data source '${uncovered.url}' in '${uncovered.uri}' has no entry in the API contract, so its response is not checked.`,
+        fingerprint: `fp:${DiagnosticCodes.PROJ_UNCOVERED_DATA_SOURCE}:${uncovered.uri}:${uncovered.url}`,
+        projectRevision: revision,
+        primary: { uri: uncovered.uri, start: 0, end: 0 },
+      });
+    }
 
     if (projectMotion && graph) {
       const motionNames = new Set(projectMotion.animations.map((a) => a.name));
@@ -4905,7 +7374,12 @@ export class ProjectPipeline {
     const compiler = new WebCompiler();
     const effectiveTheme = options.theme || manifest.settings?.theme || "dark";
     const effectiveTokens = options.themeTokens || manifest.settings?.themeTokens;
+    const effectivePreset = options.themePreset || manifest.settings?.themePreset;
     const effectiveFonts = options.fonts || manifest.settings?.fonts;
+    const effectiveScripts = options.scripts || manifest.settings?.scripts;
+    const effectiveReplay =
+      options.replay ??
+      (manifest.settings as { replay?: { enabled?: boolean; maxEvents?: number } })?.replay;
     // A route can name a layout component: the route's content goes into the
     // layout's default slot, so the chrome is written once.
     let treeToRender = entryRoot;
@@ -4923,12 +7397,19 @@ export class ProjectPipeline {
       enableStudioBridge: options.enableStudioBridge,
       // The routing lives in the reactivity script, so it has to be emitted
       // whenever the project has routes.
-      enableReactivity: entryState !== undefined || options.enableReactivity || hasRoutes,
+      enableReactivity:
+        entryState !== undefined || options.enableReactivity || hasRoutes || treeHasRuntimeActions(treeToRender),
       state: entryState,
       loads: entryLoads,
       theme: effectiveTheme,
+      themePreset: effectivePreset,
       themeTokens: effectiveTokens,
       fonts: effectiveFonts,
+      scripts: effectiveScripts,
+      replay: effectiveReplay,
+      stores: manifest.stores,
+      contract: projectContract,
+      realtime: projectRealtime,
       customCss: options.customCss,
       port: options.port,
       componentResolver: (name) => graph.getComponent(name)?.root,
@@ -4940,11 +7421,17 @@ export class ProjectPipeline {
 
     // The routes: every route's markup is emitted as a template, so the
     // runtime can switch the route **without a reload** - the query cache
-    // (and with it the fetched data) survives the navigation.
+    // (and with it the fetched data) survives the navigation. A split build
+    // (F-07) writes each route as its own file instead.
     let htmlWithRoutes = html;
+    const routeFragments: Record<string, string> = {};
     if (manifest.routes && typeof manifest.routes === "object" && graph) {
       const templates: string[] = [];
-      const routeLoads: Record<string, { loads: string[] }> = {};
+      const routeInfos: Record<
+        string,
+        { src?: string; loads: Record<string, string>; state: Record<string, unknown> }
+      > = {};
+      const usedSlugs = new Set<string>();
       for (const [route, file] of Object.entries(manifest.routes)) {
         if (typeof file !== "string" || file.length === 0) continue;
         const componentName = path.basename(file).replace(/\.nv$/i, "");
@@ -4963,11 +7450,22 @@ export class ProjectPipeline {
           built.state as Record<string, string | number | boolean>,
           undefined
         );
-        templates.push(`<template data-nova-route="${escapeHtml(route)}">${routeHtml}</template>`);
-        routeLoads[route] = { loads: Object.values(built.loads) };
+        const info: {
+          src?: string;
+          loads: Record<string, string>;
+          state: Record<string, unknown>;
+        } = { loads: built.loads, state: built.state };
+        if (options.splitRoutes === true) {
+          const fragmentPath = routeFragmentPath(route, routeHtml, usedSlugs);
+          routeFragments[fragmentPath] = routeHtml;
+          info.src = fragmentPath;
+        } else {
+          templates.push(`<template data-nova-route="${escapeHtml(route)}">${routeHtml}</template>`);
+        }
+        routeInfos[route] = info;
       }
-      if (templates.length > 0) {
-        const script = `<script>window.__nova_routes=${safeJsonForScript(routeLoads)};</script>`;
+      if (Object.keys(routeInfos).length > 0) {
+        const script = `<script>window.__nova_routes=${safeJsonForScript(routeInfos)};</script>`;
         htmlWithRoutes = html.includes("</body>")
           ? html.replace("</body>", `${templates.join("")}\n${script}\n</body>`)
           : html + templates.join("") + script;
@@ -4984,6 +7482,7 @@ export class ProjectPipeline {
       totalTokens,
       entryRoot,
       entryState,
+      routeFragments,
     };
   }
 
@@ -5197,7 +7696,7 @@ export class ProjectPipeline {
     outDir = "dist",
     options: BuildOptions = {}
   ): PipelineResult {
-    if (options.minify || options.optimizeAssets) {
+    if (options.minify || options.optimizeAssets || options.split) {
       return ProjectPipeline.export(projectDir, outDir, options);
     }
 
@@ -5226,6 +7725,8 @@ export class ProjectPipeline {
       }
     }
 
+    // The manifest of what was emitted (F-08), even for a plain build.
+    writeBuildManifest(targetOut);
     return result;
   }
 
@@ -5239,7 +7740,7 @@ export class ProjectPipeline {
     outDir = "dist",
     options: BuildOptions = {}
   ): Promise<PipelineResult> {
-    if (options.minify || options.optimizeAssets) {
+    if (options.minify || options.optimizeAssets || options.split) {
       return ProjectPipeline.exportAsync(projectDir, outDir, options);
     }
 
@@ -5268,6 +7769,8 @@ export class ProjectPipeline {
       }
     }
 
+    // The manifest of what was emitted (F-08), even for a plain build.
+    writeBuildManifest(targetOut);
     return result;
   }
 
@@ -5281,9 +7784,17 @@ export class ProjectPipeline {
   public static export(
     projectDir: string,
     outDir = "dist",
-    options: { minify?: boolean; optimizeAssets?: boolean; cancellationToken?: CancellationToken } = {}
+    options: {
+      minify?: boolean;
+      optimizeAssets?: boolean;
+      split?: boolean;
+      cancellationToken?: CancellationToken;
+    } = {}
   ): PipelineResult {
-    const result = ProjectPipeline.runSync(projectDir, { cancellationToken: options.cancellationToken });
+    const result = ProjectPipeline.runSync(projectDir, {
+      cancellationToken: options.cancellationToken,
+      splitRoutes: options.split === true,
+    });
     if (!result.success || !result.html) {
       return result;
     }
@@ -5294,6 +7805,17 @@ export class ProjectPipeline {
     }
 
     let finalHtml = result.html;
+    const buildWarnings: string[] = [];
+    const split = options.split === true;
+    const fragments: Record<string, string> = {};
+    if (split) {
+      for (const [rel, fragmentHtml] of Object.entries(result.routeFragments ?? {})) {
+        fragments[rel] = rewriteFragmentAssetSources(fragmentHtml, projectDir, {
+          optimizeAssets: options.optimizeAssets === true,
+          warnings: buildWarnings,
+        });
+      }
+    }
 
     // Asset optimization & content-hashing
     if (options.optimizeAssets) {
@@ -5331,6 +7853,27 @@ export class ProjectPipeline {
       }
     }
 
+    // The runtime becomes a chunk of its own, and the routes become files (F-07).
+    if (split) {
+      const extracted = extractRuntimeChunk(finalHtml);
+      if (extracted !== null) {
+        let js = extracted.js;
+        if (options.minify) {
+          // The same treatment an inline script gets from the minifier.
+          js = stripJsComments(js).replace(/\s+/g, " ").trim();
+        }
+        const hash8 = crypto.createHash("sha256").update(js).digest("hex").slice(0, 8);
+        const chunkName = `nova.${hash8}.js`;
+        fs.writeFileSync(path.join(targetOut, chunkName), js, "utf-8");
+        finalHtml = extracted.html.split("\u0000NOVA_RUNTIME_CHUNK\u0000").join(chunkName);
+      }
+      for (const [rel, content] of Object.entries(fragments)) {
+        const fragmentOut = path.join(targetOut, rel);
+        fs.mkdirSync(path.dirname(fragmentOut), { recursive: true });
+        fs.writeFileSync(fragmentOut, options.minify ? minifyHtml(content) : content, "utf-8");
+      }
+    }
+
     // HTML Minification
     if (options.minify) {
       finalHtml = minifyHtml(finalHtml);
@@ -5351,18 +7894,31 @@ export class ProjectPipeline {
       }
     }
 
+    // The manifest of everything the export emitted (F-08).
+    writeBuildManifest(targetOut);
+
     return {
       ...result,
       html: finalHtml,
+      routeFragments: split ? fragments : result.routeFragments,
+      warnings: [...(result.warnings ?? []), ...buildWarnings],
     };
   }
 
   public static async exportAsync(
     projectDir: string,
     outDir = "dist",
-    options: { minify?: boolean; optimizeAssets?: boolean; cancellationToken?: CancellationToken } = {}
+    options: {
+      minify?: boolean;
+      optimizeAssets?: boolean;
+      split?: boolean;
+      cancellationToken?: CancellationToken;
+    } = {}
   ): Promise<PipelineResult> {
-    const result = await ProjectPipeline.runAsync(projectDir, { cancellationToken: options.cancellationToken });
+    const result = await ProjectPipeline.runAsync(projectDir, {
+      cancellationToken: options.cancellationToken,
+      splitRoutes: options.split === true,
+    });
     if (!result.success || !result.html) {
       return result;
     }
@@ -5376,6 +7932,68 @@ export class ProjectPipeline {
     // Non-fatal problems, reported to the caller so a silently skipped asset
     // ladder never looks like a successful optimization.
     const buildWarnings: string[] = [];
+
+    // F-82 islands / F-84 stylesheets / F-54 models: bundle the entries at
+    // export time and ship the JS/CSS files with the artifact (no bundler at
+    // runtime).
+    if (
+      finalHtml.indexOf("data-nova-widget-src") >= 0 ||
+      finalHtml.indexOf("data-nova-css-src") >= 0 ||
+      finalHtml.indexOf("data-nova-model-src") >= 0
+    ) {
+      try {
+        const islandBundler = new Bundler({ maxConcurrentJobs: 2 });
+        finalHtml = await rewriteIslandEntries(finalHtml, projectDir, async (entryAbs) => {
+          const output = await islandBundler.bundle({
+            kind: "bundle.entry",
+            entry: entryAbs,
+            params: { format: "esm", minify: true },
+          });
+          const baseName = path.basename(entryAbs).replace(/\.[^.]+$/, "");
+          const suffix = path.extname(entryAbs).toLowerCase() === ".css" ? ".css" : ".js";
+          const fileName = `${baseName}-${output.hash.slice(0, 12)}${suffix}`;
+          await fs.promises.mkdir(path.join(targetOut, "assets", "bundles"), { recursive: true });
+          await fs.promises.writeFile(
+            path.join(targetOut, "assets", "bundles", fileName),
+            output.bytes
+          );
+          return { fileName, bytes: output.bytes };
+        });
+        // F-54: bundle the shipped model viewer the same way. Its entry is
+        // written into the project's .nova/islands dir so the project's own
+        // three install resolves.
+        if (finalHtml.indexOf("data-nova-model-src") >= 0) {
+          const shipped = shippedModelViewerEntry(projectDir);
+          const output = await islandBundler.bundle({
+            kind: "bundle.entry",
+            entry: shipped,
+            params: { format: "esm", minify: true },
+          });
+          const viewerFile = `nova-model-viewer-${output.hash.slice(0, 12)}.js`;
+          await fs.promises.mkdir(path.join(targetOut, "assets", "bundles"), { recursive: true });
+          await fs.promises.writeFile(
+            path.join(targetOut, "assets", "bundles", viewerFile),
+            output.bytes
+          );
+          finalHtml = rewriteModelViewers(finalHtml, viewerFile);
+        }
+      } catch (err) {
+        buildWarnings.push(
+          `Island bundling skipped: ${err instanceof Error ? err.message : String(err)}`
+        );
+      }
+    }
+
+    const split = options.split === true;
+    const fragments: Record<string, string> = {};
+    if (split) {
+      for (const [rel, fragmentHtml] of Object.entries(result.routeFragments ?? {})) {
+        fragments[rel] = rewriteFragmentAssetSources(fragmentHtml, projectDir, {
+          optimizeAssets: options.optimizeAssets === true,
+          warnings: buildWarnings,
+        });
+      }
+    }
 
     if (options.optimizeAssets) {
       const assetsOut = path.join(targetOut, "assets");
@@ -5461,6 +8079,27 @@ export class ProjectPipeline {
       }
     }
 
+    // The runtime becomes a chunk of its own, and the routes become files (F-07).
+    if (split) {
+      const extracted = extractRuntimeChunk(finalHtml);
+      if (extracted !== null) {
+        let js = extracted.js;
+        if (options.minify) {
+          // The same treatment an inline script gets from the minifier.
+          js = stripJsComments(js).replace(/\s+/g, " ").trim();
+        }
+        const hash8 = crypto.createHash("sha256").update(js).digest("hex").slice(0, 8);
+        const chunkName = `nova.${hash8}.js`;
+        await fs.promises.writeFile(path.join(targetOut, chunkName), js, "utf-8");
+        finalHtml = extracted.html.split("\u0000NOVA_RUNTIME_CHUNK\u0000").join(chunkName);
+      }
+      for (const [rel, content] of Object.entries(fragments)) {
+        const fragmentOut = path.join(targetOut, rel);
+        await fs.promises.mkdir(path.dirname(fragmentOut), { recursive: true });
+        await fs.promises.writeFile(fragmentOut, options.minify ? minifyHtml(content) : content, "utf-8");
+      }
+    }
+
     if (options.minify) {
       finalHtml = minifyHtml(finalHtml);
     }
@@ -5480,9 +8119,13 @@ export class ProjectPipeline {
       }
     }
 
+    // The manifest of everything the export emitted (F-08).
+    writeBuildManifest(targetOut);
+
     return {
       ...result,
       html: finalHtml,
+      routeFragments: split ? fragments : result.routeFragments,
       warnings: [...(result.warnings ?? []), ...buildWarnings],
     };
   }
@@ -5606,6 +8249,632 @@ export function minifyHtml(html: string): string {
   return minified.replace(/\u0000NOVA_MINIFY_(\d+)\u0000/g, (_m, i) => shielded[Number(i)] ?? "");
 }
 
+/** One forwarded client telemetry event (F-65), as stored on the DevServer. */
+export interface TelemetryEntry {
+  name: string;
+  at: number;
+  data: unknown;
+  seq: number;
+}
+
+/**
+ * The event names the telemetry endpoint accepts: everything the runtime
+ * emits plus the plain `error` name embedders use.
+ */
+const TELEMETRY_EVENT_ALLOWLIST: readonly string[] = [
+  "nova:state-changed",
+  "nova:form-result",
+  "nova:runtime-error",
+  "nova:action",
+  "nova:invalidated",
+  "nova:stream-error",
+  "error",
+];
+const MAX_TELEMETRY_EVENTS = 100;
+const MAX_TELEMETRY_BATCH = 50;
+/** Each forwarded payload is capped: the runtime truncates and so does the server. */
+const MAX_TELEMETRY_DATA_BYTES = 2048;
+const TELEMETRY_BODY_MAX_BYTES = 100 * 1024;
+
+function isValidTelemetryEvent(entry: any): boolean {
+  if (!entry || typeof entry !== "object" || Array.isArray(entry)) return false;
+  if (typeof entry.name !== "string" || !TELEMETRY_EVENT_ALLOWLIST.includes(entry.name)) return false;
+  if (entry.at !== undefined && typeof entry.at !== "number" && typeof entry.at !== "string") return false;
+  if (entry.data === undefined || entry.data === null) return true;
+  try {
+    return Buffer.byteLength(JSON.stringify(entry.data), "utf-8") <= MAX_TELEMETRY_DATA_BYTES;
+  } catch {
+    return false;
+  }
+}
+
+/** Bounded body reader for the telemetry endpoint: same pattern as readJsonBody, 100 KB cap. */
+export function readTelemetryBody(req: http.IncomingMessage): Promise<any> {
+  return new Promise((resolve, reject) => {
+    let body = "";
+    let settled = false;
+    const rejectOnce = (err: Error) => {
+      if (settled) return;
+      settled = true;
+      reject(err);
+    };
+    const resolveOnce = (value: any) => {
+      if (settled) return;
+      settled = true;
+      resolve(value);
+    };
+    // An oversized request is not killed mid-read (destroying the socket makes
+    // the response undeliverable and breaks keep-alive connections): the body
+    // is drained up to a hard cap and the status is remembered for the reply.
+    let oversize = false;
+    req.on("data", (chunk) => {
+      body += chunk;
+      if (Buffer.byteLength(body, "utf-8") > TELEMETRY_BODY_MAX_BYTES) {
+        oversize = true;
+        if (Buffer.byteLength(body, "utf-8") > 1024 * 1024) {
+          const err = new Error("Payload too large") as Error & { statusCode?: number };
+          err.statusCode = 413;
+          rejectOnce(err);
+          req.destroy();
+        }
+      }
+    });
+    req.on("end", () => {
+      if (settled) return;
+      if (oversize) {
+        const err = new Error("Payload too large") as Error & { statusCode?: number };
+        err.statusCode = 413;
+        rejectOnce(err);
+        return;
+      }
+      if (!body.trim()) {
+        rejectOnce(new Error("Empty body"));
+        return;
+      }
+      try {
+        resolveOnce(JSON.parse(body));
+      } catch {
+        rejectOnce(new Error("Invalid JSON body"));
+      }
+    });
+    req.on("error", (err) => rejectOnce(err instanceof Error ? err : new Error(String(err))));
+    req.on("aborted", () => rejectOnce(new Error("Request aborted")));
+    req.on("close", () => rejectOnce(new Error("Request closed before body was fully received")));
+  });
+}
+
+// ---------------------------------------------------------------------------
+// F-35: analytics consent and PII redaction (Phase 6)
+// ---------------------------------------------------------------------------
+
+/** One ingested client analytics event (F-35), as stored on the DevServer. */
+export interface AnalyticsEvent {
+  name: string;
+  at: number;
+  route?: string;
+  data?: unknown;
+  seq: number;
+}
+
+/**
+ * The analytics event names the endpoint accepts (F-35): the page view the
+ * runtime records once consent is granted, and the author's own `novaTrack`
+ * calls (forwarded under `nova-track` with the custom name inside `data`).
+ */
+const ANALYTICS_EVENT_ALLOWLIST: readonly string[] = ["nova-pageview", "nova-track"];
+const MAX_ANALYTICS_EVENTS = 200;
+const MAX_ANALYTICS_BATCH = 50;
+/** Each analytics payload is capped like a telemetry payload, just tighter. */
+const MAX_ANALYTICS_DATA_BYTES = 1024;
+const ANALYTICS_BODY_MAX_BYTES = 100 * 1024;
+
+function isValidAnalyticsEvent(entry: any): boolean {
+  if (!entry || typeof entry !== "object" || Array.isArray(entry)) return false;
+  if (typeof entry.name !== "string" || !ANALYTICS_EVENT_ALLOWLIST.includes(entry.name)) return false;
+  if (entry.at !== undefined && typeof entry.at !== "number" && typeof entry.at !== "string") return false;
+  if (entry.route !== undefined && (typeof entry.route !== "string" || entry.route.length > 512)) return false;
+  if (entry.data === undefined || entry.data === null) return true;
+  try {
+    return Buffer.byteLength(JSON.stringify(entry.data), "utf-8") <= MAX_ANALYTICS_DATA_BYTES;
+  } catch {
+    return false;
+  }
+}
+
+/** Bounded body reader for the analytics endpoint (same pattern as telemetry). */
+export function readAnalyticsBody(req: http.IncomingMessage): Promise<any> {
+  return readTelemetryBody(req);
+}
+
+/**
+ * Redact personally identifiable information from a string (F-35).
+ *
+ * The patterns are conservative on purpose: an email address, a run of 7+
+ * digits (phones, card numbers, IDs), and an IPv4/IPv6 address. Anything that
+ * looks deliberate to a person gets out before it reaches a report.
+ */
+export function redactPiiString(input: string): string {
+  if (!input) return input;
+  let out = input.replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g, "[redacted]");
+  out = out.replace(/\b(?:\d[ -]?){13,19}\b/g, "[redacted]");
+  out = out.replace(/\b(?:\+?\d[\d ().-]{5,}\d)\b/g, (match) =>
+    ((match.match(/\d/g) ?? []).length >= 7 ? "[redacted]" : match)
+  );
+  out = out.replace(
+    /\b(?:\d{1,3}\.){3}\d{1,3}\b|\b(?:[0-9a-f]{1,4}:){2,7}(?:[0-9a-f]{1,4}|:)\b/gi,
+    "[redacted]"
+  );
+  return out;
+}
+
+/**
+ * Walk a JSON-like value and redact every string in it (F-35).
+ *
+ * The walk is depth-capped so a cyclic or deeply nested payload cannot hang
+ * the server, and Buffers/things without a JSON shape are labeled rather than
+ * stringified.
+ */
+export function redactPiiDeep<T>(value: T, maxDepth = 8): T {
+  const walk = (node: unknown, depth: number): unknown => {
+    if (typeof node === "string") return redactPiiString(node);
+    if (node === null || typeof node !== "object") return node;
+    if (depth >= maxDepth) return "[truncated]";
+    if (Buffer.isBuffer(node)) return `[buffer ${node.length} bytes]`;
+    if (Array.isArray(node)) {
+      return node.map((item) => {
+        try {
+          return walk(item, depth + 1);
+        } catch {
+          return "[unserializable]";
+        }
+      });
+    }
+    const record = node as Record<string, unknown>;
+    const out: Record<string, unknown> = {};
+    for (const key of Object.keys(record)) {
+      try {
+        out[key] = walk(record[key], depth + 1);
+      } catch {
+        out[key] = "[unserializable]";
+      }
+    }
+    return out;
+  };
+  // regex.test on a shared stateful regex would corrupt the walk; the
+  // redaction re-creates its matches internally, so the walk is stateless.
+  return walk(value, 0) as T;
+}
+
+/**
+ * Count how many strings redactPiiDeep actually changed, so the server can
+ * report "this payload had PII and it was removed before it was stored".
+ */
+export function countRedactedStrings(value: unknown): number {
+  let found = 0;
+  const walk = (node: unknown, depth: number): void => {
+    if (typeof node === "string") {
+      if (redactPiiString(node) !== node) found++;
+      return;
+    }
+    if (node === null || typeof node !== "object" || depth >= 8) return;
+    if (Array.isArray(node)) {
+      for (const item of node) walk(item, depth + 1);
+      return;
+    }
+    for (const key of Object.keys(node as Record<string, unknown>)) {
+      walk((node as Record<string, unknown>)[key], depth + 1);
+    }
+  };
+  walk(value, 0);
+  return found;
+}
+
+/** How deep/long a single analytics event payload may be when stored. */
+function clampAnalyticsEntry(entry: AnalyticsEvent): AnalyticsEvent {
+  return {
+    name: entry.name,
+    at: typeof entry.at === "number" ? Math.min(Math.max(Math.floor(entry.at), 0), 8.64e15) : Date.now(),
+    route: entry.route ? entry.route.slice(0, 512) : undefined,
+    data: entry.data,
+    seq: entry.seq,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// F-67 v1: session replay — consented, PII-safe interaction streams
+// ---------------------------------------------------------------------------
+
+/** One stored replay interaction event. */
+export interface ReplayEvent {
+  name: string;
+  at: number;
+  href?: string;
+  data?: unknown;
+}
+
+/** The metadata of a stored replay session (no event stream). */
+export interface ReplaySessionSummary {
+  id: string;
+  startedAt: number;
+  endedAt?: number;
+  routes: string[];
+  events: number;
+  dropped: number;
+  redacted: number;
+}
+
+/** One stored replay session: an id, its pages, and its interaction events. */
+export interface ReplaySession {
+  id: string;
+  startedAt: number;
+  endedAt?: number;
+  routes?: string[];
+  events: ReplayEvent[];
+  dropped: number;
+  redacted: number;
+}
+
+/** The event names a replay session may carry (allowlist, like analytics). */
+const REPLAY_EVENT_ALLOWLIST: readonly string[] = [
+  "replay-start",
+  "replay-click",
+  "replay-input",
+  "replay-nav",
+  "replay-error",
+  "replay-state",
+];
+const MAX_REPLAY_SESSIONS = 20;
+const MAX_REPLAY_EVENTS_PER_SESSION = 500;
+const MAX_REPLAY_BATCH = 50;
+const MAX_REPLAY_EVENT_DATA_BYTES = 1024;
+const MAX_REPLAY_BODY_BYTES = 100 * 1024;
+
+function isValidReplayEvent(entry: any): boolean {
+  if (!entry || typeof entry !== "object" || Array.isArray(entry)) return false;
+  if (typeof entry.name !== "string" || !REPLAY_EVENT_ALLOWLIST.includes(entry.name)) return false;
+  if (entry.at !== undefined && typeof entry.at !== "number" && typeof entry.at !== "string") return false;
+  if (entry.href !== undefined && (typeof entry.href !== "string" || entry.href.length > 256)) return false;
+  if (entry.data === undefined || entry.data === null) return true;
+  try {
+    return Buffer.byteLength(JSON.stringify(entry.data), "utf-8") <= MAX_REPLAY_EVENT_DATA_BYTES;
+  } catch {
+    return false;
+  }
+}
+
+/** Bounded body reader for the replay endpoint (same pattern as analytics). */
+export function readReplayBody(req: http.IncomingMessage): Promise<any> {
+  return readTelemetryBody(req);
+}
+
+// ---------------------------------------------------------------------------
+// F-64: feature flags — a flag is a variable in the deploy environment
+// ---------------------------------------------------------------------------
+
+/**
+ * The `<script>` that puts the deploy environment's variables in front of the
+ * compiled app as `window.__NOVA_ENV__` (F-64). Deployed sites get it from
+ * `applyEnvironmentConfig` (`nova deploy`); the dev server injects it into the
+ * pages it serves, so `getFlag()` behaves the same in preview and production.
+ */
+export function novaEnvScript(environment: string, vars: Record<string, string>): string {
+  const payload = JSON.stringify({ environment, vars }).replace(/</g, "\\u003c");
+  return `<script>window.__NOVA_ENV__=${payload};</script>`;
+}
+
+/** The runtime flag reader (F-64): `getFlag(name[, fallback])` and friends. */
+export const FLAG_RUNTIME_SCRIPT = `
+<script id="__nova_flags_runtime">
+  (function () {
+    function envVars() {
+      try {
+        var env = window.__NOVA_ENV__;
+        return env && env.vars && typeof env.vars === 'object' ? env.vars : {};
+      } catch (e) { return {}; }
+    }
+    window.getFlag = function (name, fallback) {
+      if (typeof name !== 'string') return fallback;
+      var vars = envVars();
+      var value = Object.prototype.hasOwnProperty.call(vars, name) ? vars[name] : undefined;
+      return value === undefined ? fallback : value;
+    };
+    // A flag is "on" by the deploy convention: 'true', '1' or 'on' (any case).
+    window.isFlagOn = function (name) {
+      var value = window.getFlag(name);
+      return typeof value === 'string' && ['true', '1', 'on'].includes(value.toLowerCase());
+    };
+    window.__novaFlags = function () {
+      var vars = envVars();
+      var out = {};
+      for (var key in vars) out[key] = vars[key];
+      return out;
+    };
+  })();
+</script>`;
+
+/**
+ * The analytics runtime of a Nova page (F-35).
+ *
+ * Nothing is recorded before the visitor granted consent (`localStorage
+ * nova_analytics:consent`); a granted session records one page view per
+ * navigation and whatever the author tracks through `novaTrack()`. Payload
+ * strings are redacted before they leave the page and again on the server.
+ */
+export const ANALYTICS_RUNTIME_SCRIPT = `
+<script id="__nova_analytics_runtime">
+  (function () {
+    var KEY = 'nova_analytics:consent';
+    function consent() {
+      try {
+        var value = window.localStorage.getItem(KEY);
+        return value === 'granted' || value === 'denied' ? value : 'unknown';
+      } catch (e) { return 'unknown'; }
+    }
+    function redact(value) {
+      if (typeof value === 'string') {
+        return value
+          .replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}/g, '[redacted]')
+          .replace(/\\b(?:\\d[ -]?){13,19}\\b/g, '[redacted]')
+          .replace(/\\+?\\d[\\d ().-]{5,}\\d/g, function (m) { return (m.match(/\\d/g) || []).length >= 7 ? '[redacted]' : m; })
+          .replace(/(?:\\d{1,3}\\.){3}\\d{1,3}/g, '[redacted]');
+      }
+      if (Array.isArray(value)) return value.map(redact);
+      if (value && typeof value === 'object') {
+        var out = {};
+        for (var key in value) out[key] = redact(value[key]);
+        return out;
+      }
+      return value;
+    }
+    var pending = [];
+    var flushing = false;
+    function post(events) {
+      try {
+        var xhr = new window.XMLHttpRequest();
+        xhr.open('POST', '/__nova_api/analytics', true);
+        xhr.setRequestHeader('Content-Type', 'application/json');
+        xhr.send(JSON.stringify({ events: events }));
+      } catch (e) {}
+    }
+    function flush() {
+      if (flushing || !pending.length) return;
+      flushing = true;
+      var batch = pending.splice(0, 10);
+      post(batch);
+      flushing = false;
+    }
+    function record(name, data) {
+      if (consent() !== 'granted') return false;
+      pending.push({ name: name, at: Date.now(), route: window.location.pathname, data: redact(data || {}) });
+      if (pending.length >= 10) flush();
+      return true;
+    }
+    window.novaGetAnalyticsConsent = consent;
+    window.novaSetAnalyticsConsent = function (state) {
+      if (state !== 'granted' && state !== 'denied' && state !== 'unknown') return consent();
+      try { window.localStorage.setItem(KEY, state); } catch (e) {}
+      try { window.dispatchEvent(new CustomEvent('nova:consent-changed', { detail: { consent: state } })); } catch (e) {}
+      if (state === 'granted') {
+        record('nova-pageview');
+        flush();
+      } else {
+        pending = [];
+      }
+      return state;
+    };
+    window.novaTrack = function (name, data) {
+      if (typeof name !== 'string' || name.length > 128) return false;
+      return record('nova-track', { event: name, data: data || {} });
+    };
+    window.addEventListener('beforeunload', flush);
+    if (consent() === 'granted') {
+      record('nova-pageview');
+      flush();
+    }
+  })();
+</script>`;
+
+/**
+ * The session replay runtime of a Nova page (F-67 v1).
+ *
+ * Replays are two gated doors, and **both** have to be open:
+ *  1. the project enabled replay (the page carries `window.__NOVA_REPLAY__`
+ *     injected from the manifest's `settings.replay` / `--replay`), and
+ *  2. the visitor consented (`localStorage nova_replay:consent` = granted).
+ *
+ * The recorded session is deliberately low-fidelity *and* PII-safe: it is a
+ * stream of interaction events (navigations, clicks with a CSS path, masked
+ * form input, state change notices, frontend errors) rather than a DOM
+ * snapshot or a video. Input values are replaced by bullets of the value's
+ * shape; password fields never leave a value at all. Everything is redacted
+ * again on the server before it lands in the ring buffer.
+ */
+export const REPLAY_RUNTIME_SCRIPT = `
+<script id="__nova_replay_runtime">
+  (function () {
+    var KEY = 'nova_replay:consent';
+    function consent() {
+      try {
+        var value = window.localStorage.getItem(KEY);
+        return value === 'granted' || value === 'denied' ? value : 'unknown';
+      } catch (e) { return 'unknown'; }
+    }
+    var cfg = window.__NOVA_REPLAY__;
+    if (!cfg || cfg.enabled !== true || !window.localStorage) return;
+    var sid = null;
+    function newSid() {
+      try { return 'r' + Date.now().toString(36) + Math.random().toString(36).slice(2, 10); }
+      catch (e) { return 'r0'; }
+    }
+    /** A CSS-ish path of the clicked element: tag#id.class > tag#id.class, depth-capped. */
+    function pathOf(el) {
+      var parts = [];
+      var node = el;
+      var depth = 0;
+      while (node && node.nodeType === 1 && depth < 5) {
+        var part = String(node.tagName || '').toLowerCase();
+        try {
+          if (node.id) part += '#' + String(node.id).slice(0, 24);
+          else if (node.classList && node.classList.length) part += '.' + String(node.classList[0]).slice(0, 24);
+        } catch (e) {}
+        parts.unshift(part);
+        node = node.parentElement;
+        depth++;
+      }
+      return parts.join(' > ');
+    }
+    /** Text is echoed only as masked bullets - never the words themselves. */
+    function maskText(value) {
+      var text = String(value == null ? '' : value);
+      var shape = text.replace(/\\S/g, '•');
+      return shape.slice(0, 24);
+    }
+    var pending = [];
+    var busy = false;
+    function post(session, events) {
+      try {
+        var xhr = new window.XMLHttpRequest();
+        xhr.open('POST', '/__nova_api/replay', true);
+        xhr.setRequestHeader('Content-Type', 'application/json');
+        xhr.send(JSON.stringify({
+          session: { id: session.id, startedAt: session.startedAt, end: session.end },
+          events: events
+        }));
+      } catch (e) {}
+    }
+    function flush() {
+      if (busy || !pending.length) return;
+      busy = true;
+      var batch = pending.splice(0, 10);
+      post(session, batch);
+      busy = false;
+    }
+    var session = null;
+    function startSession() {
+      session = { id: newSid(), startedAt: Date.now() };
+      push('replay-start', { href: maskText(window.location.pathname + window.location.search) });
+      flush();
+    }
+    function push(name, data) {
+      if (!session || consent() !== 'granted' || pending.length > 400) return;
+      pending.push({ name: name, at: Date.now(), href: window.location.pathname, data: data || {} });
+      if (pending.length >= 10) flush();
+    }
+    window.novaGetReplayConsent = consent;
+    window.novaSetReplayConsent = function (state) {
+      if (!(state === 'granted' || state === 'denied' || state === 'unknown')) return consent();
+      try { window.localStorage.setItem(KEY, state); } catch (e) {}
+      try { window.dispatchEvent(new CustomEvent('nova:replay-consent-changed', { detail: { consent: state } })); } catch (e) {}
+      if (state === 'granted' && !session) {
+        startSession();
+      } else if (state !== 'granted') {
+        pending = [];
+        session = null;
+      }
+      return state;
+    };
+    document.addEventListener('click', function (event) {
+      var target = event.target;
+      if (!target || !target.nodeType) return;
+      var data = { target: pathOf(target) };
+      if (target.closest && target.closest('a[href]')) {
+        try { data.href = String(target.closest('a[href]').getAttribute('href') || '').slice(0, 128); } catch (e) {}
+      }
+      try { data.text = maskText(target.textContent); } catch (e) {}
+      push('replay-click', data);
+    }, true);
+    document.addEventListener('change', function (event) {
+      var target = event.target;
+      if (!target || target.type === 'password' || !target.name && !target.id) return;
+      var value = String(target.value == null ? '' : target.value);
+      push('replay-input', {
+        field: String(target.name || target.id).slice(0, 64),
+        // Passwords: nothing at all. Others: the shape of the value.
+        value: target.type === 'password' ? '[omitted]' : maskText(value),
+      });
+    }, true);
+    window.addEventListener('error', function (event) {
+      push('replay-error', { message: String((event && event.message) || 'unknown error').slice(0, 200) });
+    });
+    window.addEventListener('popstate', function () {
+      push('replay-nav', { href: maskText(window.location.pathname + window.location.search) });
+    });
+    if (consent() === 'granted') startSession();
+    window.addEventListener('beforeunload', flush);
+    window.addEventListener('pagehide', flush);
+  })();
+</script>`;
+
+/**
+ * The auth runtime of a Nova page (F-33).
+ *
+ * When an API call answers 401/403/419 the page dispatches `nova:auth-expired`
+ * and, if the integrator configured a login page through
+ * `window.__NOVA_AUTH__ = { login: '/login' }`, navigates there with a signed
+ * return address. `novaReturnTo(fallback)` returns the visitor to where the
+ * session expired; an external or protocol-relative return address is refused.
+ */
+export const AUTH_RUNTIME_SCRIPT = `
+<script id="__nova_auth_runtime">
+  (function () {
+    function intendedUrl() {
+      try {
+        return window.location.pathname + window.location.search + window.location.hash;
+      } catch (e) { return '/'; }
+    }
+    function authConfig() {
+      try {
+        var cfg = window.__NOVA_AUTH__;
+        return cfg && typeof cfg === 'object' ? cfg : null;
+      } catch (e) { return null; }
+    }
+    function isOnLogin() {
+      var cfg = authConfig();
+      if (!cfg || typeof cfg.login !== 'string' || !cfg.login) return false;
+      var loginPath = String(cfg.login).split('?')[0].split('#')[0];
+      try { return window.location.pathname === loginPath; } catch (e) { return false; }
+    }
+    function safeReturn(value) {
+      if (typeof value !== 'string') return null;
+      // The return address is a local path only: an external value would
+      // hand the login redirect to an attacker (open redirect).
+      if (value.charAt(0) !== '/' || value.charAt(1) === '/') return null;
+      if (value.indexOf('\\\\') !== -1) return null;
+      if (value.indexOf('\\\\x') !== -1) return null;
+      return value;
+    }
+    window.__novaIntendedUrl = intendedUrl;
+    window.__novaHandleAuth = function (status, url) {
+      status = status | 0;
+      if (status !== 401 && status !== 403 && status !== 419) return false;
+      try {
+        window.dispatchEvent(new CustomEvent('nova:auth-expired', {
+          detail: { status: status, url: url || null, returnTo: intendedUrl() }
+        }));
+      } catch (e) {}
+      var cfg = authConfig();
+      if (!cfg || typeof cfg.login !== 'string' || !cfg.login || isOnLogin()) return true;
+      try {
+        window.location.assign(cfg.login + '?return=' + encodeURIComponent(intendedUrl()));
+      } catch (e) {}
+      return true;
+    };
+    window.novaReturnTo = function (fallback) {
+      var ret = null;
+      try {
+        var search = window.location.search || '';
+        var found = search.match(/[?&]return=([^&]*)/);
+        ret = found ? safeReturn(decodeURIComponent(found[1])) : null;
+      } catch (e) { ret = null; }
+      if (!ret && typeof fallback === 'string') ret = safeReturn(fallback);
+      if (!ret) return null;
+      try { window.location.assign(ret); } catch (e) {}
+      return ret;
+    };
+  })();
+</script>`;
+
+
 export function readJsonBody(req: http.IncomingMessage): Promise<any> {
   return new Promise((resolve, reject) => {
     let body = "";
@@ -5657,6 +8926,39 @@ export function renderStudioHtml(appName: string, entryFile: string): string {
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Nova Studio - ${escapeHtml(appName)}</title>
+  <script id="__nova_cap_fetch">
+    // F-31: prove to the dev server that mutating calls come from the Studio.
+    // The token is injected by the server only into this page; another origin
+    // cannot read it, so its drive-by copies of these calls fail with 401.
+    (function () {
+      var cap = window.__NOVA_CAPABILITY__;
+      if (!cap || typeof window.fetch !== 'function') return;
+      var orig = window.fetch;
+      window.fetch = function (input, init) {
+        try {
+          var url = typeof input === 'string' ? input : (input && input.url) || '';
+          if (url.indexOf('/__nova_api/') !== -1) {
+            if (!init) init = { method: 'GET' };
+            var existing = init.headers;
+            if (!existing) {
+              init.headers = { 'x-nova-capability': cap };
+            } else if (typeof Headers !== 'undefined' && existing instanceof Headers) {
+              try { existing.set('x-nova-capability', cap); } catch (e) {}
+            } else if (Array.isArray(existing)) {
+              var found = false;
+              for (var i = 0; i < existing.length; i++) {
+                if (existing[i][0] === 'x-nova-capability') { existing[i][1] = cap; found = true; }
+              }
+              if (!found) existing.push(['x-nova-capability', cap]);
+            } else {
+              init.headers = Object.assign({}, existing, { 'x-nova-capability': cap });
+            }
+          }
+        } catch (e) {}
+        return orig.apply(this, arguments);
+      };
+    })();
+  </script>
   <style>
     :root {
       --bg-base: #090d16;
@@ -5808,6 +9110,13 @@ export function renderStudioHtml(appName: string, entryFile: string): string {
       display: grid;
       grid-template-columns: repeat(2, 1fr);
       gap: 8px;
+    }
+    /* The library grid scrolls on its own so a full catalog never pushes the
+       component tree below the fold of the sidebar. */
+    #library-grid {
+      max-height: 132px;
+      overflow-y: auto;
+      align-content: start;
     }
     .palette-btn {
       padding: 8px;
@@ -6913,8 +10222,20 @@ export function renderStudioHtml(appName: string, entryFile: string): string {
           <button class="palette-btn" draggable="true" ondragstart="startPaletteDrag(event, 'Textarea')" ondragend="endDrag(event)" onclick="insertElement('Textarea')">+ Textarea</button>
           <button class="palette-btn" draggable="true" ondragstart="startPaletteDrag(event, 'Select')" ondragend="endDrag(event)" onclick="insertElement('Select')">+ Select</button>
           <button class="palette-btn" draggable="true" ondragstart="startPaletteDrag(event, 'Table')" ondragend="endDrag(event)" onclick="insertElement('Table')">+ Table</button>
-          <button class="palette-btn" draggable="true" ondragstart="startPaletteDrag(event, 'Video')" ondragend="endDrag(event)" onclick="insertElement('Video')">+ Video</button>
-          <button class="palette-btn" draggable="true" ondragstart="startPaletteDrag(event, 'Svg')" ondragend="endDrag(event)" onclick="insertElement('Svg')">+ Svg</button>
+<button class="palette-btn" draggable="true" ondragstart="startPaletteDrag(event, 'Video')" ondragend="endDrag(event)" onclick="insertElement('Video')">+ Video</button>
+<button class="palette-btn" draggable="true" ondragstart="startPaletteDrag(event, 'Audio')" ondragend="endDrag(event)" onclick="insertElement('Audio')">+ Audio</button>
+<button class="palette-btn" draggable="true" ondragstart="startPaletteDrag(event, 'Svg')" ondragend="endDrag(event)" onclick="insertElement('Svg')">+ Svg</button>
+        </div>
+      </div>
+
+      <div class="panel-section" id="library-section" style="display: none;">
+        <div class="panel-section-title">
+          <label class="btn" style="padding:2px 8px; font-size:11px; cursor:pointer; gap:4px;" onclick="toggleLibrarySection()" id="library-toggle">▸ Library</label>
+          <span></span>
+        </div>
+        <div id="library-content" style="display: none;">
+          <input id="library-search" type="search" placeholder="Search library..." oninput="renderLibraryGrid(this.value)" style="width:100%; padding:6px 10px; margin-bottom:8px; border-radius:6px; border:1px solid var(--border); background:var(--bg-card); color:var(--text-main); font-size:12px; box-sizing:border-box;" />
+          <div class="palette-grid" id="library-grid"></div>
         </div>
       </div>
 
@@ -7110,7 +10431,9 @@ export function renderStudioHtml(appName: string, entryFile: string): string {
     let projectPropsDefs = [];
 
     let customComponents = [];
+    const THEME_PRESETS = ${JSON.stringify(NOVA_THEME_PRESETS)};
     let currentTheme = 'dark';
+    let currentThemePreset = '';
     let currentThemeTokens = {
       primaryColor: '#38bdf8',
       secondaryColor: '#818cf8',
@@ -7126,6 +10449,44 @@ export function renderStudioHtml(appName: string, entryFile: string): string {
     };
 
     let activeDrag = null;
+
+    function themePresetByName(name) {
+      for (var i = 0; i < THEME_PRESETS.length; i++) {
+        if (THEME_PRESETS[i].name === name) return THEME_PRESETS[i];
+      }
+      return null;
+    }
+
+    function themePreviewMode() {
+      if (currentTheme === 'light') return 'light';
+      if (currentTheme === 'dark') return 'dark';
+      try {
+        return window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+      } catch (e) {
+        return 'dark';
+      }
+    }
+
+    function setThemeMode(mode) {
+      currentTheme = mode;
+      var preset = themePresetByName(currentThemePreset);
+      if (preset) {
+        currentThemeTokens = Object.assign({}, currentThemeTokens, preset[themePreviewMode()], {
+          animation: currentThemeTokens.animation
+        });
+      }
+      renderThemeInspector();
+    }
+
+    function applyThemePreset(name) {
+      var preset = themePresetByName(name);
+      if (!preset) return;
+      currentThemePreset = preset.name;
+      currentThemeTokens = Object.assign({}, currentThemeTokens, preset[themePreviewMode()], {
+        animation: currentThemeTokens.animation
+      });
+      renderThemeInspector();
+    }
 
     function startPaletteDrag(e, elementType) {
       activeDrag = { type: 'palette_insert', elementType };
@@ -7679,7 +11040,19 @@ export function renderStudioHtml(appName: string, entryFile: string): string {
         projectPropsDefs = data.props || [];
         customComponents = data.customComponents || [];
         currentTheme = data.theme || 'dark';
+        currentThemePreset = typeof data.themePreset === 'string' ? data.themePreset : '';
         currentFonts = Array.isArray(data.fonts) ? data.fonts : [];
+        var loadedPreset = themePresetByName(currentThemePreset);
+        if (loadedPreset) {
+          currentThemeTokens = {
+            ...currentThemeTokens,
+            ...loadedPreset[themePreviewMode()],
+            animation: {
+              ...(currentThemeTokens.animation || {}),
+              ...((data.themeTokens && data.themeTokens.animation) || {})
+            }
+          };
+        }
         if (data.themeTokens && typeof data.themeTokens === 'object') {
           currentThemeTokens = {
             ...currentThemeTokens,
@@ -8249,8 +11622,30 @@ export function renderStudioHtml(appName: string, entryFile: string): string {
       html += '<div class="panel-section">';
       html += '<div class="panel-section-title">Theme Mode</div>';
       html += '<div style="display:flex; gap:8px;">';
-      html += '<button type="button" class="btn ' + (currentTheme === 'dark' ? 'active' : '') + '" style="flex:1; padding:6px; ' + (currentTheme === 'dark' ? 'border-color:var(--accent); color:var(--accent); background:rgba(56,189,248,0.1);' : '') + '" onclick="currentTheme=\\'dark\\'; renderThemeInspector();">Dark Theme</button>';
-      html += '<button type="button" class="btn ' + (currentTheme === 'light' ? 'active' : '') + '" style="flex:1; padding:6px; ' + (currentTheme === 'light' ? 'border-color:var(--accent); color:var(--accent); background:rgba(56,189,248,0.1);' : '') + '" onclick="currentTheme=\\'light\\'; renderThemeInspector();">Light Theme</button>';
+      html += '<button type="button" class="btn ' + (currentTheme === 'dark' ? 'active' : '') + '" style="flex:1; padding:6px; ' + (currentTheme === 'dark' ? 'border-color:var(--accent); color:var(--accent); background:rgba(56,189,248,0.1);' : '') + '" onclick="setThemeMode(\\'dark\\')">Dark Theme</button>';
+      html += '<button type="button" class="btn ' + (currentTheme === 'light' ? 'active' : '') + '" style="flex:1; padding:6px; ' + (currentTheme === 'light' ? 'border-color:var(--accent); color:var(--accent); background:rgba(56,189,248,0.1);' : '') + '" onclick="setThemeMode(\\'light\\')">Light Theme</button>';
+      html += '<button type="button" class="btn ' + (currentTheme === 'system' ? 'active' : '') + '" style="flex:1; padding:6px; ' + (currentTheme === 'system' ? 'border-color:var(--accent); color:var(--accent); background:rgba(56,189,248,0.1);' : '') + '" onclick="setThemeMode(\\'system\\')">Auto</button>';
+      html += '</div>';
+      html += '</div>';
+
+      // Fixed presets. A preset sets the palette; individual colours below
+      // can still override it.
+      html += '<div class="panel-section">';
+      html += '<div class="panel-section-title">Theme Presets</div>';
+      html += '<div style="display:grid; grid-template-columns:1fr 1fr; gap:6px;">';
+      for (var pi = 0; pi < THEME_PRESETS.length; pi++) {
+        var preset = THEME_PRESETS[pi];
+        var presetPalette = preset[themePreviewMode()];
+        var presetActive = currentThemePreset === preset.name;
+        html += '<button type="button" class="action-preset-btn" title="' + escapeHtml(preset.description) + '" style="display:flex; align-items:center; gap:6px; padding:6px; ' + (presetActive ? 'border-color:var(--accent); color:var(--accent);' : '') + '" onclick="applyThemePreset(\\'' + preset.name + '\\')">' +
+          '<span style="display:inline-flex; gap:2px; flex:none;">' +
+          '<span style="width:8px; height:8px; border-radius:2px; background:' + escapeHtml(presetPalette.primaryColor) + ';"></span>' +
+          '<span style="width:8px; height:8px; border-radius:2px; background:' + escapeHtml(presetPalette.secondaryColor) + ';"></span>' +
+          '<span style="width:8px; height:8px; border-radius:2px; background:' + escapeHtml(presetPalette.accentColor) + ';"></span>' +
+          '</span>' +
+          '<span style="font-size:11px;">' + escapeHtml(preset.label) + '</span>' +
+          '</button>';
+      }
       html += '</div>';
       html += '</div>';
 
@@ -8374,11 +11769,15 @@ export function renderStudioHtml(appName: string, entryFile: string): string {
 
     function resetThemeDefaults() {
       currentTheme = 'dark';
+      currentThemePreset = '';
       currentThemeTokens = {
         primaryColor: '#38bdf8',
         secondaryColor: '#818cf8',
         accentColor: '#ec4899',
         backgroundColor: '#0f172a',
+        surfaceColor: '#1e293b',
+        borderColor: '#334155',
+        mutedColor: '#94a3b8',
         borderRadius: '8px',
         animation: {
           enabled: false,
@@ -8399,6 +11798,7 @@ export function renderStudioHtml(appName: string, entryFile: string): string {
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             theme: currentTheme,
+            themePreset: currentThemePreset,
             themeTokens: currentThemeTokens
           })
         });
@@ -9192,6 +12592,87 @@ export function renderStudioHtml(appName: string, entryFile: string): string {
     }
 
     // ------------------------------------------------------------------
+    // Component library (drop-in page sections)
+    // ------------------------------------------------------------------
+    let libraryEntries = [];
+    let libraryLoaded = false;
+
+    async function loadLibrary() {
+      if (libraryLoaded) return;
+      libraryLoaded = true;
+      try {
+        const res = await fetch('/__nova_api/snippets');
+        if (!res.ok) return;
+        const data = await res.json();
+        if (data && data.success && Array.isArray(data.snippets)) {
+          libraryEntries = data.snippets;
+          const section = document.getElementById('library-section');
+          if (section) section.style.display = '';
+          renderLibraryGrid('');
+        }
+      } catch (err) {}
+    }
+
+    function toggleLibrarySection() {
+      const toggle = document.getElementById('library-toggle');
+      const content = document.getElementById('library-content');
+      if (!toggle || !content) return;
+      const hidden = content.style.display === 'none';
+      content.style.display = hidden ? '' : 'none';
+      toggle.textContent = (hidden ? '▾ ' : '▸ ') + 'Library';
+      loadLibrary();
+    }
+
+    function renderLibraryGrid(query) {
+      const grid = document.getElementById('library-grid');
+      if (!grid) return;
+      const q = String(query || '').toLowerCase();
+      grid.innerHTML = '';
+      let shown = 0;
+      libraryEntries.forEach(function (entry) {
+        if (q && String(entry.name).toLowerCase().indexOf(q) === -1 && String(entry.category).toLowerCase().indexOf(q) === -1) return;
+        shown++;
+        const btn = document.createElement('button');
+        btn.className = 'palette-btn';
+        btn.title = entry.category + ' — click to insert';
+        btn.textContent = '+ ' + entry.name;
+        btn.onclick = function () { insertLibrarySnippet(entry.name); };
+        grid.appendChild(btn);
+      });
+      if (!shown) {
+        const empty = document.createElement('div');
+        empty.className = 'empty-state';
+        empty.textContent = 'No matching snippets';
+        grid.appendChild(empty);
+      }
+    }
+
+    async function insertLibrarySnippet(name) {
+      if (!activeDoc) return;
+      try {
+        const res = await fetch('/__nova_api/snippet', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ name: name })
+        });
+        if (!res.ok) { showMediaToast('Snippet not found in library', true); return; }
+        const data = await res.json();
+        if (!data || !data.success || !data.node) { showMediaToast('Snippet failed to insert', true); return; }
+        let parentId = selectedId || activeDoc.id;
+        let parent = findNode(activeDoc, parentId);
+        const parentTag = (parent?.tag || parent?.type || '').toLowerCase();
+        if (!parent || (!isContainerTag(parentTag) && parentTag !== 'component')) {
+          parentId = activeDoc.id;
+        }
+        await applyOp({ type: 'insert_child', parentId: parentId, child: data.node });
+        selectedId = data.node.id;
+        showMediaToast('Inserted ' + name);
+      } catch (err) {
+        showMediaToast('Snippet failed to insert', true);
+      }
+    }
+
+    // ------------------------------------------------------------------
     // Media context menu (right-click on a canvas element)
     // ------------------------------------------------------------------
     let mediaMenuEl = null;
@@ -9274,6 +12755,13 @@ export function renderStudioHtml(appName: string, entryFile: string): string {
         }, !src));
         menu.appendChild(mediaMenuButton('Trim / Crop / Convert...', function () {
           openMediaDialog(nodeId, src, meta && typeof meta.duration === 'number' ? meta.duration : 0);
+        }, !src));
+        menu.appendChild(mediaMenuDivider());
+      }
+
+      if (tag === 'audio') {
+        menu.appendChild(mediaMenuButton(src ? 'Convert / Trim audio...' : 'Convert / Trim audio (no source)', function () {
+          openAudioDialog(nodeId, src, meta && typeof meta.duration === 'number' ? meta.duration : 0);
         }, !src));
         menu.appendChild(mediaMenuDivider());
       }
@@ -9778,6 +13266,93 @@ export function renderStudioHtml(appName: string, entryFile: string): string {
       backdrop.addEventListener('click', function (ev) { if (ev.target === backdrop) close(); });
     }
 
+    function insertResultAudioAfter(nodeId, asset) {
+      const child = {
+        tag: 'audio',
+        attributes: { src: asset.path, controls: 'true' },
+        styles: { width: '100%' },
+        children: []
+      };
+      const info = findParentAndIndex(activeDoc, nodeId);
+      if (info) {
+        applyOp({ type: 'insert_child', parentId: info.parent.id, child: child, index: info.index + 1 });
+      } else if (activeDoc) {
+        applyOp({ type: 'insert_child', parentId: activeDoc.id, child: child });
+      }
+    }
+
+    // The audio counterpart of the video dialog (F-50): one format, one
+    // bitrate and an optional trim, all through the same media engine.
+    function openAudioDialog(nodeId, src, duration) {
+      if (!src) { showMediaToast('This element has no source path.', true); return; }
+      const existing = document.getElementById('__nova_audio_dialog');
+      if (existing && existing.parentNode) existing.parentNode.removeChild(existing);
+
+      const backdrop = document.createElement('div');
+      backdrop.id = '__nova_audio_dialog';
+      backdrop.style.cssText = 'position:fixed;top:0;left:0;right:0;bottom:0;z-index:1000002;background:rgba(2,6,23,0.6);display:flex;align-items:center;justify-content:center;font-family:-apple-system,BlinkMacSystemFont,Segoe UI,sans-serif;';
+
+      const panel = document.createElement('div');
+      panel.style.cssText = 'width:400px;max-width:92vw;background:#1e293b;border:1px solid #334155;border-radius:12px;padding:20px;box-shadow:0 20px 60px rgba(0,0,0,0.6);color:#e2e8f0;';
+
+      const close = function () {
+        if (backdrop.parentNode) backdrop.parentNode.removeChild(backdrop);
+      };
+
+      const heading = document.createElement('h3');
+      heading.textContent = 'Audio: Convert / Trim';
+      heading.style.cssText = 'margin:0 0 12px;font-size:15px;font-weight:600;';
+      panel.appendChild(heading);
+
+      const preview = document.createElement('audio');
+      preview.src = previewUrlForSrc(src);
+      preview.controls = true;
+      preview.style.cssText = 'width:100%;margin-bottom:6px;';
+      panel.appendChild(preview);
+
+      const presetSelect = document.createElement('select');
+      presetSelect.style.cssText = 'background:#0f172a;border:1px solid #334155;border-radius:6px;color:#e2e8f0;padding:4px 8px;font-size:13px;';
+      ['mp3', 'ogg', 'm4a'].forEach(function (p) {
+        const opt = document.createElement('option');
+        opt.value = p;
+        opt.textContent = p;
+        presetSelect.appendChild(opt);
+      });
+      panel.appendChild(mediaDialogField('Output format', presetSelect));
+
+      const bitrateSelect = document.createElement('select');
+      bitrateSelect.style.cssText = presetSelect.style.cssText;
+      ['96k', '128k', '192k', '320k'].forEach(function (b) {
+        const opt = document.createElement('option');
+        opt.value = b;
+        opt.textContent = b;
+        if (b === '128k') opt.selected = true;
+        bitrateSelect.appendChild(opt);
+      });
+      panel.appendChild(mediaDialogField('Bitrate', bitrateSelect));
+
+      panel.appendChild(mediaSectionTitle('Trim'));
+      const startInput = mediaNumberInput(0, 0, duration || undefined, 0.1);
+      const durationInput = mediaNumberInput(duration ? Number(duration.toFixed(2)) : 5, 0.1, undefined, 0.1);
+      panel.appendChild(mediaDialogField('Start (s)', startInput));
+      panel.appendChild(mediaDialogField('Duration (s)', durationInput));
+
+      const convertBtn = mediaDialogButton('Convert & insert');
+      convertBtn.addEventListener('click', function () {
+        runMediaOp('/__nova_api/media/audio-convert', {
+          sourcePath: src,
+          preset: presetSelect.value,
+          bitrate: bitrateSelect.value,
+          startSec: Number(startInput.value),
+          durationSec: Number(durationInput.value)
+        }, function (asset) { insertResultAudioAfter(nodeId, asset); close(); });
+      });
+      panel.appendChild(convertBtn);
+
+      backdrop.appendChild(panel);
+      document.body.appendChild(backdrop);
+      backdrop.addEventListener('click', function (ev) { if (ev.target === backdrop) close(); });
+    }
 
     // ---- The design panel: the fonts, the palette and the gradient ----
 
@@ -10159,12 +13734,13 @@ export function renderStudioHtml(appName: string, entryFile: string): string {
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
               theme: currentTheme,
+              themePreset: currentThemePreset,
               themeTokens: tokens,
               fonts: fonts
             })
           });
-          const data = await res.json();
-          if (data.success) {
+        const data = await res.json();
+        if (data.success) {
             currentThemeTokens = data.themeTokens || tokens;
             if (Array.isArray(data.fonts)) currentFonts = data.fonts;
             saveBtn.textContent = 'Saved';
@@ -10850,6 +14426,31 @@ export function renderStudioHtml(appName: string, entryFile: string): string {
       if (!e.data) return;
       if (e.data.type === 'nova:select') {
         selectNode(e.data.id);
+      } else if (e.data.type === 'nova:text_change') {
+        // Canvas text editing: the bridge edited an element inline and this is
+        // the committed text. It goes back through the normal document
+        // operation, so undo, sync and source write-back all apply.
+        if (typeof e.data.id === 'string' && e.data.id && typeof e.data.text === 'string') {
+          const key = e.data.key === 'label' ? 'label' : 'content';
+          // Repatches keep the preview's old node ids after a source rewrite,
+          // so the committed id may be stale. Recover by matching the element's
+          // original text content back onto the live document.
+          if (activeDoc && !findNode(activeDoc, e.data.id)) {
+            const original = typeof e.data.original === 'string' ? e.data.original : '';
+            let recovered = null;
+            const walk = function (node) {
+              if (recovered || !node) return;
+              if (node.attributes && node.attributes[key] === original) { recovered = node; return; }
+              (node.children || []).forEach(function (c) { if (c && typeof c !== 'string') walk(c); });
+            };
+            walk(activeDoc);
+            if (recovered) {
+              applyOp({ type: 'set_attribute', targetId: recovered.id, key: key, value: e.data.text.slice(0, 4000) }).catch(function () {});
+              return;
+            }
+          }
+          applyOp({ type: 'set_attribute', targetId: e.data.id, key: key, value: e.data.text.slice(0, 4000) }).catch(function () {});
+        }
       } else if (e.data.type === 'nova:bridge_ready') {
         if (selectedId && previewFrame && previewFrame.contentWindow) {
           previewFrame.contentWindow.postMessage({ type: 'nova:highlight', id: selectedId }, '*');
@@ -10958,6 +14559,7 @@ export function renderStudioHtml(appName: string, entryFile: string): string {
     }
 
     loadProject();
+    loadLibrary();
     setInterval(pollStatus, 5000);
     window.addEventListener('resize', () => {
       if (typeof updateCanvasSimulator === 'function') {
@@ -11023,7 +14625,7 @@ const PREVIEW_HEADERS: Record<string, string> = {
  * the origins it needs in `settings.csp` - and only those are added.
  */
 export function buildPreviewCsp(manifest?: {
-  settings?: { csp?: { connectSrc?: string[]; imgSrc?: string[]; mediaSrc?: string[]; fontSrc?: string[] } };
+  settings?: { csp?: { connectSrc?: string[]; imgSrc?: string[]; mediaSrc?: string[]; fontSrc?: string[]; scriptSrc?: string[] } };
 }): string {
   const csp = manifest?.settings?.csp;
   if (!csp) return PREVIEW_CSP;
@@ -11051,11 +14653,204 @@ export function buildPreviewCsp(manifest?: {
       case "font-src":
         directives.push(extend(directive, csp.fontSrc));
         break;
+      case "script-src":
+        directives.push(extend(directive, csp.scriptSrc));
+        break;
       default:
         directives.push(directive);
     }
   }
   return directives.join("; ");
+}
+
+// ---------------------------------------------------------------------------
+// F-63: per-branch preview environments (Phase 6)
+// ---------------------------------------------------------------------------
+
+/** Where a project keeps its per-branch preview exports (F-63). */
+export const PREVIEW_ENVIRONMENTS_DIR = path.join(".nova", "previews");
+/** The metadata file a branch preview export writes next to its site. */
+export const PREVIEW_METADATA_FILE = "nova.preview.json";
+
+export interface PreviewMetadata {
+  /** The git branch this preview was exported from. */
+  branch: string;
+  /** When the export was produced (ISO). */
+  exportedAt: string;
+  /** The commit the export was built from, when git was available. */
+  commit?: string;
+}
+
+export interface BranchPreview {
+  /** The branch the preview was exported for. */
+  branch: string;
+  /** The directory-relative path under the project (`dist`-style arg). */
+  relativeDir: string;
+  /** Whether an exported `index.html` is present. */
+  hasSite: boolean;
+  /** When it was exported, from the metadata (undefined when stale). */
+  exportedAt?: string;
+}
+
+/** Turn a branch name into a filesystem-safe directory slug (F-63). */
+export function slugifyBranch(branch: string): string {
+  const slug = branch
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9._-]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 64);
+  return slug || "branch";
+}
+
+/**
+ * The current git branch of a project (F-63). Git is optional: a project
+ * outside a repository previews as `main` instead of failing.
+ */
+export function loadGitBranch(projectDir: string): { branch: string; commit?: string } {
+  try {
+    const branch = execFileSync("git", ["-C", path.resolve(projectDir), "rev-parse", "--abbrev-ref", "HEAD"], {
+      encoding: "utf-8",
+      stdio: ["ignore", "pipe", "ignore"],
+      timeout: 5000,
+    }).trim();
+    if (!branch || branch === "HEAD") return { branch: "main" };
+    let commit: string | undefined;
+    try {
+      commit = execFileSync("git", ["-C", path.resolve(projectDir), "rev-parse", "--short", "HEAD"], {
+        encoding: "utf-8",
+        stdio: ["ignore", "pipe", "ignore"],
+        timeout: 5000,
+      }).trim();
+    } catch {
+      commit = undefined;
+    }
+    return { branch, commit };
+  } catch {
+    return { branch: "main" };
+  }
+}
+
+/** The directory a branch preview exports into, relative to the project. */
+export function branchPreviewDir(branch: string): string {
+  return path.join(PREVIEW_ENVIRONMENTS_DIR, slugifyBranch(branch));
+}
+
+/** Every recorded branch preview of a project, stale exports included. */
+export function listBranchPreviews(projectDir: string): BranchPreview[] {
+  const root = path.join(path.resolve(projectDir), PREVIEW_ENVIRONMENTS_DIR);
+  if (!fs.existsSync(root)) return [];
+  const previews: BranchPreview[] = [];
+  for (const entry of fs.readdirSync(root, { withFileTypes: true })) {
+    if (!entry.isDirectory()) continue;
+    const relativeDir = path.join(PREVIEW_ENVIRONMENTS_DIR, entry.name).replace(/\\/g, "/");
+    const dir = path.join(root, entry.name);
+    let metadata: PreviewMetadata | undefined;
+    try {
+      metadata = JSON.parse(fs.readFileSync(path.join(dir, PREVIEW_METADATA_FILE), "utf-8")) as PreviewMetadata;
+    } catch {
+      metadata = undefined;
+    }
+    previews.push({
+      branch: metadata?.branch ?? entry.name,
+      relativeDir,
+      hasSite: fs.existsSync(path.join(dir, "index.html")),
+      exportedAt: metadata?.exportedAt,
+    });
+  }
+  return previews.sort((a, b) => (a.branch < b.branch ? -1 : a.branch > b.branch ? 1 : 0));
+}
+
+/** Write the metadata of a branch preview export (F-63). */
+export function writePreviewMetadata(previewDir: string, metadata: PreviewMetadata): void {
+  fs.writeFileSync(path.join(previewDir, PREVIEW_METADATA_FILE), `${JSON.stringify(metadata, null, 2)}\n`, "utf-8");
+}
+
+/**
+ * A static server for one exported branch preview (F-63).
+ *
+ * It serves the exported files with the same security headers the DevServer
+ * serves preview pages with - a preview artifact is untrusted output too -
+ * and it refuses to escape its root. No project sources, no watch, no
+ * compilation: what was exported is what is shown.
+ */
+export class StaticPreviewServer {
+  private server?: http.Server;
+  private rootDir?: string;
+  private host = "127.0.0.1";
+  /** The port the server bound (filled by start). */
+  public port = 0;
+
+  public start(rootDir: string, port = 0): Promise<number> {
+    const resolvedRoot = path.resolve(rootDir);
+    if (!fs.existsSync(path.join(resolvedRoot, "index.html"))) {
+      return Promise.reject(new Error(`No exported site to preview in ${resolvedRoot} (missing index.html)`));
+    }
+    this.rootDir = resolvedRoot;
+    let manifest: BuildManifest | undefined;
+    try {
+      manifest = readBuildManifest(resolvedRoot);
+    } catch {
+      manifest = undefined;
+    }
+    const headers = previewHeadersFor(manifest as never);
+    const server = http.createServer((req, res) => {
+      if (req.method !== "GET" && req.method !== "HEAD") {
+        res.writeHead(405, { "Content-Type": "text/plain; charset=utf-8" });
+        res.end("Method not allowed");
+        return;
+      }
+      try {
+        const url = new URL(req.url ?? "/", `http://${req.headers.host ?? "localhost"}`);
+        let pathname = decodeURIComponent(url.pathname);
+        if (pathname === "/" || pathname.endsWith("/")) pathname += "index.html";
+        const resolved = path.resolve(resolvedRoot, "." + pathname);
+        // The servee never escapes the preview root (traversal defense).
+        if (resolved !== resolvedRoot && !resolved.startsWith(resolvedRoot + path.sep)) {
+          res.writeHead(403, { "Content-Type": "text/plain; charset=utf-8" });
+          res.end("Forbidden");
+          return;
+        }
+        if (!fs.existsSync(resolved) || !fs.statSync(resolved).isFile()) {
+          res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
+          res.end("Not found");
+          return;
+        }
+        const ext = path.extname(resolved).slice(1).toLowerCase();
+        const mime =
+          ext === "html" || ext === "htm"
+            ? "text/html"
+            : (ASSET_MIME_TYPES as Record<string, string>)[ext] ?? "application/octet-stream";
+        res.writeHead(200, { "Content-Type": `${mime}; charset=utf-8`, ...headers });
+        res.end(req.method === "HEAD" ? undefined : fs.readFileSync(resolved));
+      } catch (err) {
+        res.writeHead(500, { "Content-Type": "text/plain; charset=utf-8" });
+        res.end(`Preview error: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    });
+    this.server = server;
+    return new Promise((resolve, reject) => {
+      server.once("error", (err) => reject(err));
+      server.listen(port, this.host, () => {
+        const address = server.address();
+        this.port = typeof address === "object" && address?.port ? address.port : port;
+        resolve(this.port);
+      });
+    });
+  }
+
+  public close(): Promise<void> {
+    const server = this.server;
+    if (!server) return Promise.resolve();
+    this.server = undefined;
+    this.rootDir = undefined;
+    return new Promise((resolve) => server.close(() => resolve()));
+  }
+
+  /** The root the server was started with (for tests and the CLI output). */
+  public getRootDir(): string | undefined {
+    return this.rootDir;
+  }
 }
 
 /** The security headers of the previewed page, for a project. */
@@ -11137,14 +14932,116 @@ const ASSET_MIME_TYPES: Record<string, string> = {
   ogg: "audio/ogg",
   flac: "audio/flac",
   m4a: "audio/mp4",
+  // ES modules (F-82 islands) are executed via import(), which requires a
+  // JavaScript content type.
+  js: "text/javascript",
+  mjs: "text/javascript",
+  // F-84: bundled stylesheets load through <link>.
+  css: "text/css",
   woff: "font/woff",
   woff2: "font/woff2",
   ttf: "font/ttf",
   otf: "font/otf",
+  // F-56: 3D model containers.
+  glb: "model/gltf-binary",
+  gltf: "model/gltf+json",
+  ktx2: "image/ktx2",
 };
 
 /** Max size of a single asset upload via the Studio API (64 MB). */
 const MAX_ASSET_UPLOAD_BYTES = 64 * 1024 * 1024;
+
+// ---------------------------------------------------------------------------
+// The component library (the Studio's drop-in page sections)
+//
+// Every entry is a real `.nv` snippet in the bare auto-entry, so the same text
+// a user would type is what the palette inserts. The server parses it on
+// request (`POST /__nova_api/snippet`) and hands the Studio a fresh node tree,
+// so inserting twice duplicates cleanly instead of colliding on ids.
+// ---------------------------------------------------------------------------
+
+export const STUDIO_COMPONENT_LIBRARY: Record<string, string> = {
+  "Hero section": `view(class: "hero", style_padding: "4rem 2rem", style_text_align: "center", style_background: "linear-gradient(160deg, #0f172a, #1e293b)", style_color: "#f8fafc") {
+  h1 "Your headline here"
+  text "A short supporting sentence that sells the idea."
+  btn(class: "btn-primary", style_padding: "0.75rem 1.5rem", style_border_radius: "8px", style_background: "#3b82f6", style_color: "#fff", style_border: "none") "Get started"
+}`,
+  "Feature grid": `view(class: "features", style_display: "grid", style_grid_template_columns: "repeat(3, 1fr)", style_gap: "1.5rem", style_padding: "2rem") {
+  view(class: "feature", style_padding: "1.5rem", style_border: "1px solid #e2e8f0", style_border_radius: "12px") {
+    h3 "Feature one"
+    text "Explain the benefit in one line."
+  }
+  view(class: "feature", style_padding: "1.5rem", style_border: "1px solid #e2e8f0", style_border_radius: "12px") {
+    h3 "Feature two"
+    text "Explain the benefit in one line."
+  }
+  view(class: "feature", style_padding: "1.5rem", style_border: "1px solid #e2e8f0", style_border_radius: "12px") {
+    h3 "Feature three"
+    text "Explain the benefit in one line."
+  }
+}`,
+  "Nav bar": `nav(class: "navbar", style_display: "flex", style_align_items: "center", style_justify_content: "space-between", style_padding: "1rem 2rem", style_border_bottom: "1px solid #e2e8f0") {
+  text(class: "brand", style_font_weight: "700") "Brand"
+  view(class: "links", style_display: "flex", style_gap: "1rem") {
+    link(href: "#") "Home"
+    link(href: "#") "Features"
+    link(href: "#") "Pricing"
+  }
+}`,
+  "Pricing card": `view(class: "pricing", style_max_width: "22rem", style_margin: "0 auto", style_padding: "2rem", style_border: "1px solid #e2e8f0", style_border_radius: "12px", style_text_align: "center") {
+  h3 "Pro plan"
+  text(class: "price", style_font_size: "2rem", style_font_weight: "700") "$29/mo"
+  list {
+    item "Everything in Starter"
+    item "Priority support"
+    item "Unlimited pages"
+  }
+  btn(class: "btn-primary", style_padding: "0.75rem 1.5rem", style_border_radius: "8px", style_background: "#3b82f6", style_color: "#fff", style_border: "none") "Choose Pro"
+}`,
+  "Contact form": `form(action: "/api/contact", result: "contactResult", class: "contact", style_max_width: "24rem", style_margin: "0 auto", style_padding: "2rem", style_border: "1px solid #e2e8f0", style_border_radius: "12px") {
+  field(label: "Name", name: "name")
+  field(label: "Email", name: "email", type: "email")
+  field(label: "Message", name: "message", type: "textarea")
+  btn "Send"
+}`,
+  "Footer bar": `footer(class: "footer", style_padding: "2rem", style_text_align: "center", style_border_top: "1px solid #e2e8f0", style_color: "#64748b") {
+  text "© 2026 Your Company. All rights reserved."
+}`,
+  "CTA banner": `view(class: "cta", style_padding: "3rem 2rem", style_text_align: "center", style_background: "#1e293b", style_color: "#f8fafc") {
+  h2 "Ready to start?"
+  text "Join thousands of builders shipping faster."
+  btn(class: "btn-primary", style_padding: "0.75rem 1.5rem", style_border_radius: "8px", style_background: "#10b981", style_color: "#fff", style_border: "none") "Sign up free"
+}`,
+  "Image + text": `view(class: "media-block", style_display: "flex", style_gap: "2rem", style_align_items: "center", style_padding: "2rem") {
+  image(src: "assets/photo.jpg", alt: "Describe the photo", class: "photo", style_max_width: "40%", style_border_radius: "12px")
+  view(class: "copy") {
+    h3 "A caption that explains"
+    text "Two or three sentences that give the image context."
+  }
+}`,
+};
+
+/** The bucket in the Library grid a snippet shows under. */
+function libraryCategoryOf(name: string, _source: string): string {
+  if (/nav|footer/i.test(name)) return "Layout";
+  if (/form/i.test(name)) return "Forms";
+  if (/pricing|cta|hero/i.test(name)) return "Marketing";
+  return "Content";
+}
+
+/** Fresh, collision-free ids for a snippet parsed off disk (two inserts must not share ids). */
+function STUDIO_DUPLICATE_ID_REGENERATOR(root: ElementNode): ElementNode {
+  const stamp = Date.now().toString(36);
+  let counter = 0;
+  const walk = (node: ElementNode): ElementNode => {
+    node.id = `lib-${stamp}-${counter++}-${node.tag || "node"}`;
+    node.children = (node.children || []).map((child) =>
+      typeof child === "string" ? child : walk(child)
+    );
+    return node;
+  };
+  return walk(root);
+}
 
 export class DevServer {
   private server?: http.Server;
@@ -11183,6 +15080,8 @@ export class DevServer {
   private entryComponentState?: any[];
   private currentDocument?: ProjectDocument;
   private manifest?: NovaProjectManifest;
+  /** The API contract of the project: what each endpoint returns. */
+  private contract?: NovaContract;
   private projectMotion?: MotionDocument;
   private latestDiagnostics: Diagnostic[] = [];
   private readonly analysisScheduler = new AnalysisScheduler();
@@ -11224,6 +15123,12 @@ export class DevServer {
    * media pipeline never spawns a worker.
    */
   private mediaEngine?: MediaEngine;
+  /**
+   * F-83: one esbuild bundler for the whole server, created on the first
+   * bundle. Bundled island/module entries land in the project asset store
+   * (assets/bundles) under a content hash, so identical sources are reused.
+   */
+  private bundler?: Bundler;
   private lastInternalContent?: string;
   private lastInternalWriteTime?: number;
   /**
@@ -11233,10 +15138,260 @@ export class DevServer {
    */
   private sourceSessions = new Map<string, { base: string; hash: string }>();
   private recoveryReport: RecoveryReport = { recovered: [], failed: [] };
+  /** F-66: request/operation/error counters surfaced on the status page. */
+  private startedAtMs = Date.now();
+  private requestCount = 0;
+  private apiOpsServed = 0;
+  private sseReflows = 0;
+  private errorCount = 0;
+  private lastErrorSummary?: string;
+  /** F-65: the bounded ring buffer of client telemetry forwarded by the runtime. */
+  private readonly telemetryEntries: TelemetryEntry[] = [];
+  private telemetryDropped = 0;
+  /** F-35: the bounded ring buffer of consented analytics events. */
+  private readonly analyticsEntries: AnalyticsEvent[] = [];
+  private analyticsDropped = 0;
+  /** F-35: the total number of strings redacted at ingestion time. */
+  private analyticsRedacted = 0;
+  /** F-35: consensual page views per route. */
+  private readonly pageviewTotals = new Map<string, number>();
+  /** F-64: the deploy environment injected into the pages the server serves. */
+  private deployEnv?: { environment: string; vars: Record<string, string> };
+  /** F-31: the Studio capability tokens that are currently accepted. */
+  private readonly capabilityTokens = new Map<string, { issuedAt: number; expiresAt: number }>();
+  /** F-31: opt-in — until `enableCapabilityGating`, the Studio API stays open (tests rely on it). */
+  private capabilityGating = false;
+  private capabilityDenied = 0;
+  /** F-67 v1: the bounded replay sessions of this server run. */
+  private readonly replaySessions: ReplaySession[] = [];
+  private replayDropped = 0;
+  private replayRedacted = 0;
+  /** F-67 v1: dev override - `nova dev --replay` enables recording for the preview. */
+  private replayRecordingEnabled = false;
 
   /** Report from crash-recovery reconciliation performed at startup. */
   public getRecoveryReport(): RecoveryReport {
     return this.recoveryReport;
+  }
+
+  /**
+   * The deploy environment whose variables the served pages read (F-64).
+   * `nova dev` passes the environment from `nova.deploy.toml`; the deployed
+   * site gets the same variables through `applyEnvironmentConfig`, so
+   * `getFlag()` behaves identically in preview and production.
+   */
+  public setDeployEnvironment(environment: string, vars: Record<string, string>): void {
+    this.deployEnv = {
+      environment: String(environment),
+      vars: Object.fromEntries(
+        Object.entries(vars ?? {}).map(([key, value]) => [String(key), String(value)])
+      ),
+    };
+  }
+
+  /** The env-config script to inject into a served page (F-64), if any. */
+  private injectEnvConfig(html: string): string {
+    if (!this.deployEnv) return html;
+    // The guard matches the injection itself, not the flag runtime's
+    // `window.__NOVA_ENV__` read, so an already-injected page is untouched.
+    if (html.includes("window.__NOVA_ENV__=")) return html;
+    const script = novaEnvScript(this.deployEnv.environment, this.deployEnv.vars);
+    if (html.includes("</head>")) return html.replace("</head>", `${script}\n</head>`);
+    return script + html;
+  }
+
+  // -------------------------------------------------------------------------
+  // F-31: Studio capability gating
+  //
+  // A Nova server binds localhost only, but any program on the machine can
+  // reach http://127.0.0.1:PORT — so the Studio's write endpoints (save,
+  // undo, file import, ...) are open to a drive-by page. With gating enabled
+  // (opt-in: `nova dev` turns it on), every mutation call must carry the
+  // capability token the server injected into the Studio page itself; a page
+  // in another origin cannot read that token, and cannot forge it.
+  // -------------------------------------------------------------------------
+
+  /** The lifetime of a capability token. Sliding: used studio sessions renew it. */
+  private static readonly CAPABILITY_TTL_MS = 12 * 60 * 60 * 1000;
+
+  /** Opt in: generate the Studio's capability token. */
+  public enableCapabilityGating(): void {
+    if (this.capabilityTokens.size === 0) {
+      this.issueCapabilityToken();
+    }
+    this.capabilityGating = true;
+  }
+
+  /**
+   * F-67 v1: opt in to replay recording for every page this server serves -
+   * `nova dev --replay`. The client runtime still demands the visitor's
+   * consent; this only puts the boot config on the page.
+   */
+  public enableReplayRecording(): void {
+    this.replayRecordingEnabled = true;
+  }
+
+  /** The replay snapshot (F-67 v1) for the observability endpoints. */
+  public getReplayStats(): {
+    sessions: ReplaySessionSummary[];
+    dropped: number;
+    redacted: number;
+    events: number;
+  } {
+    const sessions = this.replaySessions.map((session) => ({
+      id: session.id,
+      startedAt: session.startedAt,
+      endedAt: session.endedAt,
+      routes: session.routes ?? [],
+      events: session.events.length,
+      dropped: session.dropped,
+      redacted: session.redacted,
+    }));
+    return {
+      sessions,
+      dropped: this.replayDropped,
+      redacted: this.replayRedacted,
+      events: this.replaySessions.reduce((sum, session) => sum + session.events.length, 0),
+    };
+  }
+
+  /** One session's full event stream, for the replay inspector UI. */
+  public getReplaySession(id: string): ReplaySession | undefined {
+    return this.replaySessions.find((session) => session.id === id);
+  }
+
+  /** The current snapshot for /status and for the tests. */
+  public getCapabilityStats(): {
+    enabled: boolean;
+    tokens: number;
+    denied: number;
+  } {
+    return {
+      enabled: this.capabilityGating,
+      tokens: this.pruneCapabilityTokens(),
+      denied: this.capabilityDenied,
+    };
+  }
+
+  public isCapabilityGatingEnabled(): boolean {
+    return this.capabilityGating;
+  }
+
+  private issueCapabilityToken(): string {
+    const token =
+      crypto.randomBytes(32).toString("base64");
+    const now = Date.now();
+    this.capabilityTokens.set(token, {
+      issuedAt: now,
+      expiresAt: now + DevServer.CAPABILITY_TTL_MS,
+    });
+    return token;
+  }
+
+  private pruneCapabilityTokens(): number {
+    const now = Date.now();
+    for (const [token, meta] of this.capabilityTokens) {
+      if (meta.expiresAt <= now) this.capabilityTokens.delete(token);
+    }
+    return this.capabilityTokens.size;
+  }
+
+  /** The `<script>` fused into the Studio page when gating is on (F-31). */
+  private injectCapabilityScript(html: string): string {
+    if (!this.capabilityGating) return html;
+    this.pruneCapabilityTokens();
+    if (this.capabilityTokens.size === 0) this.issueCapabilityToken();
+    const [token] = this.capabilityTokens.keys();
+    const script =
+      '<script>window.__NOVA_CAPABILITY__=' + JSON.stringify(token) + ';</script>';
+    // The token must land before the Studio's own scripts: the cap-fetch
+    // wrapper reads `window.__NOVA_CAPABILITY__` when the page parses.
+    if (html.includes("<head>")) {
+      return html.replace("<head>", `<head>${script}`);
+    }
+    return script + html;
+  }
+
+  /**
+   * Is this request allowed to mutate the project? (F-31)
+   * Returns `null` when the caller may proceed; otherwise a reader that is
+   * already bound to a 401 response.
+   */
+  private checkStudioCapability(req: http.IncomingMessage): { status: number; error: string } | null {
+    if (!this.capabilityGating) return null;
+    this.pruneCapabilityTokens();
+    const header = req.headers["x-nova-capability"];
+    const token = typeof header === "string" ? header : Array.isArray(header) ? header[0] : undefined;
+    if (token) {
+      const meta = this.capabilityTokens.get(token);
+      if (meta) {
+        // Sliding renewal: an active Studio session never trips mid-save.
+        meta.expiresAt = Date.now() + DevServer.CAPABILITY_TTL_MS;
+        return null;
+      }
+    }
+    this.capabilityDenied++;
+    return {
+      status: 401,
+      error: token ? "Unknown or expired capability token" : "Capability token required",
+    };
+  }
+
+  /** Send the 401 above, or let the caller continue when the check passed. */
+  private maybeRespondCapability(req: http.IncomingMessage, res: http.ServerResponse): boolean {
+    const denial = this.checkStudioCapability(req);
+    if (!denial) return false;
+    res.writeHead(denial.status, {
+      "Content-Type": "application/json; charset=utf-8",
+      ...API_CORS_HEADERS,
+    });
+    res.end(JSON.stringify({ success: false, error: denial.error }));
+    return true;
+  }
+
+  /** The analytics snapshot (F-35) for the observability endpoints. */
+  public getAnalyticsStats(): {
+    events: number;
+    pageviews: number;
+    dropped: number;
+    redacted: number;
+  } {
+    let pageviews = 0;
+    for (const count of this.pageviewTotals.values()) pageviews += count;
+    return {
+      events: this.analyticsEntries.length,
+      pageviews,
+      dropped: this.analyticsDropped,
+      redacted: this.analyticsRedacted,
+    };
+  }
+
+  /** F-66: the observability snapshot served at /__nova_api/status and /__nova_api/metrics. */
+  public getObservabilityStats(): {
+    uptimeSeconds: number;
+    requests: number;
+    apiOps: number;
+    sseRefreshes: number;
+    errors: number;
+    lastError?: string;
+    analytics: { events: number; pageviews: number; dropped: number; redacted: number };
+  } {
+    return {
+      uptimeSeconds: Math.floor((Date.now() - this.startedAtMs) / 1000),
+      requests: this.requestCount,
+      apiOps: this.apiOpsServed,
+      sseRefreshes: this.sseReflows,
+      errors: this.errorCount,
+      lastError: this.lastErrorSummary,
+      analytics: this.getAnalyticsStats(),
+    };
+  }
+
+  private recordServerError(error: unknown): void {
+    this.errorCount++;
+    if (this.lastErrorSummary !== undefined) return;
+    const message = error instanceof Error ? error.message : String(error ?? "unknown error");
+    this.lastErrorSummary = message.slice(0, 120);
   }
 
   private __probeNarrow(): void {
@@ -11274,6 +15429,85 @@ export class DevServer {
   public getMediaEngineStats(): MediaEngineStats | undefined {
     return this.mediaEngine?.stats;
   }
+
+  /** F-83: the shared esbuild bundler, created on the first bundle job. */
+  public getBundler(): Bundler {
+    if (!this.bundler) {
+      this.bundler = new Bundler({ maxConcurrentJobs: 2, cacheBytes: 32 * 1024 * 1024 });
+    }
+    return this.bundler;
+  }
+
+  /** F-83 bundler stats, if a bundle ever ran (for the status endpoint). */
+  public getBundlerStats(): { entries: number; estimatedBytes: number } | undefined {
+    if (!this.bundler) return undefined;
+    return this.bundler.getStats();
+  }
+
+  /**
+   * F-83: bundle a module entry against the project and store the result in
+   * the project asset store (assets/bundles) under a content hash. Identical
+   * sources + params are stored once, so repeated requests are cheap.
+   */
+  public async bundleSource(
+    entry: string,
+    params: BundleParams = {},
+    options: { subdir?: string; token?: CancellationToken } = {}
+  ): Promise<{ path: string; hash: string; bytes: number; cached: boolean; warnings: string[] }> {
+    const projectDir = this.projectDir;
+    if (!projectDir) {
+      throw new Error("DevServer has no project directory; set one before bundling.");
+    }
+    const output = await this.getBundler().bundle(
+      { kind: "bundle.entry", entry, params, token: options.token }
+    );
+    const baseName = path.basename(entry).replace(/\.[^.]+$/, "");
+    const fileName = `${baseName}-${output.hash.slice(0, 12)}.js`;
+    const stored = importAsset(projectDir, fileName, output.bytes, {
+      subdir: options.subdir ?? "bundles",
+    });
+    return {
+      path: `/${stored.path}`,
+      hash: output.hash,
+      bytes: output.bytes.length,
+      cached: output.cached,
+      warnings: output.meta?.warnings ?? [],
+    };
+  }
+
+  /**
+   * F-82: bundle every `widget` entry referenced by a compiled page and
+   * rewrite the attributes to the stored bundle paths (/assets/bundles/...).
+   * A bundling problem is fatal for the served page when the page cannot
+   * mount its islands, so the caller surfaces diagnostics.
+   */
+  public async bundleIslandsInHtml(html: string): Promise<string> {
+    const projectDir = this.projectDir;
+    if (
+      !projectDir ||
+      (html.indexOf("data-nova-widget-src") < 0 &&
+        html.indexOf("data-nova-css-src") < 0 &&
+        html.indexOf("data-nova-model-src") < 0)
+    ) {
+      return html;
+    }
+    const bundler = this.getBundler();
+    let result = await rewriteIslandEntries(html, projectDir, async (entryAbs) => {
+      const params = { format: "esm" as const, minify: true };
+      const output = await bundler.bundle({ kind: "bundle.entry", entry: entryAbs, params });
+      const baseName = path.basename(entryAbs).replace(/\.[^.]+$/, "");
+      const suffix = path.extname(entryAbs).toLowerCase() === ".css" ? ".css" : ".js";
+      const fileName = `${baseName}-${output.hash.slice(0, 12)}${suffix}`;
+      importAsset(projectDir, fileName, output.bytes, { subdir: "bundles" });
+      return { fileName, bytes: output.bytes };
+    });
+    if (result.indexOf("data-nova-model-src") >= 0) {
+      const viewerFile = await bundleShippedModelViewer(bundler, projectDir);
+      result = rewriteModelViewers(result, viewerFile);
+    }
+    return result;
+  }
+
 
   /** Run analysis for an arbitrary Nova document through the worker/inline scheduler. */
   public async analyzeSource(
@@ -11398,6 +15632,16 @@ export class DevServer {
   /** Current memory-governor snapshot (exposed to the Studio and the API). */
   public getMemoryGovernorSnapshot(): MemoryGovernorSnapshot {
     return this.memoryGovernor.snapshot;
+  }
+
+  /**
+   * The real-time streams of the project: the SSE endpoints whose events
+   * invalidate the queries they name.
+   */
+  private realtimeConfig(): NovaRealtimeConfig | undefined {
+    const streams = this.manifest?.realtime?.streams;
+    if (!Array.isArray(streams) || streams.length === 0) return undefined;
+    return { streams };
   }
 
   /**
@@ -11563,6 +15807,9 @@ export class DevServer {
           this.manifest = vResult.manifest;
           this.entryFilePath = assertPathInside(projectDir, this.manifest.entry, "Manifest entry");
           this.entryComponentName = path.basename(this.manifest.entry, path.extname(this.manifest.entry));
+          // The API contract: the preview checks its answers against it too.
+          const contractResult = loadProjectContract(projectDir, this.manifest.contract);
+          if (contractResult.contract !== undefined) this.contract = contractResult.contract;
         } else if (raw && typeof raw.entry === "string") {
           this.entryFilePath = assertPathInside(projectDir, raw.entry, "Manifest entry");
           this.entryComponentName = path.basename(raw.entry, path.extname(raw.entry));
@@ -11586,6 +15833,7 @@ export class DevServer {
         } catch {
           parsedUrl = rawPath;
         }
+        this.requestCount++;
 
         // Host header validation
         const hostHeader = req.headers.host;
@@ -11687,6 +15935,9 @@ export class DevServer {
           const appName = this.manifest?.name || this.entryComponentName || "Nova App";
           const entryName = this.entryFilePath ? path.basename(this.entryFilePath) : "App.nv";
           const studioHtml = renderStudioHtml(appName, entryName);
+          // F-31: the Studio page receives its capability token here, so a
+          // same-origin fetch can prove it is the Studio itself.
+          const gatedStudioHtml = this.injectCapabilityScript(studioHtml);
           res.writeHead(200, {
             "Content-Type": "text/html; charset=utf-8",
             "Cache-Control": "no-cache",
@@ -11696,7 +15947,7 @@ export class DevServer {
             "Referrer-Policy": "same-origin",
             "X-Frame-Options": "SAMEORIGIN",
           });
-          res.end(studioHtml);
+          res.end(gatedStudioHtml);
           return;
         }
 
@@ -11725,6 +15976,10 @@ export class DevServer {
               governor: this.memoryGovernor.snapshot,
               runtime: [...this.runtimeDiagnostics],
               diagnostics: this.latestDiagnostics,
+              observability: this.getObservabilityStats(),
+              analytics: this.getAnalyticsStats(),
+              telemetry: { events: this.telemetryEntries.length, dropped: this.telemetryDropped },
+              capability: this.getCapabilityStats(),
             })
           );
           return;
@@ -11796,6 +16051,277 @@ export class DevServer {
           return;
         }
 
+        // Studio API: lightweight observability metrics (F-66)
+        if (parsedUrl === "/__nova_api/metrics" && req.method === "GET") {
+          const mem = process.memoryUsage();
+          res.writeHead(200, { "Content-Type": "application/json; charset=utf-8", ...API_CORS_HEADERS });
+          res.end(
+            JSON.stringify({
+              version: this.currentVersion,
+              observability: this.getObservabilityStats(),
+              memory: {
+                rssMB: (mem.rss / (1024 * 1024)).toFixed(2),
+                targetMB: PERFORMANCE_LIMITS.devServerRssBudgetMb,
+                underBudget: isDevServerRssUnderBudget(mem.rss),
+              },
+            })
+          );
+          return;
+        }
+
+        // Client telemetry ingestion (F-65): the preview runtime forwards its
+        // event ring buffer here; the endpoint is bounded on batch size, body
+        // size, per-event payload size and the total ring buffer.
+        if (parsedUrl === "/__nova_api/telemetry" && req.method === "POST") {
+          let body: any;
+          try {
+            body = await readTelemetryBody(req);
+          } catch (err) {
+            const status = (err as { statusCode?: number })?.statusCode === 413 ? 413 : 400;
+            this.recordServerError(err);
+            res.writeHead(status, { "Content-Type": "application/json; charset=utf-8", ...API_CORS_HEADERS });
+            res.end(JSON.stringify({ success: false, error: "Malformed or oversized telemetry body" }));
+            return;
+          }
+          if (!Array.isArray(body?.events)) {
+            res.writeHead(400, { "Content-Type": "application/json; charset=utf-8", ...API_CORS_HEADERS });
+            res.end(JSON.stringify({ success: false, error: "'events' must be an array" }));
+            return;
+          }
+          if (body.events.length > MAX_TELEMETRY_BATCH) {
+            res.writeHead(413, { "Content-Type": "application/json; charset=utf-8", ...API_CORS_HEADERS });
+            res.end(JSON.stringify({ success: false, error: "Too many telemetry events (max 50 per batch)" }));
+            return;
+          }
+          let rejected = 0;
+          const valid: any[] = [];
+          for (const entry of body.events) {
+            if (isValidTelemetryEvent(entry)) valid.push(entry);
+            else rejected++;
+          }
+          if (rejected > 0) {
+            this.telemetryDropped += rejected;
+            res.writeHead(400, { "Content-Type": "application/json; charset=utf-8", ...API_CORS_HEADERS });
+            res.end(JSON.stringify({ success: false, error: "Rejected telemetry events (unknown name or oversized data)", accepted: valid.length, rejected }));
+            return;
+          }
+          for (const entry of valid) {
+            this.telemetryEntries.push({
+              name: entry.name,
+              at: typeof entry.at === "number" ? entry.at : Date.now(),
+              data: entry.data ?? {},
+              seq: this.telemetryEntries.length + 1,
+            });
+            while (this.telemetryEntries.length > MAX_TELEMETRY_EVENTS) this.telemetryEntries.shift();
+          }
+          this.apiOpsServed++;
+          res.writeHead(200, { "Content-Type": "application/json; charset=utf-8", ...API_CORS_HEADERS });
+          res.end(JSON.stringify({ success: true, accepted: valid.length, rejected: 0 }));
+          return;
+        }
+
+        // Client telemetry inspection (F-65)
+        if (parsedUrl === "/__nova_api/telemetry" && req.method === "GET") {
+          res.writeHead(200, { "Content-Type": "application/json; charset=utf-8", ...API_CORS_HEADERS });
+          res.end(
+            JSON.stringify({
+              events: [...this.telemetryEntries],
+              dropped: this.telemetryDropped,
+            })
+          );
+          return;
+        }
+
+        // F-67 v1: replay ingestion. A recorded session uploads its stream in
+        // batches; every stored string is redacted like analytics before the
+        // session lands in the bounded ring buffer.
+        if (parsedUrl === "/__nova_api/replay" && req.method === "POST") {
+          let body: any;
+          try {
+            body = await readReplayBody(req);
+          } catch (err) {
+            const status = (err as { statusCode?: number })?.statusCode === 413 ? 413 : 400;
+            this.recordServerError(err);
+            res.writeHead(status, { "Content-Type": "application/json; charset=utf-8", ...API_CORS_HEADERS });
+            res.end(JSON.stringify({ success: false, error: "Malformed or oversized replay body" }));
+            return;
+          }
+          const sessionId = typeof body?.session?.id === "string" ? body.session.id.slice(0, 64) : "";
+          if (!sessionId || !/^[\w-]+$/.test(sessionId)) {
+            res.writeHead(400, { "Content-Type": "application/json; charset=utf-8", ...API_CORS_HEADERS });
+            res.end(JSON.stringify({ success: false, error: "'session.id' is required (word characters only)" }));
+            return;
+          }
+          if (!Array.isArray(body?.events)) {
+            res.writeHead(400, { "Content-Type": "application/json; charset=utf-8", ...API_CORS_HEADERS });
+            res.end(JSON.stringify({ success: false, error: "'events' must be an array" }));
+            return;
+          }
+          if (body.events.length > MAX_REPLAY_BATCH) {
+            res.writeHead(413, { "Content-Type": "application/json; charset=utf-8", ...API_CORS_HEADERS });
+            res.end(JSON.stringify({ success: false, error: "Too many replay events (max 50 per batch)" }));
+            return;
+          }
+          let session = this.replaySessions.find((candidate) => candidate.id === sessionId);
+          if (!session) {
+            session = {
+              id: sessionId,
+              startedAt: typeof body.session.startedAt === "number" ? body.session.startedAt : Date.now(),
+              endedAt: body.session.end === true ? Date.now() : undefined,
+              events: [],
+              dropped: 0,
+              redacted: 0,
+            };
+            this.replaySessions.push(session);
+            while (this.replaySessions.length > MAX_REPLAY_SESSIONS) this.replaySessions.shift();
+          }
+          const validated: ReplayEvent[] = [];
+          let rejected = 0;
+          let pendingRedacted = 0;
+          for (const raw of body.events as any[]) {
+            if (!isValidReplayEvent(raw)) {
+              rejected++;
+              continue;
+            }
+            const data = raw.data === undefined || raw.data === null ? undefined : redactPiiDeep(raw.data);
+            pendingRedacted += raw.data === undefined ? 0 : countRedactedStrings(raw.data);
+            const href = typeof raw.href === "string" ? redactPiiString(raw.href).slice(0, 256) : undefined;
+            validated.push({
+              name: String(raw.name),
+              at: typeof raw.at === "number" ? raw.at : Date.now(),
+              href,
+              data,
+            });
+          }
+          const room = Math.max(0, MAX_REPLAY_EVENTS_PER_SESSION - session.events.length);
+          const kept = validated.slice(0, room);
+          const overflow = validated.length - kept.length;
+          session.events.push(...kept);
+          session.dropped += overflow + rejected;
+          session.redacted += pendingRedacted;
+          this.replayRedacted += pendingRedacted;
+          this.replayDropped += rejected;
+          if (overflow > 0) this.replayDropped += overflow;
+          const routesSeen = new Set(session.routes ?? []);
+          for (const event of kept) {
+            if (event.href) routesSeen.add(event.href.slice(0, 128));
+          }
+          session.routes = [...routesSeen].slice(0, 16);
+          if (body.session.end === true) session.endedAt = Date.now();
+          if (rejected > 0 || overflow > 0) this.apiOpsServed += 1;
+          res.writeHead(200, { "Content-Type": "application/json; charset=utf-8", ...API_CORS_HEADERS });
+          res.end(
+            JSON.stringify({ success: true, accepted: kept.length, rejected: rejected + overflow })
+          );
+          return;
+        }
+
+        // F-67 v1: replay inspection - the session list, or one full stream.
+        if (parsedUrl === "/__nova_api/replay" && req.method === "GET") {
+          const stats = this.getReplayStats();
+          // `parsedUrl` drops the query string, so read the id from `req.url`.
+          const id = new URL(req.url ?? "/", "http://localhost").searchParams.get("id");
+          const full = id ? this.getReplaySession(id) ?? null : null;
+          res.writeHead(200, { "Content-Type": "application/json; charset=utf-8", ...API_CORS_HEADERS });
+          res.end(
+            JSON.stringify({
+              stats,
+              full,
+              consentPolicy: "no-event-is-recorded-before-consent",
+            })
+          );
+          return;
+        }
+
+        // Analytics ingestion (F-35): only events from sessions whose visitor
+        // granted consent reach this endpoint; every stored string is redacted
+        // again here, so what lands in the buffer is reportable data.
+        if (parsedUrl === "/__nova_api/analytics" && req.method === "POST") {
+          let body: any;
+          try {
+            body = await readAnalyticsBody(req);
+          } catch (err) {
+            const status = (err as { statusCode?: number })?.statusCode === 413 ? 413 : 400;
+            this.recordServerError(err);
+            res.writeHead(status, { "Content-Type": "application/json; charset=utf-8", ...API_CORS_HEADERS });
+            res.end(JSON.stringify({ success: false, error: "Malformed or oversized analytics body" }));
+            return;
+          }
+          if (!Array.isArray(body?.events)) {
+            res.writeHead(400, { "Content-Type": "application/json; charset=utf-8", ...API_CORS_HEADERS });
+            res.end(JSON.stringify({ success: false, error: "'events' must be an array" }));
+            return;
+          }
+          if (body.events.length > MAX_ANALYTICS_BATCH) {
+            res.writeHead(413, { "Content-Type": "application/json; charset=utf-8", ...API_CORS_HEADERS });
+            res.end(JSON.stringify({ success: false, error: "Too many analytics events (max 50 per batch)" }));
+            return;
+          }
+          const valid: AnalyticsEvent[] = [];
+          let rejected = 0;
+          let pendingRedacted = 0;
+          for (const raw of body.events as any[]) {
+            if (raw && typeof raw === "object" && ANALYTICS_EVENT_ALLOWLIST.includes(raw.name)) {
+              if (!isValidAnalyticsEvent(raw)) {
+                rejected++;
+                continue;
+              }
+              const redactedData = raw.data === undefined || raw.data === null ? undefined : redactPiiDeep(raw.data);
+              pendingRedacted += countRedactedStrings(raw.data);
+              const route =
+                typeof raw.route === "string" ? redactPiiString(raw.route).slice(0, 512) : undefined;
+              valid.push({
+                name: String(raw.name),
+                at: typeof raw.at === "number" ? raw.at : Date.now(),
+                route,
+                data: redactedData,
+                seq: this.analyticsEntries.length + 1,
+              });
+            } else {
+              rejected++;
+            }
+          }
+          if (rejected > 0) {
+            this.analyticsDropped += rejected;
+            res.writeHead(400, { "Content-Type": "application/json; charset=utf-8", ...API_CORS_HEADERS });
+            res.end(
+              JSON.stringify({ success: false, error: "Rejected analytics events (unknown name or oversized data)", accepted: valid.length, rejected })
+            );
+            return;
+          }
+          this.analyticsRedacted += pendingRedacted;
+          for (const entry of valid) {
+            const stored = clampAnalyticsEntry(entry);
+            this.analyticsEntries.push(stored);
+            while (this.analyticsEntries.length > MAX_ANALYTICS_EVENTS) this.analyticsEntries.shift();
+            if (stored.name === "nova-pageview") {
+              const route = stored.route ?? "/";
+              this.pageviewTotals.set(route, (this.pageviewTotals.get(route) ?? 0) + 1);
+            }
+          }
+          this.apiOpsServed++;
+          res.writeHead(200, { "Content-Type": "application/json; charset=utf-8", ...API_CORS_HEADERS });
+          res.end(JSON.stringify({ success: true, accepted: valid.length, rejected: 0 }));
+          return;
+        }
+
+        // Analytics inspection (F-35): the ring buffer plus per-route totals.
+        if (parsedUrl === "/__nova_api/analytics" && req.method === "GET") {
+          const pageviews: Record<string, number> = {};
+          for (const [route, count] of this.pageviewTotals) pageviews[route] = count;
+          res.writeHead(200, { "Content-Type": "application/json; charset=utf-8", ...API_CORS_HEADERS });
+          res.end(
+            JSON.stringify({
+              events: [...this.analyticsEntries],
+              pageviews,
+              dropped: this.analyticsDropped,
+              redacted: this.analyticsRedacted,
+              consentPolicy: "no-event-is-stored-before-consent",
+            })
+          );
+          return;
+        }
+
         // Studio API: Project & Document Inspection
         if (parsedUrl === "/__nova_api/project") {
           if (!this.currentDocument) {
@@ -11833,6 +16359,7 @@ export class DevServer {
               canUndo: this.currentDocument ? this.currentDocument.canUndo : false,
               canRedo: this.currentDocument ? this.currentDocument.canRedo : false,
               theme: this.manifest?.settings?.theme || "dark",
+              themePreset: this.manifest?.settings?.themePreset,
               themeTokens: this.manifest?.settings?.themeTokens || {},
               fonts: this.manifest?.settings?.fonts || [],
               memory: {
@@ -11847,10 +16374,51 @@ export class DevServer {
           return;
         }
 
+        // Studio API: the component library (the draggable page sections)
+        if (parsedUrl === "/__nova_api/snippets" && req.method === "GET") {
+          const snippets = Object.entries(STUDIO_COMPONENT_LIBRARY).map(([name, source]) => ({
+            name,
+            category: libraryCategoryOf(name, source),
+            bytes: source.length,
+          }));
+          res.writeHead(200, { "Content-Type": "application/json; charset=utf-8", ...API_CORS_HEADERS });
+          res.end(JSON.stringify({ success: true, snippets }));
+          return;
+        }
+        if (parsedUrl === "/__nova_api/snippet" && req.method === "POST") {
+          try {
+            const body = (await readJsonBody(req)) as any;
+            const name = typeof body?.name === "string" ? body.name : "";
+            const source = STUDIO_COMPONENT_LIBRARY[name];
+            if (!source) {
+              res.writeHead(404, { "Content-Type": "application/json; charset=utf-8", ...API_CORS_HEADERS });
+              res.end(JSON.stringify({ success: false, error: "Unknown library snippet" }));
+              return;
+            }
+            // Parse through the bare auto-entry and hand back a ready node
+            // tree with fresh, collision-free ids.
+            const parsed = new Parser(new Tokenizer(source).tokenize(), "library.nv").parse();
+            if (!parsed.root || parsed.diagnostics.some((d) => d.severity === "error")) {
+              res.writeHead(500, { "Content-Type": "application/json; charset=utf-8", ...API_CORS_HEADERS });
+              res.end(JSON.stringify({ success: false, error: "Snippet is malformed (library bug)" }));
+              return;
+            }
+            const node = STUDIO_DUPLICATE_ID_REGENERATOR(parsed.root);
+            res.writeHead(200, { "Content-Type": "application/json; charset=utf-8", ...API_CORS_HEADERS });
+            res.end(JSON.stringify({ success: true, name, node }));
+          } catch {
+            res.writeHead(400, { "Content-Type": "application/json; charset=utf-8", ...API_CORS_HEADERS });
+            res.end(JSON.stringify({ success: false, error: "Malformed JSON body" }));
+          }
+          return;
+        }
+
         // Studio API: Document Operations (Visual Edits)
         if (parsedUrl === "/__nova_api/operation" && req.method === "POST") {
+          if (this.maybeRespondCapability(req, res)) return;
           try {
             const rawOp = (await readJsonBody(req)) as any;
+            this.apiOpsServed++;
             if (!this.currentDocument) {
               this.loadActiveDocument();
             }
@@ -11991,6 +16559,7 @@ export class DevServer {
 
         // Studio API: Undo
         if (parsedUrl === "/__nova_api/undo" && req.method === "POST") {
+          if (this.maybeRespondCapability(req, res)) return;
           try {
             if (!this.currentDocument) {
               this.loadActiveDocument();
@@ -12037,6 +16606,7 @@ export class DevServer {
 
         // Studio API: Redo
         if (parsedUrl === "/__nova_api/redo" && req.method === "POST") {
+          if (this.maybeRespondCapability(req, res)) return;
           try {
             if (!this.currentDocument) {
               this.loadActiveDocument();
@@ -12083,6 +16653,7 @@ export class DevServer {
 
         // Studio API: Update Theme & Token Settings (with Liquid Animation)
         if (parsedUrl === "/__nova_api/theme" && req.method === "POST") {
+          if (this.maybeRespondCapability(req, res)) return;
           try {
             const body = (await readJsonBody(req)) as any;
             if (this.projectDir && fs.existsSync(this.projectDir)) {
@@ -12092,6 +16663,13 @@ export class DevServer {
                 rawManifest.settings = rawManifest.settings || {};
                 if (body.theme !== undefined) {
                   rawManifest.settings.theme = body.theme;
+                }
+                if (body.themePreset !== undefined) {
+                  if (body.themePreset === null || body.themePreset === "") {
+                    delete rawManifest.settings.themePreset;
+                  } else {
+                    rawManifest.settings.themePreset = body.themePreset;
+                  }
                 }
                 if (body.themeTokens !== undefined) {
                   rawManifest.settings.themeTokens = body.themeTokens;
@@ -12113,6 +16691,7 @@ export class DevServer {
               JSON.stringify({
                 success: true,
                 theme: this.manifest?.settings?.theme || "dark",
+                themePreset: this.manifest?.settings?.themePreset,
                 themeTokens: this.manifest?.settings?.themeTokens || {},
                 fonts: this.manifest?.settings?.fonts || [],
                 memory: {
@@ -12141,6 +16720,7 @@ export class DevServer {
         }
 
         if (parsedUrl === "/__nova_api/motion" && req.method === "POST") {
+          if (this.maybeRespondCapability(req, res)) return;
           const body = (await readJsonBody(req)) as any;
           try {
             const validation = validateMotion(body?.motion, "nova.project.json");
@@ -12232,6 +16812,7 @@ export class DevServer {
 
         // Studio API: Apply/Save Source Code from In-Studio Editor
         if (parsedUrl === "/__nova_api/source" && req.method === "POST") {
+          if (this.maybeRespondCapability(req, res)) return;
           try {
             const body = (await readJsonBody(req)) as any;
             const source = typeof body.source === "string" ? body.source : "";
@@ -12544,6 +17125,7 @@ export class DevServer {
         }
 
         if (parsedUrl === "/__nova_api/routes" && req.method === "POST") {
+          if (this.maybeRespondCapability(req, res)) return;
           try {
             const body = (await readJsonBody(req)) as any;
             const route = typeof body.route === "string" ? body.route.trim() : "";
@@ -12750,6 +17332,7 @@ export class DevServer {
 
         // Studio API: import an asset (drag-drop / upload) — AST-01
         if (parsedUrl === "/__nova_api/assets/import" && req.method === "POST") {
+          if (this.maybeRespondCapability(req, res)) return;
           try {
             const body = (await readJsonBody(req)) as any;
             if (!this.projectDir) {
@@ -12796,6 +17379,7 @@ export class DevServer {
 
         // Studio API: remove an asset — AST-01
         if (parsedUrl === "/__nova_api/assets/remove" && req.method === "POST") {
+          if (this.maybeRespondCapability(req, res)) return;
           try {
             const body = (await readJsonBody(req)) as any;
             if (!this.projectDir) {
@@ -13038,6 +17622,7 @@ export class DevServer {
         // Studio API: download a font and self-host it. The same code the
         // CLI uses, so the design panel and the terminal behave the same.
         if (parsedUrl === "/__nova_api/fonts/add" && req.method === "POST") {
+          if (this.maybeRespondCapability(req, res)) return;
           let fontBody: any = undefined;
           try {
             fontBody = (await readJsonBody(req)) as any;
@@ -13339,6 +17924,64 @@ export class DevServer {
           return;
         }
 
+        // Studio API: convert / trim audio (F-50). The audio counterpart of
+        // the video trim/convert endpoint - the same engine, one FFmpeg run.
+        if (parsedUrl === "/__nova_api/media/audio-convert" && req.method === "POST") {
+          let mediaBody: any = undefined;
+          try {
+            mediaBody = (await readJsonBody(req)) as any;
+            const body = mediaBody;
+            if (!this.projectDir) {
+              res.writeHead(400, { "Content-Type": "application/json; charset=utf-8", ...API_CORS_HEADERS });
+              res.end(JSON.stringify({ success: false, error: "No project directory available" }));
+              return;
+            }
+            if (!body || typeof body.sourcePath !== "string" || body.sourcePath.length === 0) {
+              res.writeHead(400, { "Content-Type": "application/json; charset=utf-8", ...API_CORS_HEADERS });
+              res.end(JSON.stringify({ success: false, error: "sourcePath is required" }));
+              return;
+            }
+            const preset = ["mp3", "ogg", "m4a"].includes(body.preset) ? body.preset : "mp3";
+            const bitrate = typeof body.bitrate === "string" && /^\d{2,3}k$/.test(body.bitrate) ? body.bitrate : undefined;
+            const startSec = Number(body.startSec);
+            const durationSec = Number(body.durationSec);
+            const params: Record<string, unknown> = { preset };
+            if (bitrate) params.bitrate = bitrate;
+            const trim = Number.isFinite(startSec) && startSec >= 0 && Number.isFinite(durationSec) && durationSec > 0;
+            if (trim) {
+              params.start = startSec;
+              params.duration = durationSec;
+            }
+            const stem =
+              path
+                .basename(body.sourcePath, path.extname(body.sourcePath))
+                .replace(/[^\w.-]+/g, "-")
+                .replace(/^-+|-+$/g, "") || "audio";
+
+            const asset = await processMediaToAsset({
+              projectDir: this.projectDir,
+              sourcePath: body.sourcePath,
+              kind: "audio.transcode",
+              engine: this.getMediaEngine(),
+              params,
+              fileName: stem + (trim ? "-trim" : "") + "." + preset,
+              subdir: "audio",
+            });
+            res.writeHead(200, { "Content-Type": "application/json; charset=utf-8", ...API_CORS_HEADERS });
+            res.end(JSON.stringify({ success: true, asset }));
+          } catch (err: any) {
+            res.writeHead(400, { "Content-Type": "application/json; charset=utf-8", ...API_CORS_HEADERS });
+            res.end(
+              JSON.stringify({
+                success: false,
+                error: err?.message || String(err),
+                diagnostics: [this.makeMediaDiagnostic(err, mediaBody?.sourcePath)],
+              })
+            );
+          }
+          return;
+        }
+
         // Project asset files (AST-01): serve <projectDir>/assets/** so previews render them.
         if (parsedUrl.startsWith("/assets/") && req.method === "GET") {
           try {
@@ -13409,6 +18052,7 @@ export class DevServer {
                 projectRevision: this.currentVersion,
                 entryFile: routeEntryFile,
                 layout: routeLayout,
+                replay: this.replayRecordingEnabled ? { enabled: true } : undefined,
               });
             } catch (err: any) {
               // The pipeline was cancelled or the worker failed: serve the last
@@ -13433,9 +18077,9 @@ export class DevServer {
                 res.writeHead(200, {
                   "Content-Type": "text/html; charset=utf-8",
                   "X-Nova-Status": "stale-preview",
-                ...previewHeadersFor(this.manifest),                });
-                res.end(staleHtml);
-                return;
+                 ...previewHeadersFor(this.manifest),                });
+                 res.end(this.injectEnvConfig(staleHtml));
+                 return;
               }
               res.writeHead(503, { "Content-Type": "application/json; charset=utf-8", ...API_CORS_HEADERS });
               res.end(JSON.stringify({ success: false, error: err?.message || String(err) }));
@@ -13443,7 +18087,10 @@ export class DevServer {
             }
 
             if (result.success && result.html) {
-              this.setLastGoodHtml(routeKey, result.html);
+              // F-82: the page carries TS islands - bundle them before the
+              // page is served, so the runtime imports real JS modules.
+              const htmlToServe = await this.bundleIslandsInHtml(result.html);
+              this.setLastGoodHtml(routeKey, htmlToServe);
               res.writeHead(200, {
                 "Content-Type": "text/html; charset=utf-8",
                 "X-Nova-Status": "fresh",
@@ -13453,7 +18100,7 @@ export class DevServer {
                 "X-Content-Type-Options": "nosniff",
                 "Referrer-Policy": "same-origin",
               });
-              res.end(result.html);
+              res.end(this.injectEnvConfig(htmlToServe));
               return;
             }
 
@@ -13466,7 +18113,7 @@ export class DevServer {
                 "Content-Type": "text/html; charset=utf-8",
                 "X-Nova-Status": "stale-preview",
               ...previewHeadersFor(this.manifest),              });
-              res.end(staleHtml);
+              res.end(this.injectEnvConfig(staleHtml));
               return;
             }
 
@@ -13527,7 +18174,7 @@ export class DevServer {
                 "Content-Type": "text/html; charset=utf-8",
                 "X-Nova-Status": "stale-preview",
               ...previewHeadersFor(this.manifest),              });
-              res.end(staleHtml);
+              res.end(this.injectEnvConfig(staleHtml));
               return;
             }
 
@@ -13572,16 +18219,29 @@ export class DevServer {
             // The design tokens have to reach the preview, or the design
             // panel would change nothing the author can see.
             theme: this.manifest?.settings?.theme,
+            themePreset: this.manifest?.settings?.themePreset,
             themeTokens: this.manifest?.settings?.themeTokens,
             fonts: this.manifest?.settings?.fonts,
+            scripts: this.manifest?.settings?.scripts,
+            stores: this.manifest?.stores,
+            // The contract and the real-time streams: the preview behaves like
+            // the exported page.
+            contract: this.contract,
+            realtime: this.realtimeConfig(),
+            replay: this.replayRecordingEnabled
+              ? { enabled: true }
+              : (this.manifest?.settings as
+                  | { replay?: { enabled?: boolean; maxEvents?: number } }
+                  | undefined)?.replay,
           });
+          const htmlToServe = await this.bundleIslandsInHtml(html);
 
-          this.setLastGoodHtml(routeKey, html);
+          this.setLastGoodHtml(routeKey, htmlToServe);
           res.writeHead(200, {
             "Content-Type": "text/html; charset=utf-8",
             "X-Nova-Status": "fresh",
           });
-          res.end(html);
+          res.end(this.injectEnvConfig(htmlToServe));
         } catch {
           const lastGood = this.getLastGoodHtml(routeKey);
           if (lastGood) {
@@ -13589,7 +18249,7 @@ export class DevServer {
               "Content-Type": "text/html; charset=utf-8",
               "X-Nova-Status": "stale-preview",
             ...previewHeadersFor(this.manifest),            });
-            res.end(lastGood);
+            res.end(this.injectEnvConfig(lastGood));
           } else {
             res.writeHead(500, { "Content-Type": "text/plain; charset=utf-8" });
             res.end("Internal compilation error.");
@@ -13650,6 +18310,7 @@ export class DevServer {
     }
 
     for (const client of this.sseClients) {
+      this.sseReflows++;
       try {
         client.write("data: reload\n\n");
       } catch {
@@ -13690,3 +18351,7 @@ export class DevServer {
     });
   }
 }
+
+
+
+

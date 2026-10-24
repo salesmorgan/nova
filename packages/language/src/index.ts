@@ -86,6 +86,24 @@ export const NOVA_ELEMENT_CATALOG: Record<string, NovaElementSpec> = {
   video: { html: "video", void: false },
   audio: { html: "audio", void: false },
   svg: { html: "svg", void: false },
+  // External library injection: `script(src: "https://cdn...")` or an inline
+  // `script { "..." }` block. The content of a script element is emitted raw
+  // (it is code, not text), and the page's CSP decides which hosts load.
+  script: { html: "script", void: false },
+  // F-82 islands: `widget(src: "src/islands/counter.ts")` mounts a TS-driven
+  // island. The build bundles the entry and the runtime boots it into this
+  // div; element children render as the no-JS fallback.
+  widget: { html: "div", void: false },
+  // F-54: `model(src: "assets/models/scene.glb")` renders a 3D viewer mount.
+  // The build bundles the official model-viewer island (Nova ships it) and the
+  // runtime hosts Three.js inside it; the project must have three installed
+  // (`nova add three --scaffold model-viewer` does both). Element children
+  // render as the no-JS fallback.
+  model: { html: "div", void: false },
+  // F-84 CSS pipeline: `stylesheet(src: "src/styles/theme.css")` links a CSS
+  // entry. The build bundles the sheet (imports resolved + minified) and the
+  // link href is rewritten to the bundled asset path.
+  stylesheet: { html: "link", void: true },
   // The component kit (GAP-APP-01 / F-06). These carry structure:
   // the compiler turns them into more than one HTML node.
   field: { html: "div", void: false },
@@ -100,6 +118,12 @@ export const NOVA_ELEMENT_CATALOG: Record<string, NovaElementSpec> = {
 };
 
 export const NOVA_ELEMENT_TAGS = new Set(Object.keys(NOVA_ELEMENT_CATALOG));
+
+/**
+ * The options a `for` loop may carry after the collection expression:
+ * `for (item in items, virtual: "40", overscan: "5")`.
+ */
+export const NOVA_FOR_OPTIONS = ["virtual", "overscan"] as const;
 
 export function isVoidElement(tag: string): boolean {
   return NOVA_ELEMENT_CATALOG[tag.toLowerCase()]?.void === true;
@@ -173,6 +197,25 @@ export const POSITIONAL_CONTENT_ATTR: Readonly<Record<string, string>> = Object.
   cell: "content",
   link: "content",
   button: "label",
+});
+
+/**
+ * Tag aliases (the easy-syntax shelf). A short alias parses to the canonical
+ * element tag, so everything downstream — validation, rendering, the
+ * serializer, the Studio — only ever sees canonical names.
+ *
+ * `h1`..`h5` become `heading` with a preset `level` attribute; the renderer
+ * emits the matching `h<n>` element. `h2` needs no level (heading's default).
+ */
+export const TAG_ALIASES: Readonly<Record<string, string>> = Object.freeze({
+  btn: "button",
+  img: "image",
+  p: "text",
+  h1: "heading",
+  h2: "heading",
+  h3: "heading",
+  h4: "heading",
+  h5: "heading",
 });
 
 /**
@@ -311,12 +354,160 @@ export function collectAccessibilityDiagnostics(
   return out;
 }
 
+/**
+ * Structural lint rules (F-09), kept separate from the parser output so both
+ * `nova lint` and future editors can run them over any element tree.
+ */
+export const DEFAULT_LINT_MAX_DEPTH = 32;
+
+export interface LintDiagnosticsOptions {
+  /** Maximum nesting depth the tree may reach (default {@link DEFAULT_LINT_MAX_DEPTH}). */
+  maxDepth?: number;
+  version?: number;
+  projectRevision?: number;
+}
+
+/**
+ * Collect structural lint diagnostics over an element tree:
+ * depth limit (NOVA-LANG-2009), duplicate attribute keys (NOVA-LANG-2010) and
+ * unknown non-PascalCase elements (NOVA-LANG-2011). The walk is iterative and
+ * bounded: children of each node are visited once, and nesting deeper than
+ * the limit is not descended further than the rule needs.
+ */
+export function collectLintDiagnostics(
+  root: ElementNode,
+  uri: string,
+  options: LintDiagnosticsOptions = {}
+): Diagnostic[] {
+  const maxDepth = options.maxDepth ?? DEFAULT_LINT_MAX_DEPTH;
+  const version = options.version ?? 1;
+  const projectRevision = options.projectRevision ?? 0;
+  const out: Diagnostic[] = [];
+  const stack: Array<{ node: ElementNode; depth: number }> = [{ node: root, depth: 0 }];
+
+  const lintDiagnostic = (
+    id: string,
+    code: string,
+    title: string,
+    message: string,
+    fingerprintAnchor: string,
+    node: ElementNode
+  ): Diagnostic => {
+    const start = sourceOffsetFromNodeId(node);
+    return {
+      id,
+      code,
+      severity: "warning",
+      impact: "advisory",
+      recovery: "continue",
+      origin: "nova-language",
+      title,
+      message,
+      fingerprint: createFingerprint(code, uri, fingerprintAnchor),
+      projectRevision,
+      documentVersion: version,
+      primary: { uri, start, end: start + (node.tag ? node.tag.length : 0) },
+    };
+  };
+
+  while (stack.length > 0) {
+    const { node, depth } = stack.pop()!;
+    const tag = node.tag;
+
+    if (depth > maxDepth) {
+      out.push(
+        lintDiagnostic(
+          `diag-lint-depth-${node.id}`,
+          DiagnosticCodes.LANG_TREE_DEPTH_EXCEEDED,
+          "Element tree exceeds the depth limit",
+          `Element <${tag}> sits at nesting depth ${depth}, beyond the lint limit of ${maxDepth}; deeply nested trees are hard to edit and slow to render.`,
+          `lint-depth:${node.id}`,
+          node
+        )
+      );
+    }
+
+    // Duplicate property keys cannot normally survive the parser (it reports
+    // them), but hand-constructed trees and merge paths must not slip through
+    // unchecked, so the rule re-verifies every node (case-insensitively:
+    // emitted HTML attribute names differ only in casing).
+    const seen = new Map<string, string>();
+    for (const key of Object.keys(node.attributes || {})) {
+      const lower = key.toLowerCase();
+      const prior = seen.get(lower);
+      if (prior !== undefined) {
+        out.push(
+          lintDiagnostic(
+            `diag-lint-dup-attr-${node.id}-${prior}-${key}`,
+            DiagnosticCodes.LANG_DUPLICATE_ATTRIBUTE,
+            "Duplicate attribute name",
+            `Attribute '${key}' duplicates '${prior}' on <${tag}>; the last value wins and the others are discarded.`,
+            `lint-dup-attr:${node.id}:${lower}`,
+            node
+          )
+        );
+      } else {
+        seen.set(lower, key);
+      }
+    }
+
+    const isBuiltIn = NOVA_ELEMENT_TAGS.has(tag.toLowerCase());
+    const isControlBlock = tag === "if" || tag === "for" || tag === "else";
+    if (!isBuiltIn && !isControlBlock && !/^[A-Z]/.test(tag)) {
+      const start = sourceOffsetFromNodeId(node);
+      const diagnostic = lintDiagnostic(
+        `diag-lint-unknown-el-${node.id}`,
+        DiagnosticCodes.LANG_UNKNOWN_ELEMENT,
+        "Unknown element will render as a div",
+        `Element <${tag}> is not in the Nova element catalog and is not a custom component (PascalCase); it will render as a plain <div>.`,
+        `lint-unknown-el:${node.id}:${tag}`,
+        node
+      );
+      // The fix renames the element to `view`: layout is preserved and the
+      // children stay put, but it changes semantics, so it ships as a
+      // review-risk fix like the raw-style conversion.
+      diagnostic.fixes = [
+        {
+          id: `fix-unknown-el-${node.id}`,
+          title: `Rename <${tag}> to <view>`,
+          kind: "quickfix",
+          risk: "review",
+          preferred: true,
+          applicability: "exact",
+          previewSummary: "<view> replaces <" + tag + ">; children and attributes are kept.",
+          edits: [
+            {
+              uri,
+              start,
+              end: start + (node.tag ? node.tag.length : 0),
+              newText: "view",
+              expectedDocumentVersion: version,
+            },
+          ],
+        },
+      ];
+      out.push(diagnostic);
+    }
+
+    for (const child of node.children) {
+      if (typeof child !== "string") stack.push({ node: child, depth: depth + 1 });
+    }
+  }
+
+  return out;
+}
+
 const COMPONENT_NAME_RE = /^[A-Z][a-zA-Z0-9_]*$/;
 const EOF_TOKEN: Token = { type: "EOF", value: "", start: 0, end: 0 };
 
 function isElementStartToken(tok: Token): boolean {
   if (tok.type !== "KEYWORD" && tok.type !== "IDENTIFIER") return false;
-  return NOVA_ELEMENT_TAGS.has(tok.value) || COMPONENT_NAME_RE.test(tok.value);
+  // Gap-LANG-02: the short aliases start elements too (`btn`, `h1`, ...).
+  return (
+    NOVA_ELEMENT_TAGS.has(tok.value) ||
+    Object.prototype.hasOwnProperty.call(TAG_ALIASES, tok.value) ||
+    COMPONENT_NAME_RE.test(tok.value)
+  );
 }
 
 // Join collected expression parts with single spaces, but glue member-access dots to their
@@ -843,6 +1034,9 @@ export class Parser {
     let foundComponent = false;
     let foundRender = false;
     let componentName: string | undefined;
+    // The bare entry only applies to a clean prefix: a file that already
+    // misfired (`render { view {} }`) keeps its "Missing component declaration".
+    let sawTopLevelError = false;
     const propsList: ComponentProp[] = [];
     const stateList: ComponentState[] = [];
 
@@ -1283,7 +1477,27 @@ export class Parser {
             primary: { uri: this.uri, start: this.peek().start, end: this.peek().end },
           });
         }
+      } else if (
+        !foundComponent &&
+        !sawTopLevelError &&
+        (isElementStartToken(tok) || tok.value === "if" || tok.value === "for")
+      ) {
+        // GAP-LANG-02 extension: the bare entry. `index.nv` may hold the render
+        // content itself — no `component` or `page` wrapper needed. One root
+        // element (or if/for block) is the whole page; trailing tokens are
+        // reported as the ordinary trailing-token error.
+        foundComponent = true;
+        foundRender = true;
+        componentName = "Page";
+        if (tok.value === "if") {
+          rootNode = this.parseIfDirective(diagnostics, cancellationToken);
+        } else if (tok.value === "for") {
+          rootNode = this.parseForDirective(diagnostics, cancellationToken);
+        } else {
+          rootNode = this.parseElement(diagnostics, cancellationToken);
+        }
       } else {
+        sawTopLevelError = true;
         diagnostics.push({
           id: `diag-unexpected-top-level-${tok.start}`,
           code: DiagnosticCodes.LANG_UNEXPECTED_TOKEN,
@@ -1395,7 +1609,10 @@ export class Parser {
       };
     }
     const tok = this.advance();
-    const tag = tok.value;
+    // The alias maps to the canonical tag; the canonical machinery (positional
+    // attributes, void checks, the catalog, the Studio) only sees it.
+    const alias = TAG_ALIASES[tok.value];
+    const tag = alias ?? tok.value;
     const node: ElementNode = {
       id: `${tag}-${tok.start}`,
       tag,
@@ -1403,6 +1620,12 @@ export class Parser {
       styles: {},
       children: [],
     };
+    // The heading aliases carry their level in the tag name; an author who
+    // spells `h1(level: 2)` gets the duplicate-attribute diagnostic, which is
+    // the honest outcome — the tag already fixed the level.
+    if (alias === "heading" && tok.value !== "h2") {
+      node.attributes.level = tok.value.charAt(1);
+    }
 
     // Attribute parenthesis: (key: "value")
     if (this.peek().type === "LPAREN") {
@@ -1476,7 +1699,8 @@ export class Parser {
         }
         this.advance(); // consume key
 
-        if (this.peek().type !== "COLON") {
+        // GAP-LANG-02: the attribute separator may be `=` (HTML-like) or `:`.
+        if (this.peek().type !== "COLON" && this.peek().type !== "EQUALS") {
           diagnostics.push({
             id: `diag-attr-colon-${this.peek().start}`,
             code: DiagnosticCodes.LANG_MISSING_DELIMITER,
@@ -1485,7 +1709,7 @@ export class Parser {
             recovery: "continue",
             origin: "nova-language",
             title: "Missing colon in attribute",
-            message: `Expected ':' after attribute '${keyTok.value}'.`,
+            message: `Expected ':' or '=' after attribute '${keyTok.value}'.`,
           fingerprint: createFingerprint(DiagnosticCodes.LANG_MISSING_DELIMITER, this.uri, `attr-colon:${tag}:${keyTok.value}`),
           projectRevision: this.projectRevision,
           documentVersion: this.version,
@@ -2042,14 +2266,15 @@ export class Parser {
     }
 
     // Collect the collection expression until the matching ')', tracking nested parentheses so
-    // that `for (item in fn(a, b))` does not terminate early at the inner ')'.
-    const inParts: string[] = [];
+    // that `for (item in fn(a, b))` does not terminate early at the inner ')'. A top-level
+    // comma after the collection starts a loop option: `for (item in items, virtual: "40")`.
+    const sections: string[][] = [[]];
     let inDepth = hadLParen ? 1 : 0;
     while (!this.isAtEnd() && inDepth > 0) {
       const t = this.peek();
       if (t.type === "LPAREN") {
         inDepth++;
-        inParts.push("(");
+        sections[sections.length - 1].push("(");
         this.advance();
       } else if (t.type === "RPAREN") {
         inDepth--;
@@ -2057,19 +2282,40 @@ export class Parser {
           this.advance(); // consume matching ')'
           break;
         }
-        inParts.push(")");
+        sections[sections.length - 1].push(")");
+        this.advance();
+      } else if (t.type === "COMMA" && inDepth === 1) {
+        sections.push([]);
         this.advance();
       } else {
-        inParts.push(this.conditionPart(t));
+        sections[sections.length - 1].push(this.conditionPart(t));
         this.advance();
       }
     }
 
-    const inExpr = joinExpressionParts(inParts);
+    const optionValues: Record<string, string> = {};
+    const collectionParts = sections[0];
+    for (let sectionIndex = 1; sectionIndex < sections.length; sectionIndex++) {
+      const optionText = sections[sectionIndex].join(" ").trim();
+      const optionMatch = /^([A-Za-z_][A-Za-z0-9_]*)\s*:\s*(.+)$/.exec(optionText);
+      // Only the known loop options are options. Anything else stays part of
+      // the collection expression, so `for (x in a, b)` keeps working.
+      if (!optionMatch || !(NOVA_FOR_OPTIONS as readonly string[]).includes(optionMatch[1])) {
+        collectionParts.push(",", optionText);
+        continue;
+      }
+      let value = optionMatch[2].trim();
+      if (value.length >= 2 && ((value.startsWith('"') && value.endsWith('"')) || (value.startsWith("'") && value.endsWith("'")))) {
+        value = value.slice(1, -1);
+      }
+      optionValues[optionMatch[1]] = value;
+    }
+    const inExpr = joinExpressionParts(collectionParts);
+
     const forNode: ElementNode = {
       id: `for-${forTok.start}`,
       tag: "for",
-      attributes: { each: eachVar, in: inExpr },
+      attributes: { each: eachVar, in: inExpr, ...optionValues },
       styles: {},
       children: [],
     };
@@ -2276,7 +2522,14 @@ function collectNovaElement(node: ElementNode, indent: number, depth: number, ou
   if (rawTag === "for") {
     const each = node.attributes?.each || "item";
     const inVal = node.attributes?.in || "items";
-    out.push(`${spaces}for (${each} in ${inVal}) {`);
+    const options: string[] = [];
+    for (const key of NOVA_FOR_OPTIONS) {
+      const value = node.attributes?.[key];
+      if (value !== undefined && value !== null && String(value) !== "") {
+        options.push(`, ${key}: "${escapeNovaString(String(value))}"`);
+      }
+    }
+    out.push(`${spaces}for (${each} in ${inVal}${options.join("")}) {`);
     for (const child of node.children || []) {
       if (typeof child === "string") {
         out.push(`${" ".repeat(indent + 2)}text(content: "${escapeNovaString(child)}")`);

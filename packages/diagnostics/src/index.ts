@@ -124,6 +124,9 @@ export const DiagnosticCodes = {
   LANG_INVALID_ARIA_VALUE: "NOVA-LANG-2005",
   LANG_MISSING_ACCESSIBLE_NAME: "NOVA-LANG-2006",
   LANG_A11Y_ISSUE: "NOVA-LANG-2007",
+  LANG_TREE_DEPTH_EXCEEDED: "NOVA-LANG-2009",
+  LANG_DUPLICATE_ATTRIBUTE: "NOVA-LANG-2010",
+  LANG_UNKNOWN_ELEMENT: "NOVA-LANG-2011",
 
   // Motion & animation (1xxx)
   MOT_INVALID_KEYFRAME: "NOVA-MOT-1001",
@@ -137,6 +140,7 @@ export const DiagnosticCodes = {
   PROJ_DUPLICATE_IDENTITY: "NOVA-PROJ-3003",
   PROJ_INVALID_CONFIG: "NOVA-PROJ-3004",
   PROJ_EXPIRED_SUPPRESSION: "NOVA-PROJ-3005",
+  PROJ_UNCOVERED_DATA_SOURCE: "NOVA-PROJ-3006",
 
   // Synchronization (4xxx)
   SYNC_UNSUPPORTED_SYNTAX: "NOVA-SYNC-4001",
@@ -152,6 +156,8 @@ export const DiagnosticCodes = {
   // Preview & Runtime (6xxx)
   RUN_EXCEPTION: "NOVA-RUN-6001",
   RUN_RESOURCE_FAILED: "NOVA-RUN-6002",
+  RUN_CONTRACT_VIOLATION: "NOVA-RUN-6003",
+  RUN_WRITE_QUEUED: "NOVA-RUN-6004",
 
   // Media (7xxx)
   MEDIA_UNSUPPORTED: "NOVA-MEDIA-7001",
@@ -167,6 +173,7 @@ export const DiagnosticCodes = {
   SEC_PRIVATE_KEY_FOUND: "NOVA-SEC-1002",
   SEC_CREDENTIAL_IN_URL: "NOVA-SEC-1003",
   SEC_WEAK_SECRET_ASSIGNMENT: "NOVA-SEC-1004",
+  SEC_HIGH_ENTROPY_STRING: "NOVA-SEC-1005",
 
   // Dependencies & supply chain (1xxx of the DEP area)
   DEP_UNPINNED_DEPENDENCY: "NOVA-DEP-1001",
@@ -448,6 +455,38 @@ export const DIAGNOSTIC_CATALOG: readonly DiagnosticCodeInfo[] = Object.freeze([
       "Run 'nova a11y' for the full list. Give the element a name, keep the heading levels in order, and give every page exactly one h1 and a main landmark.",
     recovery: "continue",
   },
+  {
+    code: DiagnosticCodes.LANG_TREE_DEPTH_EXCEEDED,
+    area: "LANG",
+    areaName: "Types, names and semantics",
+    defaultSeverity: "warning",
+    title: "Element tree exceeds the depth limit",
+    summary:
+      "An element nests deeper than the structural lint limit, which makes the component hard to edit in the visual editor and slow to render.",
+    remedy: "Break the deeply nested region into reusable custom components, or flatten unnecessary wrapper elements.",
+    recovery: "continue",
+  },
+  {
+    code: DiagnosticCodes.LANG_DUPLICATE_ATTRIBUTE,
+    area: "LANG",
+    areaName: "Types, names and semantics",
+    defaultSeverity: "warning",
+    title: "Duplicate attribute name",
+    summary: "The same attribute or property key is set more than once on one element; the last value wins.",
+    remedy: "Remove the redundant copies so the element carries the attribute exactly once.",
+    recovery: "continue",
+  },
+  {
+    code: DiagnosticCodes.LANG_UNKNOWN_ELEMENT,
+    area: "LANG",
+    areaName: "Types, names and semantics",
+    defaultSeverity: "warning",
+    title: "Unknown element will render as a div",
+    summary:
+      "An element tag is not in the Nova element catalog and is not a PascalCase custom component, so it renders as a plain <div>.",
+    remedy: "Use a built-in element from the catalog, or name the custom component in PascalCase so it is resolved as one.",
+    recovery: "continue",
+  },
 
   // Project, config and assets (3xxx)
   {
@@ -500,6 +539,16 @@ export const DIAGNOSTIC_CATALOG: readonly DiagnosticCodeInfo[] = Object.freeze([
     summary: "A suppression in nova.toml has passed its expiry date, so the diagnostic it silenced is reported again.",
     remedy: "Fix the underlying issue, or extend the suppression's 'expires' date in nova.toml if it is still needed.",
     recovery: "needs-user-action",
+  },
+  {
+    code: DiagnosticCodes.PROJ_UNCOVERED_DATA_SOURCE,
+    area: "PROJ",
+    areaName: "Project, config and assets",
+    defaultSeverity: "warning",
+    title: "Data source is not covered by the contract",
+    summary: "A data source of the project has no entry in the API contract, so its response is not checked.",
+    remedy: "Regenerate the contract ('nova contract generate'), or add the endpoint to it by hand.",
+    recovery: "continue",
   },
 
   // Visual/source synchronization (4xxx)
@@ -595,6 +644,26 @@ export const DIAGNOSTIC_CATALOG: readonly DiagnosticCodeInfo[] = Object.freeze([
     title: "Resource failed to load",
     summary: "A network or file resource failed to load.",
     remedy: "Check the reported URL or path and its status. Credentials and query secrets are not exposed.",
+    recovery: "continue",
+  },
+  {
+    code: DiagnosticCodes.RUN_CONTRACT_VIOLATION,
+    area: "RUN",
+    areaName: "Preview and runtime",
+    defaultSeverity: "error",
+    title: "Response does not match the contract",
+    summary: "A response does not have the shape the API contract declares.",
+    remedy: "Update the backend or regenerate the contract ('nova contract generate'), then reload the page.",
+    recovery: "needs-user-action",
+  },
+  {
+    code: DiagnosticCodes.RUN_WRITE_QUEUED,
+    area: "RUN",
+    areaName: "Preview and runtime",
+    defaultSeverity: "info",
+    title: "Write queued until the network returns",
+    summary: "The browser is offline, so a write was queued instead of being sent.",
+    remedy: "The queued write is sent when the browser comes back online. Nothing is lost.",
     recovery: "continue",
   },
 
@@ -701,6 +770,18 @@ export const DIAGNOSTIC_CATALOG: readonly DiagnosticCodeInfo[] = Object.freeze([
     remedy:
       "If it is a real credential, move it to an environment variable and rotate it. Otherwise suppress the finding with a documented reason.",
     recovery: "needs-user-action",
+  },
+  {
+    code: DiagnosticCodes.SEC_HIGH_ENTROPY_STRING,
+    area: "SEC",
+    areaName: "Security and secrets",
+    defaultSeverity: "warning",
+    title: "High-entropy string may be a credential",
+    summary:
+      "A long, mostly random quoted string was found where credentials usually live. The value is only reported as a fingerprint, never printed.",
+    remedy:
+      "If it is a real credential, move it to an environment variable and rotate it. Otherwise accept it once in the secret allowlist (nova.security.toml) with a reason.",
+    recovery: "continue",
   },
 
   // Dependencies and supply chain

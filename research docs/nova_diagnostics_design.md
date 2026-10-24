@@ -179,6 +179,8 @@ Use a stable prefix and reserved ranges. Built-in codes use `NOVA-<AREA>-<NUMBER
 | `NOVA-PROJ-3002` | Error | Referenced asset not found; offer path correction or asset picker. |
 | `NOVA-PROJ-3003` | Error | Duplicate or invalid component identity; regenerate only after previewing consequences. |
 | `NOVA-PROJ-3004` | Warning | Optional configuration invalid; show the default behavior Nova will use. |
+| `NOVA-PROJ-3005` | Warning | A diagnostic suppression has passed its expiry date, so the finding it silenced is reported again. |
+| `NOVA-PROJ-3006` | Warning | A data source has no entry in the API contract, so its response is not checked; regenerate the contract or add the endpoint. |
 | `NOVA-SYNC-4001` | Warning/Error by operation | Visual editor cannot fully represent this source construct; preserve source and enter partial/code-only mode. |
 | `NOVA-SYNC-4002` | Error | Source changed externally since the edit was prepared; recompute or merge rather than overwriting. |
 | `NOVA-SYNC-4003` | Error | Visual and source edits conflict; show a three-way comparison and block destructive writes. |
@@ -188,6 +190,8 @@ Use a stable prefix and reserved ranges. Built-in codes use `NOVA-<AREA>-<NUMBER
 | `NOVA-BUILD-5003` | Error | Production output could not be committed; retain the prior output and show filesystem/retry instructions. |
 | `NOVA-RUN-6001` | Error | Preview runtime exception; map to source/component and allow other independent parts of the editor to remain usable. |
 | `NOVA-RUN-6002` | Warning | Resource failed to load; show URL/path and status without exposing credentials or query secrets. |
+| `NOVA-RUN-6003` | Error | A response does not have the shape the API contract declares; name the field and update the backend or regenerate the contract. |
+| `NOVA-RUN-6004` | Info | The browser is offline, so a write was queued instead of being sent; it is sent when the connection returns. |
 | `NOVA-MEDIA-7001` | Error | Input media is invalid or unsupported; identify supported formats and recommend conversion only if safe. |
 | `NOVA-MEDIA-7002` | Info | Media job cancelled; cancellation is not shown as a failure. |
 | `NOVA-EXT-8001` | Error | Package resolution failed; show package, requested range, and dependency path. |

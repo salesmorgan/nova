@@ -344,8 +344,7 @@ export function sanitizeExtension(value: string, fallback = "jpg"): string {
   return cleaned.length > 0 ? cleaned : fallback;
 }
 
-/** Parse an FFmpeg `time=HH:MM:SS.ms` progress line into a 0..1 fraction. */
-export function ffmpegTimeProgress(line: string, durationSec: number): number | undefined {
+/** Parse an FFmpeg `time=HH:MM:SS.ms` progress line into a 0..1 fraction. */export function ffmpegTimeProgress(line: string, durationSec: number): number | undefined {
   if (!(durationSec > 0)) return undefined;
   const match = /time=(\d+):(\d{2}):(\d{2}(?:\.\d+)?)/.exec(line);
   if (!match) return undefined;
@@ -608,8 +607,115 @@ export function createFfmpegPlanner(options: FfmpegPlannerOptions = {}): Process
           onStderr: (line) => ffmpegTimeProgress(line, durationSec),
         };
       }
-      case "video.sprite": {
-        // A hover-preview sprite sheet: a grid of frames of the video in one
+      case "audio.transcode": {
+        // The audio counterpart of video.transcode (F-50): one source becomes
+        // an mp3 / ogg / m4a file, with the same optional trim. A video input
+        // is allowed - `-vn` drops the picture and keeps the sound.
+        const preset = typeof params.preset === "string" ? params.preset : "mp3";
+        const bitrate = typeof params.bitrate === "string" ? params.bitrate : "128k";
+        const durationSec = numberParam(params, "duration", 0);
+        const startSec = numberParam(params, "start", 0);
+        const seek = startSec > 0 ? ["-ss", String(startSec)] : [];
+        const limit = durationSec > 0 ? ["-t", String(durationSec)] : [];
+
+        if (preset === "ogg") {
+          const out = path.join(ctx.workDir, "out.ogg");
+          return {
+            command: ffmpeg,
+            args: [
+              "-y", "-hide_banner", "-loglevel", "error",
+              ...seek, "-i", ctx.inputPath, ...limit,
+              "-vn", "-c:a", "libvorbis", "-b:a", bitrate,
+              out,
+            ],
+            outputPath: out,
+            format: "ogg",
+            onStderr: (line) => ffmpegTimeProgress(line, durationSec),
+          };
+        }
+        if (preset === "m4a") {
+          const out = path.join(ctx.workDir, "out.m4a");
+          return {
+            command: ffmpeg,
+            args: [
+              "-y", "-hide_banner", "-loglevel", "error",
+              ...seek, "-i", ctx.inputPath, ...limit,
+              "-vn", "-c:a", "aac", "-b:a", bitrate,
+              out,
+            ],
+            outputPath: out,
+            format: "m4a",
+            onStderr: (line) => ffmpegTimeProgress(line, durationSec),
+          };
+        }
+        if (preset === "copy") {
+          // Lossless repackage/trim: stream-copy without re-encoding.
+          const ext = sanitizeExtension(typeof params.copyExt === "string" ? params.copyExt : "m4a", "m4a");
+          const out = path.join(ctx.workDir, `out.${ext}`);
+          return {
+            command: ffmpeg,
+            args: [
+              "-y", "-hide_banner", "-loglevel", "error",
+              ...seek, "-i", ctx.inputPath, ...limit,
+              "-vn", "-c", "copy", "-avoid_negative_ts", "make_zero",
+              out,
+            ],
+            outputPath: out,
+            format: ext,
+            onStderr: (line) => ffmpegTimeProgress(line, durationSec),
+          };
+        }
+        const out = path.join(ctx.workDir, "out.mp3");
+        return {
+          command: ffmpeg,
+          args: [
+            "-y", "-hide_banner", "-loglevel", "error", "-stats",
+            ...seek, "-i", ctx.inputPath, ...limit,
+            "-vn", "-c:a", "libmp3lame", "-b:a", bitrate,
+            out,
+          ],
+          outputPath: out,
+          format: "mp3",
+          onStderr: (line) => ffmpegTimeProgress(line, durationSec),
+        };
+      }
+      case "model.optimize": {
+        // F-56: the Draco/KTX2 transcodes stay external tooling (gltf-transform
+        // is the reference tool); Nova only builds the argv and stores the
+        // output hash-addressed. `toolCommand` lets the CLI point at the
+        // detected tool (or at node for a local install).
+        const toolCommand =
+          typeof params.toolCommand === "string" ? params.toolCommand : "gltf-transform";
+        const toolArgs = Array.isArray(params.toolArgs)
+          ? (params.toolArgs as unknown[]).filter((a): a is string => typeof a === "string")
+          : [];
+        const compress =
+          params.compress === false ? [] : ["--compress", "draco"];
+        const textureCompress =
+          typeof params.textureCompress === "string" && params.textureCompress
+            ? ["--texture-compress", params.textureCompress]
+            : [];
+        const out = path.join(ctx.workDir, "out.glb");
+        return {
+          command: toolCommand,
+          args: [
+            ...toolArgs,
+            "optimize",
+            ctx.inputPath,
+            out,
+            ...compress,
+            ...textureCompress,
+          ],
+          outputPath: out,
+          format: "glb",
+          meta: {
+            tool: path.basename(toolCommand),
+            draco: compress.length > 0,
+            textureCompress: params.textureCompress ?? null,
+          },
+        };
+      }
+      case "video.sprite": {        // A hover-preview sprite sheet: a grid of frames of the video in one
         // image, so a hover can step through the video by moving the
         // background position.
         const frameWidth = Math.max(1, Math.round(numberParam(params, "frameWidth", 160)));

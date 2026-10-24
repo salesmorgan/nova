@@ -18,6 +18,7 @@ import {
   probeMedia,
   renditionBitrateKbps,
   renditionsForWidth,
+  requireBackgroundRemovalAdapter,
 } from "@nova/media";
 import type { AdaptiveStreamFormat, VideoRendition } from "@nova/media";
 import { importAsset, importAssetSet, resolveAssetPath } from "@nova/assets";
@@ -702,4 +703,66 @@ export async function generateVideoSprite(options: VideoSpriteOptions): Promise<
   } finally {
     if (ownEngine) await engine.close();
   }
+}
+
+export interface RemoveBackgroundOptions {
+  projectDir: string;
+  /** Source image, project-relative POSIX path. */
+  sourcePath: string;
+  /** The adapter id; "default" (the project's registered default) omitted. */
+  adapterId?: string;
+  /** Assets directory, relative to the project root. Defaults to `assets`. */
+  assetsDir?: string;
+  /** Subdirectory under the assets directory. Defaults to `cutouts`. */
+}
+
+export interface RemoveBackgroundResult {
+  /** Project-relative POSIX path of the stored cutout (PNG, alpha kept). */
+  path: string;
+  absolutePath: string;
+  /** Content hash of the stored cutout. */
+  hash: string;
+  created: boolean;
+  /** The adapter (model) that produced the result. */
+  model: string;
+  /** The original image stays in place - the cutout never replaces it. */
+  originalPath: string;
+  bytes: number;
+}
+
+/**
+ * MED-03 / F-51: remove the background of a stored image with a registered
+ * model adapter and store the cutout hash-addressed. The original is never
+ * touched - restoration is a no-op by construction, and the project has both
+ * files.
+ */
+export async function removeBackgroundToAsset(
+  options: RemoveBackgroundOptions
+): Promise<RemoveBackgroundResult> {
+  const projectDir = path.resolve(options.projectDir);
+  const sourceAbs = resolveAssetPath(projectDir, options.sourcePath);
+  if (!fs.existsSync(sourceAbs)) {
+    throw new Error(`Source image not found: ${options.sourcePath}`);
+  }
+  const adapter = requireBackgroundRemovalAdapter(options.adapterId ?? "default");
+  const input = new Uint8Array(fs.readFileSync(sourceAbs));
+  const result = await adapter.removeBackground(input);
+  const stem =
+    path
+      .basename(sourceAbs, path.extname(sourceAbs))
+      .replace(/[^\w.-]+/g, "-")
+      .replace(/^-+|-+$/g, "") || "image";
+  const stored = importAsset(projectDir, `${stem}-cutout.png`, result.bytes, {
+    assetsDir: options.assetsDir,
+    subdir: "cutouts",
+  });
+  return {
+    path: stored.path,
+    absolutePath: stored.absolutePath,
+    hash: stored.hash,
+    created: stored.created,
+    model: result.model || adapter.id,
+    originalPath: options.sourcePath.replace(/^\/+/, ""),
+    bytes: result.bytes.byteLength,
+  };
 }

@@ -5,4 +5,5 @@ packages:
   # (in CI too) for something only the shell developers need. It has its own
   # package.json - see apps/desktop/README.md.
 allowBuilds:
+  esbuild: true
   sharp: true

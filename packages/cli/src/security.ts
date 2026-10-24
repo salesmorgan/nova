@@ -133,6 +133,18 @@ export const SECRET_RULES: readonly SecretRule[] = Object.freeze([
     pattern:
       /\b(?:api[_-]?key|apikey|secret|password|passwd|token|access[_-]?key|private[_-]?key|client[_-]?secret|auth[_-]?token)\b\s*[:=]\s*["']([^"'\s]{12,})["']/gi,
   },
+  {
+    id: "high-entropy-string",
+    code: DiagnosticCodes.SEC_HIGH_ENTROPY_STRING,
+    severity: "warning",
+    kind: "high-entropy string (possible credential)",
+    catchAll: true,
+    // F-34: a quoted run of credential-alphabet characters. The entropy check
+    // happens after the match: long random base64ish values score ~5+ bits per
+    // character while ordinary words, hex ids (<= 4 bits/char) and English
+    // prose stay far below the threshold.
+    pattern: /["'`]([A-Za-z0-9/+_-]{18,}={0,3})["'`]/g,
+  },
 ]);
 
 /** Values that look like a secret but are obvious placeholders. */
@@ -165,6 +177,159 @@ const PLACEHOLDER_VALUES = [
 function isPlaceholder(value: string): boolean {
   const lower = value.toLowerCase();
   return PLACEHOLDER_VALUES.some((marker) => lower.includes(marker));
+}
+
+// ---------------------------------------------------------------------------
+// F-34: entropy scoring and the per-project secret allowlist
+// ---------------------------------------------------------------------------
+
+/**
+ * The Shannon entropy of a string, in bits per character (F-34).
+ *
+ * A credential-alphabet string can encode at most 6 bits per character
+ * (log2(64)); random values score close to that, human-authored text stays
+ * around 2-4 and structured ids (hex) sit at or below 4.
+ */
+export function shannonEntropyBits(value: string): number {
+  if (!value) return 0;
+  const counts = new Map<string, number>();
+  for (const char of value) {
+    counts.set(char, (counts.get(char) ?? 0) + 1);
+  }
+  let bits = 0;
+  for (const count of counts.values()) {
+    const p = count / value.length;
+    bits -= p * Math.log2(p);
+  }
+  return bits;
+}
+
+/** The thresholds of the entropy rule (F-34). Kept exported for the tests. */
+export const ENTROPY_RULE = {
+  /** Short candidates carry too little information to be a key. */
+  minLength: 18,
+  /** Random credential-alphabet strings score ~5 bits/char; prose < 4.5. */
+  minBitsPerChar: 4.25,
+} as const;
+
+function passesEntropyRule(value: string): boolean {
+  if (value.length < ENTROPY_RULE.minLength) return false;
+  if (isPlaceholder(value)) return false;
+  const upper = /[A-Z]/.test(value);
+  const lower = /[a-z]/.test(value);
+  const other = /[^A-Za-z]/.test(value);
+  // Real keys mix at least two character classes; a run of one class is
+  // almost never a credential.
+  if (Number(upper) + Number(lower) + Number(other) < 2) return false;
+  return shannonEntropyBits(value) >= ENTROPY_RULE.minBitsPerChar;
+}
+
+/** Allowlist entries live here; the format mirrors nova.toml's suppressions. */
+export const SECURITY_ALLOWLIST_FILE = "nova.security.toml";
+
+/** One accepted secret of the project (F-34). */
+export interface SecretAllowlistEntry {
+  /** The `sha256:xxxxxxxxxxxx` fingerprint of the accepted value (preferred). */
+  fingerprint?: string;
+  /** A regular expression matched against the accepted value. */
+  pattern?: string;
+  /** Why this value is accepted (the same ask as the nova.toml suppressions). */
+  reason?: string;
+  /** An ISO date: after it the entry stops accepting (an accepted secret must not live forever). */
+  expires?: string;
+}
+
+export interface SecretAllowlist {
+  entries: SecretAllowlistEntry[];
+  problems: string[];
+}
+
+/**
+ * Read the project's secret allowlist (`nova.security.toml`).
+ *
+ * A missing file is an empty allowlist; a malformed file is reported, never
+ * thrown - a scanner that cannot parse its config must not go silent.
+ */
+export function loadSecretAllowlist(projectDir: string): SecretAllowlist {
+  const file = path.join(path.resolve(projectDir), SECURITY_ALLOWLIST_FILE);
+  const allowlist: SecretAllowlist = { entries: [], problems: [] };
+  if (!fs.existsSync(file)) return allowlist;
+  // The TOML loader of the toolchain (no new dependency).
+  // eslint-disable-next-line @typescript-eslint/no-var-requires
+  let parsed: Record<string, unknown>;
+  try {
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const { parse } = require("smol-toml") as { parse: (text: string) => Record<string, unknown> };
+    parsed = parse(fs.readFileSync(file, "utf-8")) as Record<string, unknown>;
+  } catch (err) {
+    allowlist.problems.push(
+      `Could not parse ${SECURITY_ALLOWLIST_FILE}: ${err instanceof Error ? err.message : String(err)}`
+    );
+    return allowlist;
+  }
+  const rawEntries = parsed["secret-allowlist"];
+  if (!Array.isArray(rawEntries)) return allowlist;
+  for (const raw of rawEntries as Record<string, unknown>[]) {
+    const entry: SecretAllowlistEntry = {
+      fingerprint: typeof raw.fingerprint === "string" ? raw.fingerprint : undefined,
+      pattern: typeof raw.pattern === "string" ? raw.pattern : undefined,
+      reason: typeof raw.reason === "string" ? raw.reason : undefined,
+      expires: typeof raw.expires === "string" ? raw.expires : undefined,
+    };
+    if (!entry.fingerprint && !entry.pattern) {
+      allowlist.problems.push(
+        `${SECURITY_ALLOWLIST_FILE}: an allowlist entry needs a fingerprint (sha256:…) or a pattern.`
+      );
+      continue;
+    }
+    if (entry.fingerprint && !/^(sha256:)?[0-9a-f]{6,64}$/.test(entry.fingerprint)) {
+      allowlist.problems.push(
+        `${SECURITY_ALLOWLIST_FILE}: '${entry.fingerprint}' is not a sha256 value fingerprint.`
+      );
+      continue;
+    }
+    if (entry.pattern) {
+      try {
+        new RegExp(entry.pattern);
+      } catch (err) {
+        allowlist.problems.push(
+          `${SECURITY_ALLOWLIST_FILE}: pattern '${entry.pattern}' is not a valid regex: ${
+            err instanceof Error ? err.message : String(err)
+          }`
+        );
+        continue;
+      }
+    }
+    allowlist.entries.push(entry);
+  }
+  return allowlist;
+}
+
+/** Is this value accepted by the allowlist? (Unused/expired entries do not accept.) */
+function isAllowlistedValue(
+  allowlist: SecretAllowlist,
+  value: string,
+  fingerprint: string
+): boolean {
+  for (const entry of allowlist.entries) {
+    if (entry.expires) {
+      const at = Date.parse(entry.expires);
+      if (Number.isFinite(at) && at < Date.now()) continue;
+    }
+    // An accepted value may be recorded by fingerprint or by pattern.
+    if (entry.fingerprint) {
+      const entryFp = entry.fingerprint.replace(/^sha256:/, "");
+      if (fingerprint.includes(entryFp) || entryFp.includes(fingerprint)) return true;
+    }
+    if (entry.pattern) {
+      try {
+        if (new RegExp(entry.pattern).test(value)) return true;
+      } catch {
+        // already reported by the loader; treat as not accepting
+      }
+    }
+  }
+  return false;
 }
 
 /** Directories that never contain the developer's own code. */
@@ -309,18 +474,39 @@ export function collectScannableFiles(
   return files.sort();
 }
 
+export interface ScanSecretsOptions {
+  maxFileBytes?: number;
+  /** The per-project allowlist already loaded by the caller (F-34). */
+  allowlist?: SecretAllowlist;
+}
+
 /**
  * Scan the tree for credentials.
  *
  * The value of a finding is never included: only the rule, the file, the line
- * and the fingerprint are reported.
+ * and the fingerprint are reported. Entries of the project's allowlist
+ * (`nova.security.toml`, F-34) are excluded from the findings and counted
+ * separately.
  */
-export function scanSecrets(
+export function scanSecrets(projectDir: string, options: ScanSecretsOptions = {}): Diagnostic[] {
+  return scanSecretsWithAllowlist(projectDir, options).findings;
+}
+
+export interface ScanSecretsResult {
+  /** The reported findings: allowlisted values are excluded. */
+  findings: Diagnostic[];
+  /** The allowlist entries that accepted a finding, as `rule:relative:sha256:xxxxxxxxxxxx` refs. */
+  allowlisted: string[];
+}
+
+export function scanSecretsWithAllowlist(
   projectDir: string,
-  options: { maxFileBytes?: number } = {}
-): Diagnostic[] {
+  options: ScanSecretsOptions = {}
+): ScanSecretsResult {
   const root = path.resolve(projectDir);
+  const allowlist = options.allowlist ?? loadSecretAllowlist(root);
   const findings: Diagnostic[] = [];
+  const allowlisted: string[] = [];
   const files = collectScannableFiles(root, options);
 
   for (const file of files) {
@@ -361,9 +547,18 @@ export function scanSecrets(
         claimed.push([start, end]);
 
         const secret = match[1] ?? match[0];
-        if (rule.id === "generic-secret" && isPlaceholder(secret)) continue;
-
+        const fp = fingerprintOf(secret);
         const line = content.slice(0, start).split(/\r?\n/).length;
+        if (rule.id === "generic-secret" && isPlaceholder(secret)) continue;
+        // F-34: the entropy rule only accepts long, high-entropy, mixed
+        // charset values; everything else is ordinary prose or an id.
+        if (rule.id === "high-entropy-string" && !passesEntropyRule(secret)) continue;
+        // F-34: a value the project explicitly accepted is not a finding.
+        if (isAllowlistedValue(allowlist, secret, fp)) {
+          allowlisted.push(`fp:secret:${rule.id}:${relative}:${line}:${fp}`);
+          continue;
+        }
+
         findings.push(
           makeFinding({
             code: rule.code,
@@ -382,7 +577,7 @@ export function scanSecrets(
     }
   }
 
-  return findings;
+  return { findings, allowlisted };
 }
 
 function makeFinding(options: {
@@ -788,6 +983,8 @@ export interface SecurityScanResult {
   problems: string[];
   /** How many files were scanned for secrets. */
   scannedFiles: number;
+  /** F-34: secret values the project accepted in nova.security.toml. */
+  allowlisted: string[];
   /** Set when the dependency audit could not run. */
   auditSkipped?: string;
 }
@@ -807,13 +1004,20 @@ export function runSecurityScan(
   const runDependencies = options.dependencies === true || options.secrets !== true;
 
   const rawFindings: Diagnostic[] = [];
+  const allowlisted: string[] = [];
+  const allowlistProblems: string[] = [];
   let scannedFiles = 0;
   let auditSkipped: string | undefined;
 
   if (runSecrets) {
     const files = collectScannableFiles(root);
     scannedFiles = files.length;
-    rawFindings.push(...scanSecrets(root));
+    // F-34: the project's allowlist is part of the secret scan pipeline.
+    const allowlist = loadSecretAllowlist(root);
+    allowlistProblems.push(...allowlist.problems);
+    const secretScan = scanSecretsWithAllowlist(root, { allowlist });
+    rawFindings.push(...secretScan.findings);
+    for (const ref of secretScan.allowlisted) allowlisted.push(ref);
   }
 
   if (runDependencies) {
@@ -836,8 +1040,13 @@ export function runSecurityScan(
     suppressed: [...new Set(suppressionResult.silenced)],
     rejected: [...new Set(suppressionResult.rejected)],
     expired: [...new Set(suppressionResult.expired)],
-    problems: [...suppressionConfig.problems, ...suppressionConfig.unknownCodes.map((code) => `Unknown code in nova.toml: ${code}`)],
+    problems: [
+      ...suppressionConfig.problems,
+      ...suppressionConfig.unknownCodes.map((code) => `Unknown code in nova.toml: ${code}`),
+      ...allowlistProblems,
+    ],
     scannedFiles,
+    allowlisted,
     auditSkipped,
   };
 }

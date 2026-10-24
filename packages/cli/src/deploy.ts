@@ -17,6 +17,8 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { execFileSync } from "node:child_process";
 import { parse as parseToml } from "smol-toml";
+import type { BuildManifest } from "@nova/web-engine";
+import { novaEnvScript } from "@nova/web-engine";
 
 /** Where the deploy ledger and the release artifacts live. */
 export const DEPLOY_STATE_DIR = ".nova";
@@ -334,6 +336,18 @@ export function releaseArtifactDir(projectDir: string, releaseId: string): strin
 }
 
 /**
+ * The files a build manifest lists that are not in the artifact (F-08).
+ * An incomplete artifact must never be published.
+ */
+export function missingArtifactFiles(artifactDir: string, manifest: BuildManifest): string[] {
+  const missing: string[] = [];
+  for (const file of manifest.files) {
+    if (!fs.existsSync(path.join(artifactDir, file.path))) missing.push(file.path);
+  }
+  return missing;
+}
+
+/**
  * Apply the environment's configuration to an exported site.
  *
  * The variables are injected as `window.__NOVA_ENV__` (so the compiled app
@@ -364,11 +378,9 @@ export function applyEnvironmentConfig(
   }
 
   // The configuration is also injected as a script, so the app can read it
-  // without knowing the placeholders.
-  const script = `<script>window.__NOVA_ENV__=${JSON.stringify({
-    environment: (environment as { name?: string }).name ?? "",
-    vars,
-  })};</script>`;
+  // without knowing the placeholders (`novaEnvScript` also escapes `<` so a
+  // variable can never close the script tag early).
+  const script = novaEnvScript((environment as { name?: string }).name ?? "", vars);
   html = html.includes("</head>") ? html.replace("</head>", `${script}\n</head>`) : script + html;
 
   fs.writeFileSync(htmlFile, html, "utf-8");

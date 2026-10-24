@@ -28,6 +28,9 @@ import { ProcessJobBackend, createFfmpegPlanner } from "./process.js";
 import { getImageWorkerCode, getImageWorkerScriptPath } from "./image.worker.code.js";
 
 export * from "./process.js";
+// MED-03 (F-51): the background-removal adapter surface. The model itself is
+// project-supplied; Nova owns only the contract, the registry and the errors.
+export * from "./cutout.js";
 export { getImageWorkerCode, getImageWorkerScriptPath } from "./image.worker.code.js";
 
 /** A media job submitted to the engine. `input` bytes are the raw source. */
@@ -757,7 +760,7 @@ export function createMediaEngine(options: {
       create: () => createImageBackend({ workers: options.workers ?? 1 }),
     },
     {
-      match: (kind) => kind.startsWith("video."),
+      match: (kind) => kind.startsWith("video.") || kind.startsWith("audio."),
       create: () =>
         new ProcessJobBackend({
           planner: createFfmpegPlanner({ ffmpegPath: options.ffmpegPath }),

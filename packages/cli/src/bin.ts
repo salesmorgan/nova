@@ -5,6 +5,7 @@
  */
 
 import * as path from "node:path";
+import * as fs from "node:fs";
 import { fontsListResult, fontAddResult } from "./fonts.js";
 import { a11yProjectResult } from "./a11y.js";
 import { pluginsListResult } from "./plugins.js";
@@ -36,9 +37,26 @@ import {
   mediaProject,
   mediaStreamProject,
   mediaSpriteProject,
+  mediaAudioProject,
+  mediaModelProject,
+  mediaModelOptimizeProject,
+  mediaCutoutProject,
   runLspServer,
+  runMcpServer,
   NOVA_VERSION,
 } from "./index.js";
+import { contractCheckResult, contractGenerateResult } from "./contract.js";
+import { formatProjectFiles, formatResultOutput } from "./fmt.js";
+import { lintProjectFiles } from "./lint.js";
+import { loadDeployConfig, applyEnvironmentConfig } from "./deploy.js";
+import {
+  StaticPreviewServer,
+  slugifyBranch,
+  branchPreviewDir,
+  listBranchPreviews,
+  loadGitBranch,
+  writePreviewMetadata,
+} from "@nova/web-engine";
 
 const args = process.argv.slice(2);
 const command = args[0];
@@ -51,15 +69,21 @@ Usage:
   nova <command> [arguments]
 
 Commands:
-  init <name>       Initialize a new Nova project in a directory
+  init <name>       Initialize a new Nova project (--template classic|blank|landing|blog; alias: nova new)
   check             Check current directory project syntax and diagnostics
   doctor            Inspect environment, manifest, permissions, cache, diagnostics
   diagnostics       Print project diagnostics (--format=text|json|sarif)
   explain <code>    Explain a diagnostic code, or --list all codes
+  contract           The API contract (generate from OpenAPI, or check)
+    generate <openapi.json>  Write the contract of the project
+    check                    Check the contract of the project
   fix               List/apply quick fixes (--apply, --include-review)
   assets            List/import/remove project assets (see Assets options)
   security          Scan for secrets and dependency risks (see Security options)
   add <package>     Install a package into the project (never runs install scripts)
+  --dev             Add it as a development dependency
+  --scaffold [name] Also scaffold src/islands/<name>.ts importing the package
+                    (F-54: 'nova add three --scaffold model-viewer')
   packages          List or remove the packages of the project
                     (list, remove, permissions)
   fonts             List the font catalog, or self-host a family
@@ -70,9 +94,16 @@ Commands:
                     (list)
   deploy            Publish the project (see Deploy options)
   lsp               Start the Nova language server on stdio (JSON-RPC for editors)
-  build             Compile .nv component into HTML/CSS (--minify, --optimize-assets)
-  export            Export production single-page build (--minify, --optimize-assets)
-  dev               Start lightweight local preview server
+  mcp               Start the Nova MCP server on stdio (tools for AI agents)
+  build             Compile .nv component into HTML/CSS (--minify, --optimize-assets, --split)
+  export            Export production single-page build (--minify, --optimize-assets, --split)
+                    (--branch <name> exports a per-branch preview instead, F-63)
+  dev               Start lightweight local preview server [--env <name>] [--replay]:
+                  --replay records consent-gated session replays into the preview's
+                  observability API (GET /__nova_api/replay)
+  preview           Serve the export of a branch (--branch <name>, --port, --list, F-63)
+  lint              Lint .nv sources (parse, a11y and structural rules)
+  fmt               Format .nv sources (--check is a dry-run)
   version           Print Nova version
   help              Show this help message
 
@@ -138,6 +169,29 @@ Media options:
   --fps <n>         How many frames are sampled per second (default 1)
   --name <name>     The file name of the stored sheet
   --json            Emit the result as JSON
+  audio <source>    Convert an audio file (or the audio of a video) to mp3, ogg
+                    or m4a and store it under assets/audio/
+  --preset <fmt>    mp3 (default), ogg or m4a
+  --bitrate <rate>  e.g. 128k (default) up to 320k
+  --start <s>       Trim: where the output starts
+  --duration <s>    Trim: how long the output is
+  --name <name>     The file name of the stored audio
+  --json            Emit the result as JSON
+  model <file>      Store a 3D model (GLB, glTF JSON or KTX 2.0) in the
+                    hash-addressed store under assets/models (F-56); render it
+                    from an island (F-54, 'nova add three --scaffold model-viewer')
+  --json            Emit the result as JSON
+  model-optimize <glb>  Run the 3D tool (gltf-transform) over a stored model:
+                    Draco geometry compression + optional texture transcode
+                    (F-56); the tool is external and not bundled
+  --no-draco        Skip the Draco compression pass
+  --texture-compress <fmt>  e.g. ktx2 or webp
+  --tool <cmd>      Use another tool executable than gltf-transform
+  --tool-arg <a>    Extra argument passed through to the tool (repeatable)
+  --json            Emit the result as JSON
+  cutout <image>    Remove the background of a stored image with a registered
+                    model adapter (MED-03); the cutout is stored under
+                    assets/cutouts and the original is kept (restorable)
 
 Security options:
   secrets           Scan only the working tree for credentials
@@ -148,12 +202,23 @@ Security options:
   --strict, --ci    Fail (exit 1) when any warning is present
   --max-warnings <n>  Fail (exit 1) when warnings exceed n
 
+MCP options:
+  --stdio           Serve the MCP protocol on stdio (the default)
+  --project <dir>   The project the tools operate on (default: the current directory)
+
+Preview options:
+  --branch <name>   The branch to preview (default: the current git branch)
+  --list            Show the recorded branch previews as JSON
+  --port <n>        The port of the static preview (default: auto-assign)
+  --keep            Skip the re-export when this branch already has a preview
+
 Deploy options:
   --target <id>     The target: vercel, netlify, cloudflare, github, s3, rsync
   --env <name>      The environment (default "production")
   --prod            Publish to production
   --minify          Minify the exported site
   --optimize-assets Generate the responsive image variants
+  --split           Split the routes into their own chunks (F-07)
   --json            Emit the result as JSON
   list              Show the recorded releases
   rollback <id>     Publish a previous release again
@@ -174,9 +239,17 @@ Exit codes:
 }
 
 switch (command) {
-  case "init": {
+  case "init":
+  case "new": {
     const projectName = args[1] || "my-nova-app";
-    const result = initProjectResult(process.cwd(), projectName);
+    let template: string | undefined;
+    for (let i = 2; i < args.length; i++) {
+      if (args[i] === "--template" || args[i] === "-t") {
+        template = args[i + 1];
+        i++;
+      }
+    }
+    const result = initProjectResult(process.cwd(), projectName, { template });
     if (!result.ok) process.exit(result.exitCode);
     break;
   }
@@ -243,6 +316,224 @@ switch (command) {
   case "media": {
     const rest = args.slice(1);
     const sub = rest[0];
+
+    if (sub === "audio") {
+      rest.shift();
+      let source: string | undefined;
+      let preset: string | undefined;
+      let bitrate: string | undefined;
+      let startSec: number | undefined;
+      let durationSec: number | undefined;
+      let name: string | undefined;
+      let json = false;
+
+      const readNumber = (raw: string | undefined, label: string): number => {
+        const parsed = Number(raw);
+        if (raw === undefined || raw === "" || !Number.isFinite(parsed)) {
+          process.stderr.write(`Error: ${label} expects a number.\n`);
+          process.exit(2);
+        }
+        return parsed;
+      };
+
+      for (let i = 0; i < rest.length; i++) {
+        const arg = rest[i];
+        if (arg === "--json") {
+          json = true;
+        } else if (arg === "--preset" || arg.startsWith("--preset=")) {
+          const value = arg.includes("=") ? arg.slice("--preset=".length) : rest[++i];
+          if (value !== "mp3" && value !== "ogg" && value !== "m4a") {
+            process.stderr.write("Error: --preset expects mp3, ogg or m4a.\n");
+            process.exit(2);
+          }
+          preset = value;
+        } else if (arg === "--bitrate" || arg.startsWith("--bitrate=")) {
+          const value = arg.includes("=") ? arg.slice("--bitrate=".length) : rest[++i];
+          if (value === undefined || value === "" || !/^\d{2,3}k$/.test(value)) {
+            process.stderr.write("Error: --bitrate expects a rate like 128k.\n");
+            process.exit(2);
+          }
+          bitrate = value;
+        } else if (arg === "--start" || arg.startsWith("--start=")) {
+          startSec = readNumber(arg.includes("=") ? arg.slice("--start=".length) : rest[++i], "--start");
+        } else if (arg === "--duration" || arg.startsWith("--duration=")) {
+          durationSec = readNumber(arg.includes("=") ? arg.slice("--duration=".length) : rest[++i], "--duration");
+        } else if (arg === "--name" || arg.startsWith("--name=")) {
+          const value = arg.includes("=") ? arg.slice("--name=".length) : rest[++i];
+          if (value === undefined || value === "") {
+            process.stderr.write("Error: --name requires a value.\n");
+            process.exit(2);
+          }
+          name = value;
+        } else if (arg.startsWith("-")) {
+          process.stderr.write(`Error: Unknown option '${arg}' for 'nova media audio'.\n`);
+          process.exit(2);
+        } else if (source === undefined) {
+          source = arg;
+        } else {
+          process.stderr.write(`Error: Unexpected argument '${arg}' for 'nova media audio'.\n`);
+          process.exit(2);
+        }
+      }
+
+      mediaAudioProject(process.cwd(), {
+        source,
+        preset,
+        bitrate,
+        startSec,
+        durationSec,
+        name,
+        json,
+      })
+        .then((res) => {
+          if (res.configError !== undefined) {
+            process.stderr.write(
+              res.configError.endsWith("\n") ? res.configError : `${res.configError}\n`
+            );
+            process.exit(2);
+          }
+          process.stdout.write(res.output);
+          process.exit(res.exitCode);
+        })
+        .catch((err: unknown) => {
+          process.stderr.write(`Error: ${err instanceof Error ? err.message : String(err)}\n`);
+          process.exit(3);
+        });
+      break;
+    }
+
+    if (sub === "model") {
+      rest.shift();
+      let source: string | undefined;
+      let json = false;
+      for (let i = 0; i < rest.length; i++) {
+        const arg = rest[i];
+        if (arg === "--json") {
+          json = true;
+        } else if (arg.startsWith("-")) {
+          process.stderr.write(`Error: Unknown option '${arg}' for 'nova media model'.\n`);
+          process.exit(2);
+        } else if (source === undefined) {
+          source = arg;
+        } else {
+          process.stderr.write(`Error: Unexpected argument '${arg}' for 'nova media model'.\n`);
+          process.exit(2);
+        }
+      }
+      mediaModelProject(process.cwd(), { source, json })
+        .then((res) => {
+          if (res.configError !== undefined) {
+            process.stderr.write(
+              res.configError.endsWith("\n") ? res.configError : `${res.configError}\n`
+            );
+            process.exit(2);
+          }
+          process.stdout.write(res.output);
+          process.exit(res.exitCode);
+        })
+        .catch((err: unknown) => {
+          process.stderr.write(`Error: ${err instanceof Error ? err.message : String(err)}\n`);
+          process.exit(3);
+        });
+      break;
+    }
+
+    if (sub === "model-optimize") {
+      rest.shift();
+      let source: string | undefined;
+      let json = false;
+      let noDraco = false;
+      let textureCompress: string | undefined;
+      let toolCommand: string | undefined;
+      let toolArgs: string[] = [];
+      for (let i = 0; i < rest.length; i++) {
+        const value = (flag: string): string | undefined =>
+          rest[i].includes("=") ? rest[i].slice(flag.length + 2) : rest[++i];
+        const arg = rest[i];
+        if (arg === "--json") {
+          json = true;
+        } else if (arg === "--no-draco") {
+          noDraco = true;
+        } else if (arg === "--texture-compress" || arg.startsWith("--texture-compress=")) {
+          textureCompress = value("texture-compress");
+        } else if (arg === "--tool" || arg.startsWith("--tool=")) {
+          toolCommand = value("tool");
+        } else if (arg === "--tool-arg" || arg.startsWith("--tool-arg=")) {
+          const v = value("tool-arg");
+          if (v !== undefined && v !== "") toolArgs.push(v);
+        } else if (arg.startsWith("-")) {
+          process.stderr.write(`Error: Unknown option '${arg}' for 'nova media model-optimize'.\n`);
+          process.exit(2);
+        } else if (source === undefined) {
+          source = arg;
+        } else {
+          process.stderr.write(`Error: Unexpected argument '${arg}' for 'nova media model-optimize'.\n`);
+          process.exit(2);
+        }
+      }
+      mediaModelOptimizeProject(process.cwd(), {
+        source,
+        json,
+        noDraco,
+        textureCompress,
+        toolCommand,
+        toolArgs,
+      })
+        .then((res) => {
+          if (res.configError !== undefined) {
+            process.stderr.write(
+              res.configError.endsWith("\n") ? res.configError : `${res.configError}\n`
+            );
+            process.exit(2);
+          }
+          process.stdout.write(res.output);
+          process.exit(res.exitCode);
+        })
+        .catch((err: unknown) => {
+          process.stderr.write(`Error: ${err instanceof Error ? err.message : String(err)}\n`);
+          process.exit(3);
+        });
+      break;
+    }
+
+    if (sub === "cutout") {
+      rest.shift();
+      let source: string | undefined;
+      let json = false;
+      let adapter: string | undefined;
+      for (let i = 0; i < rest.length; i++) {
+        const arg = rest[i];
+        if (arg === "--json") {
+          json = true;
+        } else if (arg === "--adapter" || arg.startsWith("--adapter=")) {
+          adapter = arg.includes("=") ? arg.slice("--adapter=".length) : rest[++i];
+        } else if (arg.startsWith("-")) {
+          process.stderr.write(`Error: Unknown option '${arg}' for 'nova media cutout'.\n`);
+          process.exit(2);
+        } else if (source === undefined) {
+          source = arg;
+        } else {
+          process.stderr.write(`Error: Unexpected argument '${arg}' for 'nova media cutout'.\n`);
+          process.exit(2);
+        }
+      }
+      mediaCutoutProject(process.cwd(), { source, adapter, json })
+        .then((res) => {
+          if (res.configError !== undefined) {
+            process.stderr.write(
+              res.configError.endsWith("\n") ? res.configError : `${res.configError}\n`
+            );
+            process.exit(2);
+          }
+          process.stdout.write(res.output);
+          process.exit(res.exitCode);
+        })
+        .catch((err: unknown) => {
+          process.stderr.write(`Error: ${err instanceof Error ? err.message : String(err)}\n`);
+          process.exit(3);
+        });
+      break;
+    }
 
     if (sub === "hls" || sub === "dash") {
       rest.shift();
@@ -424,10 +715,10 @@ switch (command) {
       break;
     }
 
-    if (sub !== "ladder") {
-      process.stderr.write(
-        `Error: Unknown 'nova media' subcommand '${sub ?? ""}'. Use ladder, hls, dash or sprite.\n`
-      );
+      if (sub !== "ladder") {
+        process.stderr.write(
+          `Error: Unknown 'nova media' subcommand '${sub ?? ""}'. Use ladder, audio, model, model-optimize, cutout, hls, dash or sprite.\n`
+        );
       process.exit(2);
     }
     rest.shift();
@@ -630,6 +921,7 @@ switch (command) {
     let production = false;
     let minify = false;
     let optimizeAssets = false;
+    let split = false;
     let json = false;
 
     for (let i = 1; i < args.length; i++) {
@@ -654,6 +946,8 @@ switch (command) {
         minify = true;
       } else if (arg === "--optimize-assets") {
         optimizeAssets = true;
+      } else if (arg === "--split") {
+        split = true;
       } else if (arg === "--json") {
         json = true;
       } else {
@@ -668,6 +962,7 @@ switch (command) {
       production,
       minify,
       optimizeAssets,
+      split,
       json,
     })
       .then((result) => {
@@ -692,6 +987,7 @@ switch (command) {
     let spec: string | undefined;
     let dev = false;
     let json = false;
+    let scaffold: string | undefined;
 
     for (let i = 1; i < args.length; i++) {
       const arg = args[i];
@@ -699,6 +995,10 @@ switch (command) {
         dev = true;
       } else if (arg === "--json") {
         json = true;
+      } else if (arg === "--scaffold") {
+        scaffold = "viewer";
+      } else if (arg.startsWith("--scaffold=")) {
+        scaffold = arg.slice("--scaffold=".length);
       } else if (arg.startsWith("-")) {
         process.stderr.write(`Error: Unknown option '${arg}' for 'nova add'.\n`);
         process.exit(2);
@@ -724,7 +1024,7 @@ switch (command) {
       process.exit(2);
     }
 
-    const result = addPackageResult(process.cwd(), { name, spec, dev, json });
+    const result = addPackageResult(process.cwd(), { name, spec, dev, json, scaffold });
     if (result.configError !== undefined) {
       process.stderr.write(
         result.configError.endsWith("\n") ? result.configError : `${result.configError}\n`
@@ -836,10 +1136,11 @@ switch (command) {
   case "build": {
     const minify = args.includes("--minify");
     const optimizeAssets = args.includes("--optimize-assets");
-    if (minify || optimizeAssets) {
+    const split = args.includes("--split");
+    if (minify || optimizeAssets || split) {
       // The image ladder is generated in the image worker, so an optimized
       // build is asynchronous.
-      buildProjectResultAsync(process.cwd(), "dist", { minify, optimizeAssets })
+      buildProjectResultAsync(process.cwd(), "dist", { minify, optimizeAssets, split })
         .then((result) => {
           if (!result.ok) process.exit(result.exitCode);
         })
@@ -848,7 +1149,7 @@ switch (command) {
           process.exit(3);
         });
     } else {
-      const result = buildProjectResult(process.cwd());
+      const result = buildProjectResult(process.cwd(), "dist", {});
       if (!result.ok) process.exit(result.exitCode);
     }
     break;
@@ -856,9 +1157,10 @@ switch (command) {
   case "export": {
     const minify = args.includes("--minify");
     const optimizeAssets = args.includes("--optimize-assets");
+    const split = args.includes("--split");
     // The async export is used so `--optimize-assets` can generate the
     // responsive image ladder (the image engine runs in a worker).
-    exportProjectResultAsync(process.cwd(), "dist", { minify, optimizeAssets })
+    exportProjectResultAsync(process.cwd(), "dist", { minify, optimizeAssets, split })
       .then((result) => {
         if (!result.ok) process.exit(result.exitCode);
       })
@@ -868,9 +1170,104 @@ switch (command) {
       });
     break;
   }
+  case "preview": {
+    // `nova preview` turns a branch into a URL (F-63): the branch is exported
+    // into .nova/previews/<branch> and served statically with the same
+    // security headers as the dev preview. Nothing watched, nothing compiled
+    // at request time - what was exported is what is shown.
+    let branchArg: string | undefined;
+    let portArg: number | undefined;
+    let envArg: string | undefined;
+    const keep = args.includes("--keep");
+    const wantList = args.includes("--list");
+    for (let i = 1; i < args.length; i++) {
+      const arg = args[i];
+      if (arg === "--branch" || arg.startsWith("--branch=")) {
+        branchArg = arg.includes("=") ? arg.slice("--branch=".length) : args[++i];
+      } else if (arg === "--port" || arg.startsWith("--port=")) {
+        const raw = arg.includes("=") ? arg.slice("--port=".length) : args[++i];
+        const parsed = Number(raw);
+        if (!Number.isInteger(parsed) || parsed < 0 || parsed > 65535) {
+          process.stderr.write(`Error: Invalid port '${raw}'. Expected an integer between 0 and 65535.\n`);
+          process.exit(2);
+        }
+        portArg = parsed;
+      } else if (arg === "--env" || arg.startsWith("--env=")) {
+        envArg = arg.includes("=") ? arg.slice("--env=".length) : args[++i];
+      }
+    }
+
+    if (wantList) {
+      const previews = listBranchPreviews(process.cwd());
+      process.stdout.write(`${JSON.stringify({ previews }, null, 2)}\n`);
+      break;
+    }
+
+    const gitInfo = loadGitBranch(process.cwd());
+    const branch = branchArg && branchArg.trim() !== "" ? branchArg.trim() : gitInfo.branch;
+    const slug = slugifyBranch(branch);
+    const relativeDir = branchPreviewDir(branch);
+    const outDir = path.join(process.cwd(), relativeDir);
+    const hasExport = fs.existsSync(path.join(outDir, "index.html"));
+    const skipExport = keep && hasExport;
+
+    (async () => {
+      if (!skipExport) {
+        const result = await exportProjectResultAsync(
+          process.cwd(),
+          relativeDir.replace(/\\/g, "/"),
+          { minify: false, optimizeAssets: false }
+        );
+        if (!result.ok) process.exit(result.exitCode);
+      }
+
+      // F-64: the environment's flag variables are baked into the preview too,
+      // so a branch preview behaves like the deployed environment it mirrors.
+      if (envArg) {
+        const config = loadDeployConfig(process.cwd());
+        const environment = config.environments[envArg];
+        if (!environment) {
+          process.stderr.write(`Error: Unknown environment '${envArg}' in nova.deploy.toml.\n`);
+          process.exit(2);
+        }
+        for (const problem of config.problems) process.stderr.write(`[WARN] ${problem}\n`);
+        if (fs.existsSync(path.join(outDir, "index.html"))) {
+          applyEnvironmentConfig(outDir, { ...environment, name: envArg });
+        }
+      }
+      writePreviewMetadata(outDir, {
+        branch,
+        exportedAt: new Date().toISOString(),
+        commit: gitInfo.commit,
+      });
+
+      const server = new StaticPreviewServer();
+      try {
+        const port = await server.start(outDir, portArg ?? 0);
+        process.stdout.write(
+          `\n  Preview: http://127.0.0.1:${port}/ (branch ${branch}, slug ${slug}${skipExport ? ", reusing the existing export" : ""})\n\n`
+        );
+      } catch (err) {
+        process.stderr.write(`Error: ${err instanceof Error ? err.message : String(err)}\n`);
+        process.exit(3);
+      }
+
+      const shutdown = () => {
+        server.close().then(() => process.exit(0));
+      };
+      process.on("SIGINT", shutdown);
+      process.on("SIGTERM", shutdown);
+      // The process stays alive for the static server.
+      setInterval(() => {}, 1 << 30);
+    })().catch((err: unknown) => {
+      process.stderr.write(`Error: ${err instanceof Error ? err.message : String(err)}\n`);
+      process.exit(3);
+    });
+    break;
+  }
   case "dev": {
     let port = 3000;
-    if (args[1] !== undefined) {
+    if (args[1] !== undefined && !args[1].startsWith("--")) {
       const parsed = Number(args[1]);
       if (!Number.isInteger(parsed) || parsed < 0 || parsed > 65535) {
         console.error(`Error: Invalid port '${args[1]}'. Expected an integer between 0 and 65535.`);
@@ -878,7 +1275,33 @@ switch (command) {
       }
       port = parsed;
     }
-    devProject(process.cwd(), port).catch((err: unknown) => {
+    // F-64: `nova dev --env staging` serves the pages with the deploy
+    // environment's variables injected, so feature flags behave like they
+    // would after a deploy.
+    let environmentName: string | undefined;
+    let replay = false;
+    for (let i = 1; i < args.length; i++) {
+      const arg = args[i];
+      if (arg === "--env") {
+        environmentName = args[++i];
+      } else if (arg.startsWith("--env=")) {
+        environmentName = arg.slice("--env=".length);
+      } else if (arg === "--replay") {
+        replay = true;
+      }
+    }
+    let envOptions: { environment?: string; vars?: Record<string, string>; replay?: boolean } = {};
+    if (environmentName) {
+      const config = loadDeployConfig(process.cwd());
+      const environment = config.environments[environmentName];
+      if (!environment) {
+        console.error(`Error: Unknown environment '${environmentName}' in nova.deploy.toml.`);
+        process.exit(2);
+      }
+      envOptions = { environment: environmentName, vars: { ...(environment.vars ?? {}) } };
+    }
+    if (replay) envOptions.replay = true;
+    devProject(process.cwd(), port, envOptions).catch((err: unknown) => {
       // A missing/malformed project is a configuration error (2); anything
       // else is an internal failure (3).
       const message = err instanceof Error ? err.message : String(err);
@@ -896,6 +1319,57 @@ switch (command) {
       process.stderr.write(result.output.endsWith("\n") ? result.output : `${result.output}\n`);
     }
     process.exit(result.exitCode);
+    break;
+  }
+  case "contract": {
+    const sub = args[1];
+    if (sub === "generate") {
+      let out: string | undefined;
+      let dryRun = false;
+      for (let i = 2; i < args.length; i++) {
+        const arg = args[i];
+        if (arg === "--out" || arg.startsWith("--out=")) {
+          const value: string | undefined = arg.includes("=") ? arg.slice("--out=".length) : args[++i];
+          if (value === undefined || value === "") {
+            process.stderr.write("Error: --out requires a file path.\n");
+            process.exit(2);
+          }
+          out = value;
+        } else if (arg === "--dry-run") {
+          dryRun = true;
+        } else {
+          process.stderr.write(`Error: Unknown option '${arg}' for 'nova contract generate'.\n`);
+          process.exit(2);
+        }
+      }
+      const result = contractGenerateResult(process.cwd(), args[2]?.startsWith("--") ? undefined : args[2], {
+        ...(out !== undefined ? { out } : {}),
+        dryRun,
+      });
+      if (result.configError !== undefined) {
+        process.stderr.write(
+          result.configError.endsWith("\n") ? result.configError : `${result.configError}\n`
+        );
+        process.exit(result.exitCode);
+      }
+      process.stdout.write(result.output);
+      process.exit(result.exitCode);
+    }
+    if (sub === "check") {
+      const result = contractCheckResult(process.cwd());
+      if (result.configError !== undefined) {
+        process.stderr.write(
+          result.configError.endsWith("\n") ? result.configError : `${result.configError}\n`
+        );
+        process.exit(result.exitCode);
+      }
+      process.stdout.write(result.output);
+      process.exit(result.exitCode);
+    }
+    process.stderr.write(
+      "Error: 'nova contract' needs a subcommand: generate or check. Run 'nova --help' for usage.\n"
+    );
+    process.exit(2);
     break;
   }
   case "diagnostics":
@@ -1089,6 +1563,74 @@ switch (command) {
       }
     }
     runLspServer();
+    break;
+  }
+  case "mcp": {
+    let projectDir: string | undefined;
+    for (let i = 1; i < args.length; i++) {
+      const arg = args[i];
+      if (arg === "--stdio") continue;
+      if (arg === "--project") {
+        const value = args[i + 1];
+        if (value === undefined) {
+          process.stderr.write("Error: '--project' needs a directory.\n");
+          process.exit(2);
+        }
+        projectDir = value;
+        i++;
+        continue;
+      }
+      process.stderr.write(`Error: Unknown option '${arg}' for 'nova mcp'.\n`);
+      process.exit(2);
+    }
+    runMcpServer(process.stdin, process.stdout, projectDir !== undefined ? { projectDir } : {});
+    break;
+  }
+  case "lint": {
+    let maxWarnings: number | undefined;
+    let fix = false;
+    let apply = false;
+    let code: string | undefined;
+    for (let i = 1; i < args.length; i++) {
+      const arg = args[i];
+      if (arg === "--max-warnings" || arg.startsWith("--max-warnings=")) {
+        const raw: string = arg.includes("=") ? arg.slice("--max-warnings=".length) : args[++i] ?? "";
+        const parsed = Number(raw);
+        if (raw === "" || !Number.isInteger(parsed) || parsed < 0) {
+          process.stderr.write(`Error: Invalid --max-warnings '${raw}'. Expected a non-negative integer.\n`);
+          process.exit(2);
+        }
+        maxWarnings = parsed;
+      } else if (arg === "--fix") {
+        fix = true;
+      } else if (arg === "--apply") {
+        apply = true;
+      } else if (arg === "--code" || arg.startsWith("--code=")) {
+        code = arg.includes("=") ? arg.slice("--code=".length) : args[++i] ?? "";
+      } else {
+        process.stderr.write(`Error: Unknown option '${arg}' for 'nova lint'.\n`);
+        process.exit(2);
+      }
+    }
+    const result = lintProjectFiles(process.cwd(), { maxWarnings, fix, apply, code });
+    process.stdout.write(`${result.output}\n`);
+    process.exit(result.exitCode);
+    break;
+  }
+  case "fmt": {
+    let check = false;
+    for (let i = 1; i < args.length; i++) {
+      const arg = args[i];
+      if (arg === "--check") {
+        check = true;
+      } else {
+        process.stderr.write(`Error: Unknown option '${arg}' for 'nova fmt'.\n`);
+        process.exit(2);
+      }
+    }
+    const result = formatProjectFiles(process.cwd(), { check });
+    process.stdout.write(`${formatResultOutput(result, check)}\n`);
+    process.exit(result.exitCode);
     break;
   }
   case "version":

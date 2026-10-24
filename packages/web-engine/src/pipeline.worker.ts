@@ -33,6 +33,8 @@ export interface PipelineProjection {
   componentNames: string[];
   components: Record<string, ElementNode>;
   entryState?: Record<string, string | number | boolean>;
+  /** The route fragments of a split build (F-07). */
+  routeFragments?: Record<string, string>;
 }
 
 export interface PipelineWorkerRequest {
@@ -74,6 +76,7 @@ async function handle(request: PipelineWorkerRequest): Promise<PipelineProjectio
     componentNames,
     components,
     entryState: result.entryState,
+    routeFragments: result.routeFragments ?? undefined,
   };
 }
 

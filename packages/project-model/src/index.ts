@@ -8,6 +8,7 @@
 import { CancellationToken } from "@nova/core";
 import { Diagnostic, DiagnosticCodes } from "@nova/diagnostics";
 import type { MotionDocument } from "@nova/motion";
+import { resolveNovaThemePreset } from "./theme-presets.js";
 
 export interface NovaThemeAnimationConfig {
   enabled?: boolean;
@@ -35,11 +36,38 @@ export interface NovaThemeTokens {
   secondaryColor?: string;
   accentColor?: string;
   backgroundColor?: string;
+  surfaceColor?: string;
   textColor?: string;
+  borderColor?: string;
+  mutedColor?: string;
+  /** The text/icon colour on a primary-coloured surface. */
+  onPrimaryColor?: string;
   borderRadius?: string;
   /** The page's gradient. */
   gradient?: NovaGradientToken;
   animation?: NovaThemeAnimationConfig;
+}
+
+/**
+ * An external library injected into every page: a `<script>` the compiler
+ * emits before the page's own runtime. The source is either an https URL
+ * (a CDN library) or a root-relative project path. This is how a Nova page
+ * uses the frontend ecosystem - Chart.js, Stripe.js, a maps widget - without
+ * Nova bundling it.
+ */
+export interface NovaScriptSpec {
+  /** An https URL or a root-relative project path (`/libs/chart.umd.js`). */
+  src: string;
+  /** Where the tag is emitted. Defaults to "head". */
+  placement?: "head" | "body";
+  /** Emit the `async` attribute. */
+  async?: boolean;
+  /** Emit the `defer` attribute (meaningless with `async`). */
+  defer?: boolean;
+  /** Optional Subresource Integrity hash for a CDN file. */
+  integrity?: string;
+  /** Optional crossorigin attribute (`anonymous` or `use-credentials`). */
+  crossorigin?: string;
 }
 
 /**
@@ -60,6 +88,20 @@ export interface NovaFontSpec {
   display?: "auto" | "block" | "swap" | "fallback" | "optional";
 }
 
+/**
+ * A shared store: state that outlives any one component and that every
+ * component in the app can read and write.
+ */
+export interface NovaStoreSpec {
+  /** The initial value. */
+  value?: string | number | boolean;
+  /**
+   * A data source. A store that loads keeps the same shape a data source
+   * has: { loading, data, error }.
+   */
+  load?: string;
+}
+
 export interface NovaProjectManifest {
   name: string;
   version: string;
@@ -75,18 +117,63 @@ export interface NovaProjectManifest {
   /** Project-level motion document (animation definitions consumed by the renderer). */
   motion?: MotionDocument;
   /**
+   * The shared stores. They live in the manifest because they have to
+   * outlive any component: a route is a component, and a cart cannot die
+   * with the page it is shown on.
+   */
+  stores?: Record<string, NovaStoreSpec>;
+  /**
    * The packages the project depends on, installed with `nova add`.
    * The key is the package name, the value the version spec that was asked for.
    */
   packages?: Record<string, string>;
+  /**
+   * The API contract: the file that says what each endpoint returns.
+   * It is generated from the backend's OpenAPI document with
+   * `nova contract generate`, and the runtime checks every answer against it.
+   * The path is relative to the project root.
+   */
+  contract?: string;
+  /**
+   * The real-time streams: SSE endpoints whose events invalidate the
+   * queries they name, so the page refreshes itself.
+   */
+  realtime?: {
+    streams?: Array<{
+      /** The SSE endpoint. */
+      url: string;
+      /** The queries an event invalidates when the event does not name them. */
+      invalidates?: string[];
+    }>;
+  };
   settings?: {
     theme?: string;
+    /** A fixed theme preset: `midnight`, `ocean`, `forest`, `sunset` or `mono`. */
+    themePreset?: string;
     themeTokens?: NovaThemeTokens;
     /**
      * The self-hosted fonts. The first one is the page's font; the rest are
      * available to the CSS.
      */
     fonts?: NovaFontSpec[];
+    /**
+     * External libraries injected into every page (F-81): one `<script>` per
+     * entry, before the page's own runtime. The origins a CDN script loads
+     * from must also be declared in `settings.csp.scriptSrc`.
+     */
+    scripts?: NovaScriptSpec[];
+    /**
+     * F-67 v1: session replay. Enabled pages record a consented, PII-safe
+     * interaction stream (clicks with a CSS path, masked input, navigations,
+     * state notices, frontend errors) to the observability API. The runtime
+     * never records before the visitor granted consent.
+     */
+    replay?: {
+      /** Replay recording is off unless this is explicitly true. */
+      enabled?: boolean;
+      /** The events the client is allowed to buffer before it uploads. */
+      maxEvents?: number;
+    };
     targetBrowsers?: string[];
     mediaOptimization?: boolean;
     /**
@@ -106,6 +193,8 @@ export interface NovaProjectManifest {
       mediaSrc?: string[];
       /** The origins the page may load fonts from (`font-src`). */
       fontSrc?: string[];
+      /** The hosts the page may load scripts from (`script-src`): the CDN origins of the external libraries. */
+      scriptSrc?: string[];
     };
   };
 }
@@ -318,7 +407,7 @@ export function validateProjectManifest(
           });
         } else {
           const csp = s.csp as Record<string, unknown>;
-          for (const key of ["connectSrc", "imgSrc", "mediaSrc", "fontSrc"]) {
+          for (const key of ["connectSrc", "imgSrc", "mediaSrc", "fontSrc", "scriptSrc"]) {
             const list = csp[key];
             if (list === undefined) continue;
             if (
@@ -480,8 +569,152 @@ export function validateProjectManifest(
         }
       }
 
+      // The external library scripts (F-81). A src is either an https URL
+      // (a CDN) or a root-relative project path; anything else - relative
+      // paths that do not start at the root, other schemes, quotes or
+      // whitespace that could break the attribute - is rejected.
+      if (s.scripts !== undefined) {
+        if (!Array.isArray(s.scripts)) {
+          diagnostics.push({
+            id: "diag-manifest-scripts",
+            code: DiagnosticCodes.PROJ_INVALID_CONFIG,
+            severity: "error",
+            impact: "blocking",
+            recovery: "needs-user-action",
+            origin: "nova-project-model",
+            title: "Invalid scripts",
+            message: "Setting 'scripts' must be an array of script declarations ({ src, placement?, async?, defer? }).",
+            fingerprint: `fp:${DiagnosticCodes.PROJ_INVALID_CONFIG}:${manifestUri}:settings:scripts`,
+            projectRevision,
+            primary: { uri: manifestUri, start: 0, end: 0 },
+          });
+        } else {
+          s.scripts.forEach((script: any, index: number) => {
+            const invalid = (message: string) => {
+              diagnostics.push({
+                id: `diag-manifest-script-${index}`,
+                code: DiagnosticCodes.PROJ_INVALID_CONFIG,
+                severity: "error",
+                impact: "blocking",
+                recovery: "needs-user-action",
+                origin: "nova-project-model",
+                title: "Invalid script",
+                message,
+                fingerprint: `fp:${DiagnosticCodes.PROJ_INVALID_CONFIG}:${manifestUri}:settings:scripts:${index}`,
+                projectRevision,
+                primary: { uri: manifestUri, start: 0, end: 0 },
+              });
+            };
+            if (!script || typeof script !== "object" || Array.isArray(script)) {
+              invalid(`Script ${index} must be an object with a 'src'.`);
+              return;
+            }
+            const src = typeof script.src === "string" ? script.src.trim() : "";
+            if (!src) {
+              invalid(`Script ${index} needs a 'src'.`);
+              return;
+            }
+            const isHttps = /^https:\/\/[^\s"'<>]+$/.test(src);
+            const isProjectPath = /^\/[A-Za-z0-9._\/-]+$/.test(src);
+            if (!isHttps && !isProjectPath) {
+              invalid(
+                `Script ${index} src must be an https URL or a root-relative path ('/libs/app.js'); got '${src}'.`
+              );
+              return;
+            }
+            if (
+              script.placement !== undefined &&
+              script.placement !== "head" &&
+              script.placement !== "body"
+            ) {
+              invalid(`Script ${index} placement must be 'head' or 'body'.`);
+            }
+            if (script.integrity !== undefined && !/^sha(256|384|512)-[A-Za-z0-9+/=]+$/.test(String(script.integrity))) {
+              invalid(`Script ${index} integrity must be a valid SRI hash (sha256-, sha384- or sha512-prefixed).`);
+            }
+            if (
+              script.crossorigin !== undefined &&
+              script.crossorigin !== "anonymous" &&
+              script.crossorigin !== "use-credentials"
+            ) {
+              invalid(`Script ${index} crossorigin must be 'anonymous' or 'use-credentials'.`);
+            }
+          });
+        }
+      }
+
+      // F-67 v1: the replay config has to be sane, or the partial preview and
+      // the deployed page would disagree on what was recorded.
+      if (s.replay !== undefined) {
+        const invalidReplay = (message: string, id: string): void => {
+          diagnostics.push({
+            id,
+            code: DiagnosticCodes.PROJ_INVALID_CONFIG,
+            severity: "error",
+            impact: "blocking",
+            recovery: "needs-user-action",
+            origin: "nova-project-model",
+            title: "Invalid replay configuration",
+            message,
+            fingerprint: `fp:${DiagnosticCodes.PROJ_INVALID_CONFIG}:${manifestUri}:settings:replay:${id}`,
+            projectRevision,
+            primary: { uri: manifestUri, start: 0, end: 0 },
+          });
+        };
+        if (typeof s.replay !== "object" || Array.isArray(s.replay)) {
+          invalidReplay("Setting 'replay' must be an object ({ enabled, maxEvents }).", "shape");
+        } else {
+          const r = s.replay as { enabled?: unknown; maxEvents?: unknown };
+          if (r.enabled !== undefined && typeof r.enabled !== "boolean") {
+            invalidReplay("Setting 'replay.enabled' must be a boolean.", "enabled");
+          }
+          if (
+            r.maxEvents !== undefined &&
+            (typeof r.maxEvents !== "number" || !Number.isFinite(r.maxEvents) || r.maxEvents < 1 || r.maxEvents > 400)
+          ) {
+            invalidReplay("Setting 'replay.maxEvents' must be a number between 1 and 400.", "max-events");
+          }
+        }
+      }
+
+      // The fixed theme presets. An unknown name is advisory: the compiler
+      // falls back to the default palette, and a future preset stays forward
+      // compatible.
+      if (s.themePreset !== undefined) {
+        const presetName = typeof s.themePreset === "string" ? s.themePreset.trim() : "";
+        if (!presetName) {
+          diagnostics.push({
+            id: "diag-manifest-theme-preset",
+            code: DiagnosticCodes.PROJ_INVALID_CONFIG,
+            severity: "error",
+            impact: "blocking",
+            recovery: "needs-user-action",
+            origin: "nova-project-model",
+            title: "Invalid theme preset",
+            message: "Setting 'themePreset' must be a non-empty preset name.",
+            fingerprint: `fp:${DiagnosticCodes.PROJ_INVALID_CONFIG}:${manifestUri}:settings:themePreset`,
+            projectRevision,
+            primary: { uri: manifestUri, start: 0, end: 0 },
+          });
+        } else if (!resolveNovaThemePreset(presetName)) {
+          diagnostics.push({
+            id: "diag-manifest-theme-preset-unknown",
+            code: DiagnosticCodes.PROJ_INVALID_CONFIG,
+            severity: "warning",
+            impact: "advisory",
+            recovery: "continue",
+            origin: "nova-project-model",
+            title: "Unknown theme preset",
+            message: `Unknown theme preset '${presetName}'; the default theme is used.`,
+            fingerprint: `fp:${DiagnosticCodes.PROJ_INVALID_CONFIG}:${manifestUri}:settings:themePreset:${presetName}`,
+            projectRevision,
+            primary: { uri: manifestUri, start: 0, end: 0 },
+          });
+        }
+      }
+
       // Warn on unknown fields inside settings
-      const knownSettings = new Set(["theme", "themeTokens", "targetBrowsers", "mediaOptimization", "fonts"]);
+      const knownSettings = new Set(["theme", "themePreset", "themeTokens", "targetBrowsers", "mediaOptimization", "fonts", "replay"]);
       for (const k of Object.keys(s)) {
         if (!knownSettings.has(k)) {
           diagnostics.push({
@@ -494,6 +727,97 @@ export function validateProjectManifest(
             title: "Unknown setting field",
             message: `Unrecognized field '${k}' in manifest settings.`,
             fingerprint: `fp:${DiagnosticCodes.PROJ_INVALID_CONFIG}:${manifestUri}:settings:unknown:${k}`,
+            projectRevision,
+            primary: { uri: manifestUri, start: 0, end: 0 },
+          });
+        }
+      }
+    }
+  }
+
+  // 5b. Stores validation (optional)
+  if (obj.stores !== undefined) {
+    if (typeof obj.stores !== "object" || obj.stores === null || Array.isArray(obj.stores)) {
+      diagnostics.push({
+        id: "diag-manifest-stores",
+        code: DiagnosticCodes.PROJ_INVALID_CONFIG,
+        severity: "error",
+        impact: "blocking",
+        recovery: "needs-user-action",
+        origin: "nova-project-model",
+        title: "Invalid stores",
+        message: "Manifest 'stores' must be an object mapping a name to a store declaration.",
+        fingerprint: `fp:${DiagnosticCodes.PROJ_INVALID_CONFIG}:${manifestUri}:stores`,
+        projectRevision,
+        primary: { uri: manifestUri, start: 0, end: 0 },
+      });
+    } else {
+      for (const [name, store] of Object.entries(obj.stores as Record<string, any>)) {
+        // The name is a variable in the templates, so it has to be a plain
+        // identifier: anything else could not be read as {name}.
+        if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name) || ["__proto__", "constructor", "prototype"].includes(name)) {
+          diagnostics.push({
+            id: `diag-manifest-store-${name}`,
+            code: DiagnosticCodes.PROJ_INVALID_CONFIG,
+            severity: "error",
+            impact: "blocking",
+            recovery: "needs-user-action",
+            origin: "nova-project-model",
+            title: "Invalid store name",
+            message: `The store '${name}' must be a plain identifier, so a template can read it as {${name}}.`,
+            fingerprint: `fp:${DiagnosticCodes.PROJ_INVALID_CONFIG}:${manifestUri}:stores:${name}`,
+            projectRevision,
+            primary: { uri: manifestUri, start: 0, end: 0 },
+          });
+          continue;
+        }
+        if (!store || typeof store !== "object" || Array.isArray(store)) {
+          diagnostics.push({
+            id: `diag-manifest-store-${name}`,
+            code: DiagnosticCodes.PROJ_INVALID_CONFIG,
+            severity: "error",
+            impact: "blocking",
+            recovery: "needs-user-action",
+            origin: "nova-project-model",
+            title: "Invalid store",
+            message: `The store '${name}' must be an object with a 'value' and/or a 'load'.`,
+            fingerprint: `fp:${DiagnosticCodes.PROJ_INVALID_CONFIG}:${manifestUri}:stores:${name}`,
+            projectRevision,
+            primary: { uri: manifestUri, start: 0, end: 0 },
+          });
+          continue;
+        }
+        if (store.load !== undefined && (typeof store.load !== "string" || store.load.trim() === "")) {
+          diagnostics.push({
+            id: `diag-manifest-store-${name}`,
+            code: DiagnosticCodes.PROJ_INVALID_CONFIG,
+            severity: "error",
+            impact: "blocking",
+            recovery: "needs-user-action",
+            origin: "nova-project-model",
+            title: "Invalid store source",
+            message: `The store '${name}' must load from a URL.`,
+            fingerprint: `fp:${DiagnosticCodes.PROJ_INVALID_CONFIG}:${manifestUri}:stores:${name}`,
+            projectRevision,
+            primary: { uri: manifestUri, start: 0, end: 0 },
+          });
+        }
+        if (
+          store.value !== undefined &&
+          typeof store.value !== "string" &&
+          typeof store.value !== "number" &&
+          typeof store.value !== "boolean"
+        ) {
+          diagnostics.push({
+            id: `diag-manifest-store-${name}`,
+            code: DiagnosticCodes.PROJ_INVALID_CONFIG,
+            severity: "error",
+            impact: "blocking",
+            recovery: "needs-user-action",
+            origin: "nova-project-model",
+            title: "Invalid store value",
+            message: `The store '${name}' must hold a string, a number or a boolean.`,
+            fingerprint: `fp:${DiagnosticCodes.PROJ_INVALID_CONFIG}:${manifestUri}:stores:${name}:value`,
             projectRevision,
             primary: { uri: manifestUri, start: 0, end: 0 },
           });
@@ -606,6 +930,111 @@ export function validateProjectManifest(
     }
   }
 
+  // 6.6 The API contract (the file that says what each endpoint returns).
+  if (obj.contract !== undefined) {
+    if (typeof obj.contract !== "string" || obj.contract.trim().length === 0) {
+      diagnostics.push({
+        id: "diag-manifest-contract",
+        code: DiagnosticCodes.PROJ_INVALID_CONFIG,
+        severity: "error",
+        impact: "blocking",
+        recovery: "needs-user-action",
+        origin: "nova-project-model",
+        title: "Invalid contract path",
+        message: `Manifest 'contract' must be a path to the contract file (e.g. 'nova.contract.json').`,
+        fingerprint: `fp:${DiagnosticCodes.PROJ_INVALID_CONFIG}:${manifestUri}:contract`,
+        projectRevision,
+        primary: { uri: manifestUri, start: 0, end: 0 },
+      });
+    } else if (obj.contract.includes("..") || obj.contract.startsWith("/") || /^[A-Za-z]:/.test(obj.contract)) {
+      diagnostics.push({
+        id: "diag-manifest-contract-escape",
+        code: DiagnosticCodes.PROJ_INVALID_CONFIG,
+        severity: "error",
+        impact: "blocking",
+        recovery: "needs-user-action",
+        origin: "nova-project-model",
+        title: "Invalid contract path",
+        message: `The contract path '${obj.contract}' must stay inside the project.`,
+        fingerprint: `fp:${DiagnosticCodes.PROJ_INVALID_CONFIG}:${manifestUri}:contract:escape`,
+        projectRevision,
+        primary: { uri: manifestUri, start: 0, end: 0 },
+      });
+    }
+  }
+
+  // 6.7 The real-time streams (SSE endpoints whose events invalidate queries).
+  if (obj.realtime !== undefined) {
+    const realtime = obj.realtime as Record<string, unknown>;
+    if (typeof realtime !== "object" || realtime === null || Array.isArray(realtime)) {
+      diagnostics.push({
+        id: "diag-manifest-realtime",
+        code: DiagnosticCodes.PROJ_INVALID_CONFIG,
+        severity: "error",
+        impact: "blocking",
+        recovery: "needs-user-action",
+        origin: "nova-project-model",
+        title: "Invalid realtime block",
+        message: `Manifest 'realtime' must be an object with a 'streams' list.`,
+        fingerprint: `fp:${DiagnosticCodes.PROJ_INVALID_CONFIG}:${manifestUri}:realtime`,
+        projectRevision,
+        primary: { uri: manifestUri, start: 0, end: 0 },
+      });
+    } else if (realtime.streams !== undefined) {
+      if (!Array.isArray(realtime.streams)) {
+        diagnostics.push({
+          id: "diag-manifest-realtime-streams",
+          code: DiagnosticCodes.PROJ_INVALID_CONFIG,
+          severity: "error",
+          impact: "blocking",
+          recovery: "needs-user-action",
+          origin: "nova-project-model",
+          title: "Invalid realtime streams",
+          message: `Manifest 'realtime.streams' must be a list of streams.`,
+          fingerprint: `fp:${DiagnosticCodes.PROJ_INVALID_CONFIG}:${manifestUri}:realtime:streams`,
+          projectRevision,
+          primary: { uri: manifestUri, start: 0, end: 0 },
+        });
+      } else {
+        for (const [index, stream] of realtime.streams.entries()) {
+          const spec = stream as Record<string, unknown>;
+          const url = typeof spec?.url === "string" ? spec.url : "";
+          if (url === "") {
+            diagnostics.push({
+              id: `diag-manifest-realtime-stream-${index}`,
+              code: DiagnosticCodes.PROJ_INVALID_CONFIG,
+              severity: "error",
+              impact: "blocking",
+              recovery: "needs-user-action",
+              origin: "nova-project-model",
+              title: "Invalid realtime stream",
+              message: `Every stream needs a 'url'.`,
+              fingerprint: `fp:${DiagnosticCodes.PROJ_INVALID_CONFIG}:${manifestUri}:realtime:stream:${index}`,
+              projectRevision,
+              primary: { uri: manifestUri, start: 0, end: 0 },
+            });
+            continue;
+          }
+          if (spec.invalidates !== undefined && !Array.isArray(spec.invalidates)) {
+            diagnostics.push({
+              id: `diag-manifest-realtime-stream-invalidates-${index}`,
+              code: DiagnosticCodes.PROJ_INVALID_CONFIG,
+              severity: "error",
+              impact: "blocking",
+              recovery: "needs-user-action",
+              origin: "nova-project-model",
+              title: "Invalid realtime stream",
+              message: `The 'invalidates' of a stream must be a list of query URLs.`,
+              fingerprint: `fp:${DiagnosticCodes.PROJ_INVALID_CONFIG}:${manifestUri}:realtime:stream:invalidates:${index}`,
+              projectRevision,
+              primary: { uri: manifestUri, start: 0, end: 0 },
+            });
+          }
+        }
+      }
+    }
+  }
+
   // 7. Warn on unknown top-level manifest fields
   const knownRootKeys = new Set([
     "name",
@@ -617,6 +1046,9 @@ export function validateProjectManifest(
     "routeLayouts",
     "motion",
     "packages",
+    "stores",
+    "contract",
+    "realtime",
   ]);
   for (const k of Object.keys(obj)) {
     if (!knownRootKeys.has(k)) {
@@ -1716,4 +2148,6 @@ export class ProjectGraph {
 }
 
 export * from "./component-sdk.js";
+export * from "./theme-presets.js";
+export * from "./contracts.js";
 

@@ -15,9 +15,11 @@
       "@nova/motion": ["packages/motion/src/index.ts"],
       "@nova/media": ["packages/media/src/index.ts"],
       "@nova/assets": ["packages/assets/src/index.ts"],
+      "@nova/bundler": ["packages/bundler/src/index.ts"],
       "@nova/project-model": ["packages/project-model/src/index.ts"],
       "@nova/language": ["packages/language/src/index.ts"],
       "@nova/web-engine": ["packages/web-engine/src/index.ts"],
+      "@nova/testing": ["packages/testing/src/index.ts"],
       "@nova/cli": ["packages/cli/src/index.ts"]
     }
   },

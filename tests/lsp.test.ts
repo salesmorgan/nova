@@ -200,6 +200,13 @@ describe("Nova LSP server — hover, completion, definition", () => {
     expect(labels).toContain("render");
     expect(labels).toContain("content");
     expect(labels).toContain("count");
+    // The tag aliases complete alongside the canonical elements.
+    expect(labels).toContain("btn");
+    expect(labels).toContain("img");
+    expect(labels).toContain("h1");
+    const heading = items.find((i) => i.label === "h1");
+    expect(heading?.detail).toContain("heading");
+    expect(heading?.documentation).toContain('level: "1"');
   });
 
   it("goes to the component declaration for a PascalCase name", async () => {

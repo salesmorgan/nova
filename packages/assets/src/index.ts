@@ -12,7 +12,7 @@ import * as path from "node:path";
  * duplicate, and is it safe to delete.
  */
 
-export type AssetKind = "image" | "video" | "audio" | "font" | "other";
+export type AssetKind = "image" | "video" | "audio" | "font" | "model" | "other";
 
 const KIND_BY_EXTENSION: Record<string, AssetKind> = {
   png: "image",
@@ -44,6 +44,10 @@ const KIND_BY_EXTENSION: Record<string, AssetKind> = {
   ttf: "font",
   otf: "font",
   eot: "font",
+  // 3D models (F-56): glTF is the interchange format of the web.
+  glb: "model",
+  gltf: "model",
+  ktx2: "model",
 };
 
 const DEFAULT_ASSETS_DIR = "assets";
@@ -571,4 +575,82 @@ export function removeAsset(
 export function resolveAssetPath(projectDir: string, assetPath: string): string {
   const root = path.resolve(projectDir);
   return assertInsideRoot(root, path.join(root, assetPath));
+}
+
+// ---------------------------------------------------------------------------
+// F-56: the 3D model pipeline. Nova does not need to *understand* a model —
+// the file's magic bytes are validated and the bytes are stored hash-addressed
+// like every other asset. The heavy transcodes (Draco, KTX2) stay tooling.
+// ---------------------------------------------------------------------------
+
+/** The file's format identified by its magic bytes. */
+export type Model3dFormat = "glb" | "gltf-json" | "ktx2" | "unknown";
+
+export interface Model3dAnalysis {
+  /** The format identified by the magic bytes. */
+  format: Model3dFormat;
+  /** File size in bytes. */
+  bytes: number;
+  /** glTF container stitches: the version + the embedded JSON length (GLB). */
+  version?: number;
+  /** The scene JSON's declared asset version ("2.0" for glTF 2). */
+  assetVersion?: string;
+  /** True when the magic bytes identify the container. */
+  recognized: boolean;
+}
+
+function readAscii(bytes: Uint8Array, offset: number, length: number): string {
+  let out = "";
+  for (let i = 0; i < length && offset + i < bytes.length; i++) {
+    out += String.fromCharCode(bytes[offset + i]);
+  }
+  return out;
+}
+
+function readUint32(bytes: Uint8Array, offset: number): number {
+  return bytes[offset] | (bytes[offset + 1] << 8) | (bytes[offset + 2] << 16) | (bytes[offset + 3] << 24);
+}
+
+/**
+ * Identify a 3D file by its magic bytes: GLB ("glTF", version 2, JSON chunk
+ * length), a `.gltf` JSON document ("asset":{"version":"2.x"}), or KTX 2.0.
+ */
+export function analyze3dFile(bytes: Uint8Array): Model3dAnalysis {
+  const analysis: Model3dAnalysis = {
+    format: "unknown",
+    bytes: bytes.byteLength,
+    recognized: false,
+  };
+  const magic = readAscii(bytes, 0, 4);
+  if (magic === "glTF") {
+    // GLB: 12-byte header (magic, version, total length) + chunks.
+    const version = readUint32(bytes, 4);
+    analysis.format = "glb";
+    analysis.version = version;
+    analysis.recognized = true;
+    if (bytes.length >= 20) {
+      const jsonLength = readUint32(bytes, 12);
+      const json = readAscii(bytes, 20, jsonLength);
+      try {
+        const parsed = JSON.parse(json.slice(0, Math.min(json.length, jsonLength))) as { asset?: { version?: string } };
+        analysis.assetVersion = parsed.asset?.version;
+      } catch {
+        // The JSON chunk is only parsed for the report; a broken chunk stays valid at the container level.
+      }
+    }
+    return analysis;
+  }
+  if (readAscii(bytes, 1, 6) === "KTX 20") {
+    // KTX 2.0: 0xAB 'K' 'T' 'X' ' ' '2' '0' 0xBB...
+    analysis.format = "ktx2";
+    analysis.recognized = true;
+    return analysis;
+  }
+  const head = Buffer.from(bytes.slice(0, Math.min(bytes.length, 2048))).toString("utf8");
+  if (head.trimStart().startsWith("{") && /"asset"\s*:\s*\{/.test(head) && /"version"\s*:\s*"2/.test(head)) {
+    analysis.format = "gltf-json";
+    analysis.assetVersion = "2.0";
+    analysis.recognized = true;
+  }
+  return analysis;
 }

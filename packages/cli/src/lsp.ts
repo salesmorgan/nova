@@ -12,6 +12,7 @@ import {
   collectAccessibilityDiagnostics,
   NOVA_ELEMENT_CATALOG,
   ARIA_ATTRIBUTES,
+  TAG_ALIASES,
   type ParseResult,
 } from "@nova/language";
 import {
@@ -630,6 +631,17 @@ export class LspServer {
         kind: 7,
         detail: `<${spec.html}>`,
         documentation: `Nova element \`${tag}\` → \`<${spec.html}>\`${spec.void ? " (void)" : ""}`,
+      });
+    }
+    // The tag aliases (the easy-syntax shelf): what the user types (`btn`)
+    // completes to the element it becomes (`button`).
+    for (const [alias, target] of Object.entries(TAG_ALIASES)) {
+      const level = /^h[1-5]$/.test(alias) && alias !== "h2" ? ` with \`level: "${alias[1]}"\`` : "";
+      items.push({
+        label: alias,
+        kind: 7,
+        detail: `alias → ${target}`,
+        documentation: `Shorthand for \`${target}\`${level}.`,
       });
     }
     for (const keyword of KEYWORDS) {

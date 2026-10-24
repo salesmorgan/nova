@@ -181,6 +181,7 @@ describe("the app layer: the query cache", () => {
   interface RuntimeHarness {
     window: Record<string, any>;
     load: (url: string, key: string) => any;
+    action: (action: string) => boolean;
     calls: string[];
     setResponse: (url: string, response: { ok: boolean; status?: number; body?: unknown }) => void;
     fail: (url: string, error: Error) => void;
@@ -235,6 +236,7 @@ describe("the app layer: the query cache", () => {
     return {
       window: windowStub,
       load: (url, key) => (windowStub as any).__nova_load(url, key),
+      action: (value) => (windowStub as any).__nova_eval_action(value),
       calls,
       setResponse: (url, response) => responses.set(url, response),
       fail: (url, error) => failures.set(url, error),
@@ -291,6 +293,29 @@ describe("the app layer: the query cache", () => {
     const current = (runtime.window as any).__nova_state.a;
     expect(current.loading).toBe(false);
     expect(current.error).toContain("the network is down");
+  });
+
+  it("loads the next page and appends it to the loaded state", async () => {
+    const runtime = runtimeWithFetch();
+    runtime.window.__nova_state.rows = {
+      loading: false,
+      data: { rows: [{ name: "Ada" }], nextCursor: "c1" },
+      error: null,
+      nextCursor: "c1",
+    };
+    runtime.setResponse("/api/rows?cursor=c1", {
+      ok: true,
+      body: { rows: [{ name: "Grace" }], nextCursor: "c2" },
+    });
+
+    expect(runtime.action('loadMore(rows, "/api/rows?cursor={cursor}")')).toBe(true);
+    await new Promise((r) => setTimeout(r, 10));
+
+    const state = runtime.window.__nova_state.rows;
+    expect(state.loading).toBe(false);
+    expect(state.data.rows.map((row: any) => row.name)).toEqual(["Ada", "Grace"]);
+    expect(state.nextCursor).toBe("c2");
+    expect(state.error).toBe(null);
   });
 });
 

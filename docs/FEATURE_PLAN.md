@@ -46,6 +46,8 @@ not direction**.
 | Diagnostics catalog + `nova explain`/`check`/`doctor`/`diagnostics` + quick fixes | **Built** | `GAP-DIAG-01..05` |
 | Motion engine (keyframes, timeline, triggers, reduced-motion) | **Built** | `GAP-MOT-01..04` |
 | Forms/data binding (`model`, `onSubmit`) + routing | **Built** | Phase 5 |
+| Shared client-state stores (`stores` in the manifest, value or `load`, writable by any component/route) | **Built** | F-16, `tests/stores.test.ts` |
+| Runtime conditionals and repeats over loaded state (`if`/`else`, `for`), with escaped values | **Built** | GAP-APP-01, `tests/app_runtime.test.ts` |
 | Component SDK surface (`defineComponent`, registry) | **Built** | `packages/project-model/src/component-sdk.ts` |
 | Component SDK slots + prop defaults (`resolve()`, `data-nova-slot`) | **Built** | `component-sdk.ts` + `@nova/web-engine` expansion |
 | Security foundation docs + runtime safeguards | **Built** | `GAP-SEC-01/02` |

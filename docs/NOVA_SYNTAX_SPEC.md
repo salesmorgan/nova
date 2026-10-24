@@ -67,6 +67,8 @@ Nova components support reactive state and dynamic string interpolation:
 4. **Declarative Actions:**
    - Declared in `onClick`, e.g., `onClick: "count += 1"`, `onClick: "isOnline = !isOnline"`.
    - Mutates state safely without inline JavaScript execution.
+   - `loadMore(state, "url?cursor={cursor}")` fetches the next cursor page and appends its rows to a
+     `load` state; the URL may be omitted to reuse the state's original load URL.
 5. **Two-way form binding:**
    - Declared with `model: "stateName"` on `input`/`textarea`/`select` (and list controls), e.g.
      `input(type: "email", model: "email")`.
@@ -78,9 +80,73 @@ Nova components support reactive state and dynamic string interpolation:
    - Declared with `onSubmit` on `form`, e.g. `form(onSubmit: "submitted = true")`.
    - Compiles to `data-nova-submit`; the action runs on `submit` after `preventDefault()` (same safe
      action grammar as `onClick`).
-7. **Motion reference:**
+7. **Form validation:**
+   - `form(validate: "errors")` names the state key that receives `{ field: message }`; the form is
+     compiled with `novalidate`, so Nova owns the submit.
+   - The runtime validates on submit and revalidates on `input`/`change`. An invalid submit blocks the
+     action and the POST, focuses the first invalid control, sets `aria-invalid="true"` and
+     `data-nova-invalid="true"`, and dispatches `nova:form-invalid`. A valid submit dispatches
+     `nova:form-valid`.
+   - Native constraints are the contract: `required`, `type`, `min`, `max`, `minlength`, `maxlength` and
+     `pattern`.
+8. **Optimistic updates:**
+   - `optimistic(key, value, "url")` in `onClick`/`onSubmit` applies the state change immediately, then
+     POSTs the new value as JSON to the URL. Strings, numbers, booleans, `null` and state paths are
+     accepted as the value.
+   - A non-ok response or a JSON `{ ok: false }` rolls the state back and dispatches
+     `nova:optimistic-rollback`; a success dispatches `nova:optimistic-commit`.
+   - A form can carry `optimistic: "stateKey"`: the submitted payload is appended when that state is an
+     array, otherwise it replaces the state, and a refusal rolls the previous value back.
+9. **Motion reference:**
    - `animation: "fadeIn"` on any element compiles to `data-nv-anim` and plays the animation named in
      the project motion document (see `@nova/motion` / roadmap §5.4).
+10. **Theming and theme presets:**
+    - `settings.theme` in `nova.project.json` accepts `"light"`, `"dark"` or `"system"`. The compiler
+      emits both palettes and sets `data-nova-theme` on `<html>`; the boot script restores the last
+      choice from `localStorage["nova:theme"]`.
+    - `settings.themePreset` selects a fixed preset: `midnight`, `ocean`, `forest`, `sunset` or `mono`.
+      `settings.themeTokens` overrides individual colours on top of the preset.
+    - `setTheme('light'|'dark'|'system')` and `toggleTheme()` are valid `onClick`/`onSubmit` actions.
+      They change the attribute without a rebuild, persist the mode, and dispatch `nova:theme-changed`.
+11. **Virtual loops:**
+    - `for (item in items, virtual: "40", overscan: "5")` marks the loop as virtual. `virtual` is the
+      fixed row height in pixels; `overscan` is how many rows are rendered above and below the visible
+      window (default `3`).
+    - The compiler renders only the first window; the runtime renders the visible slice and swaps it on
+      scroll, keeping the scroll height with spacer rows (a table loop) or spacer elements (a list).
+    - A top-level comma in the loop head starts an option; a comma inside a nested call
+      (`for (x in fn(1, 2))`) stays part of the collection expression.
+    - A loop with a missing or invalid height stays an ordinary loop, and a table loop still compiles
+      to a `<tbody>`.
+12. **The API contract and the checked answers:**
+    - `state orders = load("/api/orders")` is a data source. The project may declare what that endpoint
+      returns in a **contract**: `nova contract generate openapi.json` writes `nova.contract.json` from
+      the backend's OpenAPI document, and the manifest points at it with `"contract": "nova.contract.json"`.
+    - Every answer the runtime receives is checked against the contract. A mismatch is reported in the
+      state as `contractViolation`, through the `nova:contract-violation` event and as the diagnostic
+      `NOVA-RUN-6003`. A data source the contract does not cover is reported at build time as
+      `NOVA-PROJ-3006`, because its answer is not checked at all.
+    - A contract path may name a parameter (`/api/orders/{id}`), and it is matched against the path of
+      the URL, so a relative and an absolute URL are the same endpoint.
+13. **Real-time and offline writes:**
+    - The manifest may declare the real-time streams: `"realtime": { "streams": [{ "url": "/api/events",
+      "invalidates": ["/api/orders"] }] }`. The runtime opens them with `EventSource`; an event that names
+      the queries it invalidates (`{ "invalidate": ["/api/orders"] }`) makes the runtime fetch them again
+      and dispatches `nova:invalidated`.
+    - A write that cannot reach the network is queued instead of being rolled back: the runtime dispatches
+      `nova:write-queued` (`NOVA-RUN-6004`) and sends the queue when the browser is back online
+      (`nova:write-replayed`). A write the server *refuses* still rolls back.
+14. **Route chunks (a split build):**
+    - `nova export --split` (also on `nova build` and `nova deploy`) writes every route's markup as
+      `routes/<name>.<hash>.html` and the inline runtime as one cacheable `nova.<hash>.js`. The page's
+      `window.__nova_routes` carries, per route, its `loads` (state key → URL), its initial `state`, and
+      the `src` of its fragment.
+    - The runtime fetches a route's fragment on navigation (kept for the session, prefetched on hover and
+      focus), seeds the route's state keys, starts its loads through the query cache, applies the route's
+      runtime parts and dispatches `nova:navigated`. A fragment that cannot be fetched falls back to a
+      full navigation. Without `--split`, the route templates stay inline and behaviour is unchanged.
+    - Every build also writes `nova.manifest.json`: every emitted file with its SHA-256, size and kind,
+      which the deploy verifies and diffs against the last release.
 
 ---
 
@@ -104,18 +170,18 @@ Nova components support reactive state and dynamic string interpolation:
 | `link` | `<a>` | `href`, `content`, `class`, `id` | none (leaf node) |
 | `button` | `<button>` | `label`, `onClick` *(declarative action ID or mutation expression)*, `class`, `id` | none (leaf node) |
 | `label` | `<label>` | `content`, `for`, `class`, `id` | none (leaf node) |
-| `input` | `<input>` | `type`, `name`, `value`, `placeholder`, `class`, `id` | none (void element) |
-| `textarea` | `<textarea>` | `name`, `placeholder`, `rows`, `class`, `id` | none (leaf node) |
-| `select` | `<select>` | `name`, `class`, `id` | `option` |
+| `input` | `<input>` | `type`, `name`, `value`, `placeholder`, `model` (alias `bind`), `required`, `min`, `max`, `minlength`, `maxlength`, `pattern`, `class`, `id` | none (void element) |
+| `textarea` | `<textarea>` | `name`, `placeholder`, `rows`, `model` (alias `bind`), `required`, `class`, `id` | none (leaf node) |
+| `select` | `<select>` | `name`, `model` (alias `bind`), `required`, `class`, `id` | `option` |
 | `option` | `<option>` | `content`, `value`, `class`, `id` | none (leaf node) |
-| `form` | `<form>` | `class`, `id` | any built-in element or custom component |
+| `form` | `<form>` | `class`, `id`, `onSubmit`, `validate`, `optimistic`, `action`, `result` | any built-in element or custom component |
 | `list` | `<ul>` | `class`, `id` | `item` (and nested elements) |
 | `item` | `<li>` | `content`, `class`, `id` | any built-in element or custom component |
 | `image` | `<img>` | `src`, `alt`, `class`, `id` | none (void element) |
 | `video` | `<video>` | `src`, `poster`, `controls`, `class`, `id` | none (leaf node) |
 | `audio` | `<audio>` | `src`, `controls`, `class`, `id` | none (leaf node) |
 | `svg` | `<svg>` | `viewBox`, `class`, `id` | any built-in element or custom component |
-| `table` | `<table>` | `class`, `id` | `row` (and nested elements) |
+| `table` | `<table>` | `class`, `id`, `sort`, `order`, `filter`, `page`, `pageSize` (state keys for the table controller) | `row` (and nested elements), or one `for` that compiles to a `<tbody>` |
 | `row` | `<tr>` | `class`, `id` | `cell` |
 | `cell` | `<td>` | `content`, `colspan`, `rowspan`, `class`, `id` | any built-in element or custom component |
 

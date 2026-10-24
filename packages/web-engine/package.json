@@ -18,6 +18,7 @@
   },
   "dependencies": {
     "@nova/assets": "workspace:*",
+    "@nova/bundler": "workspace:*",
     "@nova/core": "workspace:*",
     "@nova/diagnostics": "workspace:*",
     "@nova/language": "workspace:*",

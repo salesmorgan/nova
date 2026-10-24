@@ -12,8 +12,10 @@ import {
   importAsset,
   removeAsset,
   scanAssets,
+  analyze3dFile,
+  resolveAssetPath,
 } from "@nova/assets";
-import type { AssetIndex, AssetRecord, RemoveAssetResult } from "@nova/assets";
+import type { AssetIndex, AssetRecord, RemoveAssetResult, Model3dAnalysis } from "@nova/assets";
 import {
   ProjectPipeline,
   DevServer,
@@ -23,8 +25,10 @@ import {
   generateImageLadder,
   generateVideoRenditions,
   generateVideoSprite,
+  processMediaToAsset,
+  removeBackgroundToAsset,
 } from "@nova/web-engine";
-import type { PipelineResult, ApplyFixResult } from "@nova/web-engine";
+import type { PipelineResult, ApplyFixResult, RemoveBackgroundResult } from "@nova/web-engine";
 import {
   compareDiagnostics,
   DIAGNOSTIC_DOCS_REF,
@@ -48,6 +52,9 @@ import type {
   SourceLocation,
 } from "@nova/diagnostics";
 import { runSecurityScan } from "./security.js";
+import { isTemplateName, templateSource, TEMPLATE_NAMES } from "./templates.js";
+export { isTemplateName, templateSource, TEMPLATE_NAMES } from "./templates.js";
+export type { TemplateName } from "./templates.js";
 import type { SecurityScanResult } from "./security.js";
 import {
   DEPLOY_TARGETS,
@@ -55,6 +62,7 @@ import {
   findDeployTarget,
   loadDeployConfig,
   loadDeployLedger,
+  missingArtifactFiles,
   missingDeployTools,
   newReleaseId,
   recordRelease,
@@ -62,6 +70,10 @@ import {
   runDeployPlan,
 } from "./deploy.js";
 import type { DeployCommand, DeployRelease, DeployTargetContext } from "./deploy.js";
+import {
+  readBuildManifest,
+  diffBuildManifests,
+} from "@nova/web-engine";
 import {
   MANIFEST_FILE,
   ensureProjectPackageJson,
@@ -87,7 +99,18 @@ import {
   runPackageScript,
 } from "./permissions.js";
 
-export function initProjectResult(projectDir: string, projectName: string): CommandResult {
+export function initProjectResult(
+  projectDir: string,
+  projectName: string,
+  options: { template?: string } = {}
+): CommandResult {
+  const template = options.template ?? "classic";
+  if (!isTemplateName(template)) {
+    console.error(
+      `Error: Unknown template '${template}'. Available: ${TEMPLATE_NAMES.join(", ")}.`
+    );
+    return { exitCode: 2, ok: false };
+  }
   try {
     const targetPath = assertPathInside(projectDir, projectName, "Project name");
 
@@ -114,22 +137,12 @@ export function initProjectResult(projectDir: string, projectName: string): Comm
       JSON.stringify(manifest, null, 2)
     );
 
-    const sampleComponent = `// Nova Component
-component App {
-  state count = 0
-  render {
-    view(class: "app-container") {
-      text(content: "Hello from Nova Platform!")
-      text(content: "Count: {count}")
-      button(label: "Increment", onClick: "count++")
-    }
-  }
-}
-`;
+    const sampleComponent = templateSource(template)!;
 
     atomicWriteFileSync(path.join(targetPath, "src", "index.nv"), sampleComponent);
 
     console.log(`\n  Nova project '${projectName}' initialized successfully!`);
+    console.log(`  Template: ${template}`);
     console.log(`  Structure created:`);
     console.log(`    ${projectName}/`);
     console.log(`      nova.project.json`);
@@ -754,9 +767,13 @@ export function securityProjectResult(
  * project has blocking diagnostics, 3 for an internal failure (e.g. the output
  * directory cannot be written).
  */
-export function buildProjectResult(projectDir: string, outDir = "dist"): CommandResult {
+export function buildProjectResult(
+  projectDir: string,
+  outDir = "dist",
+  options: { split?: boolean } = {}
+): CommandResult {
   try {
-    const result = ProjectPipeline.build(projectDir, outDir);
+    const result = ProjectPipeline.build(projectDir, outDir, options);
     if (!result.success) {
       console.error(`Build aborted: Project has blocking syntax/diagnostic errors.`);
       // The build could not start because the sources have errors (BUILD-5001).
@@ -767,7 +784,14 @@ export function buildProjectResult(projectDir: string, outDir = "dist"): Command
       return { exitCode: 1, ok: false };
     }
 
-    console.log(`\n  Build complete! Output emitted to '${outDir}/index.html'\n`);
+    const flags: string[] = [];
+    if (options.split) {
+      const routes = Object.keys(result.routeFragments ?? {}).length;
+      flags.push(`split into ${routes} route chunk(s)`);
+    }
+    const flagStr = flags.length > 0 ? ` (${flags.join(", ")})` : "";
+
+    console.log(`\n  Build complete! Output emitted to '${outDir}/index.html'${flagStr}\n`);
     return { exitCode: 0, ok: true };
   } catch (err) {
     // The build failed for a platform reason (BUILD-5003), not a source problem.
@@ -791,7 +815,7 @@ export function buildProject(projectDir: string, outDir = "dist"): boolean {
 export async function buildProjectResultAsync(
   projectDir: string,
   outDir = "dist",
-  options: { minify?: boolean; optimizeAssets?: boolean } = {}
+  options: { minify?: boolean; optimizeAssets?: boolean; split?: boolean } = {}
 ): Promise<CommandResult> {
   try {
     const result = await ProjectPipeline.buildAsync(projectDir, outDir, options);
@@ -813,6 +837,10 @@ export async function buildProjectResultAsync(
     const flags: string[] = [];
     if (options.minify) flags.push("minified");
     if (options.optimizeAssets) flags.push("optimized assets");
+    if (options.split) {
+      const routes = Object.keys(result.routeFragments ?? {}).length;
+      flags.push(`split into ${routes} route chunk(s)`);
+    }
     const flagStr = flags.length > 0 ? ` (${flags.join(", ")})` : "";
 
     console.log(`\n  Build complete! Output emitted to '${outDir}/index.html'${flagStr}\n`);
@@ -831,7 +859,7 @@ export async function buildProjectResultAsync(
 export function exportProjectResult(
   projectDir: string,
   outDir = "dist",
-  options: { minify?: boolean; optimizeAssets?: boolean } = {}
+  options: { minify?: boolean; optimizeAssets?: boolean; split?: boolean } = {}
 ): CommandResult {
   try {
     const result = ProjectPipeline.export(projectDir, outDir, options);
@@ -843,6 +871,10 @@ export function exportProjectResult(
     const flags: string[] = [];
     if (options.minify) flags.push("minified");
     if (options.optimizeAssets) flags.push("optimized assets");
+    if (options.split) {
+      const routes = Object.keys(result.routeFragments ?? {}).length;
+      flags.push(`split into ${routes} route chunk(s)`);
+    }
     const flagStr = flags.length > 0 ? ` (${flags.join(", ")})` : "";
 
     console.log(`\n  Export complete! Production build emitted to '${outDir}/index.html'${flagStr}\n`);
@@ -865,7 +897,7 @@ export function exportProjectResult(
 export async function exportProjectResultAsync(
   projectDir: string,
   outDir = "dist",
-  options: { minify?: boolean; optimizeAssets?: boolean } = {}
+  options: { minify?: boolean; optimizeAssets?: boolean; split?: boolean } = {}
 ): Promise<CommandResult> {
   try {
     const result = await ProjectPipeline.exportAsync(projectDir, outDir, options);
@@ -883,6 +915,10 @@ export async function exportProjectResultAsync(
     const flags: string[] = [];
     if (options.minify) flags.push("minified");
     if (options.optimizeAssets) flags.push("optimized assets");
+    if (options.split) {
+      const routes = Object.keys(result.routeFragments ?? {}).length;
+      flags.push(`split into ${routes} route chunk(s)`);
+    }
     const flagStr = flags.length > 0 ? ` (${flags.join(", ")})` : "";
 
     console.log(`\n  Export complete! Production build emitted to '${outDir}/index.html'${flagStr}\n`);
@@ -1431,6 +1467,314 @@ export async function mediaSpriteProject(
   return { exitCode: 0, output: lines.join("\n") };
 }
 
+export interface MediaAudioCommandOptions {
+  /** The source audio (or video) file, project-relative or absolute. */
+  source?: string;
+  /** The output format: mp3 (default), ogg or m4a. */
+  preset?: string;
+  /** The audio bitrate, e.g. "128k". */
+  bitrate?: string;
+  /** Trim: where the output starts (seconds). */
+  startSec?: number;
+  /** Trim: how long the output is (seconds). */
+  durationSec?: number;
+  /** The file name of the stored audio. */
+  name?: string;
+  /** Emit JSON. */
+  json?: boolean;
+}
+
+/**
+ * `nova media audio <source>` - convert an audio file (or the audio track of a
+ * video) to mp3 / ogg / m4a through the same FFmpeg engine the video pipeline
+ * uses (F-50), and store it under assets/audio/.
+ */
+export async function mediaAudioProject(
+  projectDir: string,
+  options: MediaAudioCommandOptions = {}
+): Promise<MediaCommandResult> {
+  if (!fs.existsSync(projectDir)) {
+    return { exitCode: 2, output: "", configError: `Error: Project directory not found: ${projectDir}` };
+  }
+  if (options.source === undefined || options.source === "") {
+    return {
+      exitCode: 2,
+      output: "",
+      configError: "Error: 'nova media audio' requires a source audio file.",
+    };
+  }
+  const preset = options.preset === "ogg" || options.preset === "m4a" ? options.preset : "mp3";
+
+  let asset: Awaited<ReturnType<typeof processMediaToAsset>>;
+  try {
+    const params: Record<string, unknown> = { preset };
+    if (options.bitrate !== undefined) params.bitrate = options.bitrate;
+    const trim =
+      options.startSec !== undefined &&
+      Number.isFinite(options.startSec) &&
+      options.startSec >= 0 &&
+      options.durationSec !== undefined &&
+      Number.isFinite(options.durationSec) &&
+      options.durationSec > 0;
+    if (trim) {
+      params.start = options.startSec;
+      params.duration = options.durationSec;
+    }
+    const stem =
+      path
+        .basename(options.source, path.extname(options.source))
+        .replace(/[^\w.-]+/g, "-")
+        .replace(/^-+|-+$/g, "") || "audio";
+    asset = await processMediaToAsset({
+      projectDir,
+      sourcePath: options.source,
+      kind: "audio.transcode",
+      params,
+      fileName: stem + (trim ? "-trim" : "") + "." + preset,
+      subdir: "audio",
+    });
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    const isConfig =
+      /not found/i.test(message) ||
+      /ffmpeg|ffprobe/i.test(message) ||
+      (err instanceof Error && err.name === "MediaCodecsUnavailableError");
+    return { exitCode: isConfig ? 2 : 3, output: "", configError: `Error: ${message}` };
+  }
+
+  if (options.json === true) {
+    return {
+      exitCode: 0,
+      output: JSON.stringify({ schemaVersion: 1, ...asset }, null, 2) + "\n",
+    };
+  }
+
+  const lines: string[] = ["", "Nova audio", ""];
+  lines.push(`  Source: ${options.source}`);
+  lines.push(`  Stored in: ${asset.path}`);
+  lines.push(`  Format: ${asset.format} (${asset.bytes} bytes${asset.cached ? ", cached" : ""})`);
+  lines.push("");
+  lines.push("  <audio> markup:");
+  lines.push(`    <audio controls src="${asset.path}"></audio>`);
+  lines.push("");
+  return { exitCode: 0, output: lines.join("\n") };
+}
+
+export interface Media3dCommandOptions {
+  /** The source model file (a .glb, .gltf or .ktx2). */
+  source?: string;
+  /** Emit JSON. */
+  json?: boolean;
+}
+
+/**
+ * `nova media model <file>` - store a 3D model in the hash-addressed asset
+ * store (F-56). Nova validates the container's magic bytes and records the
+ * file; rendering the model is the island's job (F-54), so the output is the
+ * path and the suggested `<widget>` markup.
+ */
+export async function mediaModelProject(
+  projectDir: string,
+  options: Media3dCommandOptions = {}
+): Promise<MediaCommandResult> {
+  if (!fs.existsSync(projectDir)) {
+    return { exitCode: 2, output: "", configError: `Error: Project directory not found: ${projectDir}` };
+  }
+  if (options.source === undefined || options.source === "") {
+    return {
+      exitCode: 2,
+      output: "",
+      configError: "Error: 'nova media model' requires a source model file (.glb, .gltf or .ktx2).",
+    };
+  }
+  const sourcePath = path.isAbsolute(options.source) ? options.source : path.join(projectDir, options.source);
+  if (!fs.existsSync(sourcePath)) {
+    return { exitCode: 2, output: "", configError: `Error: Source file not found: ${options.source}` };
+  }
+  const bytes = new Uint8Array(fs.readFileSync(sourcePath));
+  const analysis = analyze3dFile(bytes);
+  if (!analysis.recognized) {
+    return {
+      exitCode: 2,
+      output: "",
+      configError:
+        "Error: Unrecognized 3D container. Expected GLB ('glTF' magic), glTF JSON ('asset.version') or KTX 2.0.",
+    };
+  }
+
+  const stem =
+    path
+      .basename(sourcePath, path.extname(sourcePath))
+      .replace(/[^\w.-]+/g, "-")
+      .replace(/^-+|-+$/g, "") || "model";
+  let asset: ReturnType<typeof importAsset>;
+  try {
+    const ext = path.extname(sourcePath).toLowerCase() || ".glb";
+    asset = importAsset(projectDir, `${stem}${ext}`, bytes, { subdir: "models" });
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    return { exitCode: 3, output: "", configError: `Error: ${message}` };
+  }
+
+  if (options.json === true) {
+    return {
+      exitCode: 0,
+      output: JSON.stringify({ schemaVersion: 1, ...asset, analysis }, null, 2) + "\n",
+    };
+  }
+  const lines: string[] = ["", "Nova model", ""];
+  lines.push(`  Source: ${options.source}`);
+  lines.push(`  Stored in: ${asset.path}`);
+  lines.push(
+    `  Format: ${analysis.format}${analysis.version !== undefined ? ` (version ${analysis.version})` : ""} (${analysis.bytes} bytes)`
+  );
+  lines.push("");
+  lines.push("  Render it with an island (F-54): `nova add three --scaffold model-viewer`, then:");
+  lines.push(`    <widget src="/src/islands/model-viewer.ts" props:src="${asset.path}" />`);
+  lines.push("");
+  return { exitCode: 0, output: lines.join("\n") };
+}
+
+export interface MediaModelOptimizeOptions {
+  /** The source model file (a .glb or .gltf already in the project). */
+  source?: string;
+  /** Skip the Draco compression pass. */
+  noDraco?: boolean;
+  /** KTX2 supercompression for the model's textures ("ktx2", "webp", ...). */
+  textureCompress?: string;
+  /** The tool to run (default "gltf-transform"); "node /path/tool.js" style setups pass toolCommand + toolArgs instead. */
+  toolCommand?: string;
+  toolArgs?: string[];
+  /** Emit JSON. */
+  json?: boolean;
+}
+
+/**
+ * `nova media model-optimize <glb>` (F-56 v2): run the configured 3D tool
+ * (gltf-transform by default) over a stored model - Draco for the geometry,
+ * optional KTX2/WebP for the textures - and store the result hash-addressed.
+ * The tool is external: Nova never bundles a mesh encoder.
+ */
+export async function mediaModelOptimizeProject(
+  projectDir: string,
+  options: MediaModelOptimizeOptions = {}
+): Promise<MediaCommandResult> {
+  if (!fs.existsSync(projectDir)) {
+    return { exitCode: 2, output: "", configError: `Error: Project directory not found: ${projectDir}` };
+  }
+  if (options.source === undefined || options.source === "") {
+    return {
+      exitCode: 2,
+      output: "",
+      configError: "Error: 'nova media model-optimize' requires a stored .glb/.gltf source.",
+    };
+  }
+  const sourceAbs = resolveAssetPath(projectDir, options.source.replace(/^\/+/, ""));
+  if (!fs.existsSync(sourceAbs)) {
+    return { exitCode: 2, output: "", configError: `Error: Source file not found: ${options.source}` };
+  }
+  const tool = path.basename(options.toolCommand ?? "gltf-transform");
+  const stem =
+    path
+      .basename(sourceAbs, path.extname(sourceAbs))
+      .replace(/[^\w.-]+/g, "-")
+      .replace(/^-+|-+$/g, "") || "model";
+
+  let asset: Awaited<ReturnType<typeof processMediaToAsset>>;
+  try {
+    const params: Record<string, unknown> = {};
+    if (options.toolCommand) params.toolCommand = options.toolCommand;
+    if (options.toolArgs && options.toolArgs.length > 0) params.toolArgs = options.toolArgs;
+    if (options.noDraco) params.compress = false;
+    if (options.textureCompress) params.textureCompress = options.textureCompress;
+    asset = await processMediaToAsset({
+      projectDir,
+      sourcePath: path.relative(projectDir, sourceAbs) || options.source,
+      kind: "model.optimize",
+      params,
+      fileName: `${stem}-optimized.glb`,
+      subdir: "models",
+    });
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    const isConfig =
+      /gltf-transform|tool/i.test(message) && /ENOENT|not recognized|not found/i.test(message);
+    return { exitCode: isConfig ? 2 : 3, output: "", configError: `Error: ${message}` };
+  }
+
+  if (options.json === true) {
+    return {
+      exitCode: 0,
+      output: JSON.stringify({ schemaVersion: 1, ...asset }, null, 2) + "\n",
+    };
+  }
+  const lines: string[] = ["", "Nova model optimize", ""];
+  lines.push(`  Source: ${options.source}`);
+  lines.push(`  Stored in: ${asset.path}`);
+  lines.push(`  Format: ${asset.format} (${asset.bytes} bytes${asset.cached ? ", cached" : ""})`);
+  lines.push(`  Tool: ${tool}`);
+  lines.push("");
+  return { exitCode: 0, output: lines.join("\n") };
+}
+
+export interface MediaCutoutOptions {
+  /** The source image (project-relative, e.g. `assets/images/hero.png`). */
+  source?: string;
+  /** The background-removal adapter id. Default "default". */
+  adapter?: string;
+  /** Emit JSON. */
+  json?: boolean;
+}
+
+/**
+ * `nova media cutout <image>` (MED-03 / F-51): remove the background with a
+ * registered model adapter, store the cutout hash-addressed, and keep the
+ * original untouched (the restore is a no-op: both files stay in the asset
+ * store). No adapter is bundled - a project registers one.
+ */
+export async function mediaCutoutProject(
+  projectDir: string,
+  options: MediaCutoutOptions = {}
+): Promise<MediaCommandResult> {
+  if (!fs.existsSync(projectDir)) {
+    return { exitCode: 2, output: "", configError: `Error: Project directory not found: ${projectDir}` };
+  }
+  if (options.source === undefined || options.source === "") {
+    return {
+      exitCode: 2,
+      output: "",
+      configError: "Error: 'nova media cutout' requires a source image.",
+    };
+  }
+  const adapterId = options.adapter ?? "default";
+  let result: RemoveBackgroundResult;
+  try {
+    result = await removeBackgroundToAsset({
+      projectDir,
+      sourcePath: options.source,
+      adapterId,
+    });
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    const isConfig =
+      /No background-removal adapter|Source image not found|Source media not found/i.test(message);
+    return { exitCode: isConfig ? 2 : 3, output: "", configError: `Error: ${message}` };
+  }
+
+  if (options.json === true) {
+    return {
+      exitCode: 0,
+      output: JSON.stringify({ schemaVersion: 1, ...result }, null, 2) + "\n",
+    };
+  }
+  const lines: string[] = ["", "Nova cutout", ""];
+  lines.push(`  Source: ${result.originalPath} (kept)`);
+  lines.push(`  Stored in: ${result.path}`);
+  lines.push(`  Model: ${result.model} (${result.bytes} bytes${result.created ? "" : ", cached"})`);
+  lines.push("");
+  return { exitCode: 0, output: lines.join("\n") };
+}
+
 export interface DeployCommandOptions {
   /** The target id ("vercel", "netlify", "cloudflare", "github", "s3", "rsync"). */
   target?: string;
@@ -1442,6 +1786,8 @@ export interface DeployCommandOptions {
   minify?: boolean;
   /** Generate the responsive image variants. */
   optimizeAssets?: boolean;
+  /** Route-level code splitting: each route becomes its own chunk (F-07). */
+  split?: boolean;
   /** Emit JSON. */
   json?: boolean;
 }
@@ -1515,6 +1861,7 @@ export async function deployProjectResult(
   const exported = await exportProjectResultAsync(projectDir, path.relative(projectDir, artifactDir), {
     minify: options.minify === true,
     optimizeAssets: options.optimizeAssets === true,
+    split: options.split === true,
   });
   if (!exported.ok) {
     return {
@@ -1524,6 +1871,38 @@ export async function deployProjectResult(
       configError: `Error: The export failed (exit code ${exported.exitCode}).`,
     };
   }
+
+  // 1b. The manifest of the artifact (F-08): every chunk with its hash. The
+  // deploy verifies that what it is about to publish is complete, and compares
+  // it with the last release so an incremental upload knows what changed.
+  const buildManifest = readBuildManifest(artifactDir);
+  if (buildManifest !== undefined) {
+    const missing = missingArtifactFiles(artifactDir, buildManifest);
+    if (missing.length > 0) {
+      return {
+        exitCode: 3,
+        ok: false,
+        output: "",
+        configError: `Error: The exported artifact is incomplete (missing ${missing
+          .slice(0, 5)
+          .join(", ")}${missing.length > 5 ? ", ..." : ""}).`,
+      };
+    }
+  }
+  const previousRelease = loadDeployLedger(projectDir)
+    .filter(
+      (entry) =>
+        entry.target === target.id &&
+        entry.environment === environmentName &&
+        entry.result?.status === "published"
+    )
+    .sort((a, b) => (a.createdAt < b.createdAt ? 1 : -1))[0];
+  const previousManifest =
+    previousRelease !== undefined
+      ? readBuildManifest(path.join(path.resolve(projectDir), previousRelease.artifact))
+      : undefined;
+  const chunkDiff = diffBuildManifests(previousManifest, buildManifest);
+  const totalBytes = (buildManifest?.files ?? []).reduce((sum, file) => sum + file.bytes, 0);
 
   // 2. Apply the environment's configuration to the exported site.
   const replaced = applyEnvironmentConfig(artifactDir, { ...environment, name: environmentName }, environment.publicPath);
@@ -1590,11 +1969,24 @@ export async function deployProjectResult(
   };
   recordRelease(projectDir, release);
 
+  const chunkSummary =
+    buildManifest === undefined
+      ? undefined
+      : {
+          files: buildManifest.files.length,
+          bytes: totalBytes,
+          changed: chunkDiff.changed.length,
+          unchanged: chunkDiff.unchanged,
+          ...(previousRelease !== undefined ? { since: previousRelease.id } : {}),
+        };
+
   if (options.json === true) {
     return {
       exitCode: 0,
       ok: true,
-      output: JSON.stringify({ schemaVersion: 1, release, commands, replaced }, null, 2) + "\n",
+      output:
+        JSON.stringify({ schemaVersion: 1, release, commands, replaced, ...(chunkSummary !== undefined ? { chunks: chunkSummary } : {}) }, null, 2) +
+        "\n",
       release,
     };
   }
@@ -1604,6 +1996,13 @@ export async function deployProjectResult(
   lines.push(`  Environment: ${environmentName}${production ? " (production)" : ""}`);
   lines.push(`  Artifact: ${release.artifact}`);
   lines.push(`  Variables replaced: ${replaced}`);
+  if (chunkSummary !== undefined) {
+    lines.push(
+      `  Chunks: ${chunkSummary.files} file(s) (${(chunkSummary.bytes / 1024).toFixed(1)} KB), ` +
+        `${chunkSummary.changed} changed` +
+        (previousRelease !== undefined ? `, ${chunkSummary.unchanged} unchanged since ${chunkSummary.since}` : "")
+    );
+  }
   lines.push("");
   lines.push("  Commands:");
   for (const command of commands) {
@@ -1756,6 +2155,11 @@ export interface PackageCommandOptions {
   dev?: boolean;
   /** Emit JSON. */
   json?: boolean;
+  /**
+   * Also scaffold an island that imports the package (F-54). The value is the
+   * island file name ("model-viewer" -> src/islands/model-viewer.ts).
+   */
+  scaffold?: string;
 }
 
 export interface PackageCommandResult {
@@ -1767,6 +2171,129 @@ export interface PackageCommandResult {
   packages?: ProjectPackage[];
   /** The diagnostics (a resolution failure is `NOVA-EXT-8001`). */
   diagnostics?: Diagnostic[];
+}
+
+/** The result of scaffolding an island for a freshly added package. */
+export interface ScaffoldIslandResult {
+  /** The project-relative file that was written (undefined when skipped). */
+  file?: string;
+  /** True when the file already existed and was left untouched. */
+  existed: boolean;
+  /** The suggested `widget` markup, when the island was written. */
+  usage?: string;
+}
+
+const SCAFFOLD_ISLAND_DIR = "src/islands";
+
+/** The import binding a package name maps to (`@x/y` -> XY, `three` -> Three). */
+function scaffoldImportAlias(pkg: string): string {
+  const parts = pkg.replace(/^@/, "").split(/\W+/).filter(Boolean);
+  const name = parts.map((p) => p[0].toUpperCase() + p.slice(1)).join("") || "Package";
+  return /^[A-Za-z]\w*$/.test(name) ? name : "Library";
+}
+
+function scaffoldIslandTemplate(name: string, pkg: string): string {
+  const alias = scaffoldImportAlias(pkg);
+  if (pkg === "three") {
+    return `// ${name} island (F-54): a Three.js scene hosted by the widget element.
+// Nova does not have a 3D engine: Three.js does the WebGL, Nova does the page.
+import * as THREE from "three";
+
+export interface Props {
+  /** A CSS color for the background. */
+  background?: string;
+}
+
+export default function mount(api: {
+  root: HTMLElement;
+  props: Props;
+  onState(cb: (state: Record<string, unknown>) => void): void;
+}): void {
+  const width = api.root.clientWidth || 480;
+  const height = api.root.clientHeight || 320;
+  const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+  renderer.setSize(width, height);
+  renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+  api.root.appendChild(renderer.domElement);
+
+  const scene = new THREE.Scene();
+  scene.background = new THREE.Color(api.props.background ?? "#101018");
+  const camera = new THREE.PerspectiveCamera(60, width / height, 0.1, 100);
+  camera.position.set(0, 1.2, 4);
+
+  const orbit = new THREE.Mesh(
+    new THREE.TorusKnotGeometry(0.8, 0.28, 128, 32),
+    new THREE.MeshStandardMaterial({ color: 0x6f8cff, roughness: 0.3 })
+  );
+  scene.add(orbit);
+  scene.add(new THREE.HemisphereLight(0xffffff, 0x222233, 1.2));
+
+  const clock = new THREE.Clock();
+  let raf = 0;
+  const render = (): void => {
+    orbit.rotation.y = clock.getElapsedTime() * 0.4;
+    orbit.rotation.x = clock.getElapsedTime() * 0.2;
+    renderer.render(scene, camera);
+    raf = requestAnimationFrame(render);
+  };
+  render();
+
+  api.onState(() => {});
+  return () => {
+    cancelAnimationFrame(raf);
+    renderer.dispose();
+  };
+}
+`;
+  }
+  return `// ${name} island: mounted by the widget element (F-82), wired to "${pkg}".
+import ${alias} from "${pkg}";
+
+export interface Props {
+  [key: string]: unknown;
+}
+
+export default function mount(api: {
+  root: HTMLElement;
+  props: Props;
+  setState(value: Record<string, unknown>): void;
+  action(name: string, payload?: unknown): Promise<unknown>;
+}): void {
+  // Replace this with the library's setup. The island owns its DOM.
+  const node = document.createElement("div");
+  node.textContent = \`${name} (imported from "${pkg}")\`;
+  api.root.appendChild(node);
+}
+`;
+}
+
+/**
+ * Scaffold an island file for a freshly added package (F-54). The island is
+ * the extension point: any external library the project installed can be
+ * imported there and mounted beneath a `widget` element.
+ */
+export function scaffoldIslandEntry(
+  projectDir: string,
+  name: string,
+  pkg: string
+): ScaffoldIslandResult {
+  if (!/^[a-z][a-z0-9-]*$/i.test(name)) {
+    return { file: undefined, existed: false };
+  }
+  const fileName = `${name}${/\.ts$/i.test(name) ? "" : ".ts"}`;
+  const dir = path.join(projectDir, SCAFFOLD_ISLAND_DIR);
+  const file = path.join(dir, fileName);
+  const relative = `src/islands/${fileName}`;
+  if (fs.existsSync(file)) {
+    return { file: relative, existed: true };
+  }
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(file, scaffoldIslandTemplate(name.replace(/\.ts$/i, ""), pkg), "utf8");
+  return {
+    file: relative,
+    existed: false,
+    usage: `<widget src="/src/islands/${fileName}" props:module="${pkg}" />`,
+  };
 }
 
 /**
@@ -1864,11 +2391,30 @@ export function addPackageResult(
   }
 
   const installed = readProjectPackages(root);
+  // F-54: optionally scaffold the island that imports the package.
+  let scaffold: ScaffoldIslandResult | undefined;
+  if (options.scaffold !== undefined) {
+    scaffold = scaffoldIslandEntry(root, options.scaffold, installedName);
+    if (scaffold.file === undefined) {
+      return {
+        exitCode: 2,
+        ok: false,
+        output: "",
+        configError:
+          "Error: --scaffold expects an island file name like 'model-viewer' (letters, digits, dashes).",
+      };
+    }
+  }
   if (options.json === true) {
     return {
       exitCode: 0,
       ok: true,
-      output: JSON.stringify({ schemaVersion: 1, packages: installed }, null, 2) + "\n",
+      output:
+        JSON.stringify(
+          { schemaVersion: 1, packages: installed, scaffold: scaffold ?? null },
+          null,
+          2
+        ) + "\n",
       packages: installed,
     };
   }
@@ -1895,6 +2441,17 @@ export function addPackageResult(
       lines.push(`      package = "${installedName}"`);
       lines.push(`      capability = "${CAPABILITY_INSTALL_SCRIPT}"`);
       lines.push(`      reason = "why the package needs it"`);
+    }
+  }
+  if (scaffold) {
+    lines.push(
+      scaffold.existed
+        ? `  Island scaffold: ${scaffold.file} (already existed - left untouched)`
+        : `  Island scaffold: ${scaffold.file}`
+    );
+    if (scaffold.usage) {
+      lines.push(`  Use it in a page:`);
+      lines.push(`    ${scaffold.usage}`);
     }
   }
   lines.push("");
@@ -2108,7 +2665,11 @@ export interface DevServerHandle {  server: DevServer;
   stop: () => Promise<void>;
 }
 
-export async function devProject(projectDir: string, port = 3000): Promise<DevServerHandle> {
+export async function devProject(
+  projectDir: string,
+  port = 3000,
+  options: { environment?: string; vars?: Record<string, string>; replay?: boolean } = {}
+): Promise<DevServerHandle> {
   const manifestPath = path.join(projectDir, "nova.project.json");
   if (!fs.existsSync(manifestPath)) {
     const msg = `Error: No 'nova.project.json' found in ${projectDir}`;
@@ -2135,6 +2696,18 @@ export async function devProject(projectDir: string, port = 3000): Promise<DevSe
   }
 
   const server = new DevServer();
+  // F-64: the deploy environment's variables are injected into every served
+  // page as `window.__NOVA_ENV__`, so `getFlag()` sees the same flags in
+  // preview as in a deployed site.
+  if (options.environment || (options.vars && Object.keys(options.vars).length > 0)) {
+    server.setDeployEnvironment(options.environment ?? "", options.vars ?? {});
+  }
+  // F-31: the dev server's write endpoints require the Studio's capability
+  // token, so a drive-by page from another origin cannot save or import.
+  server.enableCapabilityGating();
+  // F-67 v1: `nova dev --replay` records consented interaction streams of the
+  // previewed pages (`GET /__nova_api/replay` lists the sessions).
+  if (options.replay === true) server.enableReplayRecording();
   // The plugin host asks the permission store whether a capability was
   // approved, before every privileged call a plugin makes.
   const permissions = loadPermissions(projectDir);
@@ -3108,6 +3681,8 @@ export function explainDiagnosticCode(input: string | undefined): ExplainResult 
 }
 
 export * from "./lsp.js";
+export * from "./mcp.js";
+export * from "./contract.js";
 export * from "./security.js";
 export * from "./deploy.js";
 export * from "./packages.js";

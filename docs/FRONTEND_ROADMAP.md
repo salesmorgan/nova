@@ -1,4 +1,4 @@
-# The frontend stack - what Nova still needs
+﻿# The frontend stack - what Nova still needs
 
 **Scope:** the parts of a modern frontend stack that Nova does **not** own
 yet: the rendering loop, the data layer, auth and security, the design
@@ -22,11 +22,12 @@ bundler, the 3D engine, the icon set) get **integrated**.
 | What | Who does it | Nova |
 |---|---|---|
 | Component model and reactivity | React, Vue, Svelte, Solid | ✅ a compiled declarative language, no VDOM |
+| Conditional UI and lists | React, Vue, Svelte | ✅ runtime `if`/`else` and `for` over fetched state; both branches and the loop body ship as templates |
 | Router | React Router, TanStack Router, Nuxt | ✅ client-side routes, **route layouts ✅** (the manifest's `routeLayouts` ✓) |
 | Server rendering / SSG / ISR | Next, Nuxt, Astro | ⚠️ static only - no SSR, no ISR |
 | Streaming, partial hydration | React 19, Qwik | ❌ |
 | Islands | Astro | ❌ |
-| Build / bundler | Vite, esbuild, Turbopack | ⚠️ the compiler is the bundler - no chunking yet |
+| Build / bundler | Vite, esbuild, Turbopack | ✅ **done** - the compiler is the bundler: route-level chunks (`--split`) and a content-hashed build manifest |
 | Dev server + HMR | Vite | ✅ SSE + keyed-morph reload |
 | Type system | TypeScript | ✅ the language is typed (manifest, catalog) |
 | Lint / format | ESLint, Biome, Prettier | ❌ |
@@ -36,15 +37,18 @@ bundler, the 3D engine, the icon set) get **integrated**.
    component of a route ✓; the route's content goes into the layout's
    default slot ✓ (a `data_nova_slot` outlet ✓), so the chrome is written
    once ✓.
-2. **Route-level code splitting** - the compiler knows the route graph ✓, so
-   it can emit one bundle per route ✓.
-3. **Route prefetching** - the compiler knows which state each route loads ✓,
-   so it can prefetch the data before the click ✓. **It only pays off with
-   client-side routing** ✓, which does not exist yet ✗ - the Studio changes
-   the frame's `src` ✗ (a reload ✗, and the cache dies with it ✗). So
-   client-side navigation comes first ✓.
-4. **Chunked assets and a manifest** - the deploy step should upload the
-   hashed chunks ✓.
+2. ~~**Route-level code splitting**~~ ✅ - `nova export --split` writes one
+   file per route (`routes/<name>.<hash>.html`, content-hashed) and the
+   inline runtime as one cacheable `nova.<hash>.js`; the runtime fetches a
+   route's fragment on navigation, prefetches it on hover, and falls back to
+   a full navigation when it cannot be fetched.
+3. ~~**Route prefetching**~~ ✅ - the runtime prefetches a route's data and,
+   now, its fragment on hover and focus; the navigation is client side, and
+   the route's state and data sources are seeded from the route table.
+4. ~~**Chunked assets and a manifest**~~ ✅ - every build writes
+   `nova.manifest.json` (every emitted file with its SHA-256, size and kind);
+   the deploy verifies the artifact is complete and reports which chunks
+   changed since the last release.
 5. **Incremental / partial hydration** - later, with the performance work.
 
 ---
@@ -54,15 +58,15 @@ bundler, the 3D engine, the icon set) get **integrated**.
 | What | Who does it | Nova |
 |---|---|---|
 | Server-state cache (dedup, SWR, GC) | TanStack Query, SWR, Apollo, urql | ✅ **done** - dedup by URL, stale-while-revalidate, retry with backoff ✓ |
-| Client-state store | Redux, Zustand, Pinia, Jotai | ⚠️ state is per component, no store |
-| Form state + validation | React Hook Form, Zod, Valibot | ❌ (forms POST ✓, no validation ✗) |
-| Optimistic updates | TanStack Query | ❌ |
-| Request cancellation | AbortController | ❌ |
-| Retry, backoff, timeout | every data layer | ❌ |
-| Real-time (WS/SSE) | Socket.io, Liveblocks | ❌ |
-| Offline / queued writes | Workbox, TanStack Persist | ❌ |
-| Tables (sort, filter, paginate) | TanStack Table, AG Grid | ❌ |
-| Virtualization | TanStack Virtual, react-window | ❌ |
+| Client-state store | Redux, Zustand, Pinia, Jotai | ✅ **done** - `stores` in the manifest are shared by every component and route (primitive values or a `load` source with `{ loading, data, error }`); local component state shadows a store of the same name |
+| Form state + validation | React Hook Form, Zod, Valibot | ✅ **done** - `form(validate: "errors")` validates on submit and input/change, blocks an invalid submit, marks `aria-invalid`, and reports `nova:form-invalid`/`nova:form-valid` |
+| Optimistic updates | TanStack Query | ✅ **done** - `optimistic(key, value, "url")` changes state first and rolls back on a refusal; a form's `optimistic` attribute does the same |
+| Request cancellation | AbortController | ✅ |
+| Retry, backoff, timeout | every data layer | ✅ |
+| Real-time (WS/SSE) | Socket.io, Liveblocks | ✅ **done** - an SSE stream whose events invalidate the queries they name |
+| Offline / queued writes | Workbox, TanStack Persist | ✅ **done** - a write that cannot reach the network is queued and sent when the browser is back online |
+| Tables (sort, filter, paginate) | TanStack Table, AG Grid | ✅ state-key driven sort/filter, page controls, cursor load-more |
+| Virtualization | TanStack Virtual, react-window | ✅ `for (item in items, virtual: "40", overscan: "5")` - only the visible window is in the DOM, the scroll height is kept with spacers |
 | ORM, migrations, RLS | Prisma, Drizzle | ✅ *deliberately not Nova's job* |
 
 **To do**
@@ -74,15 +78,22 @@ bundler, the 3D engine, the icon set) get **integrated**.
 4. ~~**An error boundary**~~ ✅ - the runtime catches its own errors ✓ and
    reports them as `nova:runtime-error` ✓; the data sources are isolated per
    state ✓, so one failing widget does not take the page down ✓.
-5. **Optimistic updates** - the state is changed first and rolled back if the
-   server refuses.
-6. **Response validation** - the types are compile-time only; the *backend*
-   can change shape without a compile error.
-7. **Pagination** - `load("/api/rows?cursor=…")` plus a "load more" action.
-8. **Real-time** - an SSE connection whose events invalidate the affected
-   queries.
-9. **A shared type contract** - the URL is a string literal today; a
-   generated client (from the backend's OpenAPI ✓) would tie the two together.
+5. ~~**Optimistic updates**~~ ✅ - the state is changed first and rolled back if the
+   server refuses ✓ (`optimistic(key, value, "url")`, plus a form's
+   `optimistic` attribute).
+5. ~~**Response validation**~~ ✅ - the contract says what each endpoint
+   returns, and the runtime checks every answer against it. A mismatch is
+   reported (`NOVA-RUN-6003`), and a data source the contract does not cover
+   is reported at build time (`NOVA-PROJ-3006`).
+6. ~~**Pagination**~~ ✅ - `loadMore(rows, "/api/rows?cursor={cursor}")` fetches the next cursor page, appends its rows, and stores the new cursor.
+7. ~~**Real-time**~~ ✅ - an SSE stream whose events invalidate the affected
+   queries (`nova:invalidated`).
+8. ~~**A shared type contract**~~ ✅ - `nova contract generate openapi.json`
+   writes the contract of the project, so the URL and the type of an answer
+   are tied together.
+9. ~~**Offline / queued writes**~~ ✅ - a write that cannot reach the network
+   is queued (`nova:write-queued`) and sent when the browser is back online
+   (`nova:write-replayed`).
 
 ---
 
@@ -127,7 +138,7 @@ bundler, the 3D engine, the icon set) get **integrated**.
 |---|---|---|
 | CSS / utility CSS | Tailwind, Emotion, vanilla-extract | ✅ plain CSS |
 | Design tokens | Style Dictionary | ✅ `themeTokens` in the manifest |
-| Theming, dark mode | every framework | ✅ |
+| Theming, dark mode | every framework | ✅ light/dark/system, five fixed presets |
 | Component library | Radix, shadcn, Headless UI | ⚠️ 30 built-in elements, no component kit |
 | A11y (semantics, focus, ARIA) | axe, React Aria | ✅ the ARIA model, roles, `lang` |
 | A11y testing | axe-core, Playwright | ⚠️ rules exist, no automated audit |
@@ -142,7 +153,7 @@ bundler, the 3D engine, the icon set) get **integrated**.
    header + a body + a footer 🟢), the stylesheet ships with the page 🟢, and
    they need no runtime JavaScript 🟢. `dialog` 🟢 is the first one that
    carries behaviour 🟢: it opens, it closes, it takes the focus, and it
-   answers the Escape key 🟢. **Left:** the table's sort and filter 🟢.
+   answers the Escape key. **The table is done too:** `sort`/`filter` are state-key driven (header click, `aria-sort`, no rebuild), `page`/`pageSize` turn the rows into pages, a table `for` compiles into a valid `<tbody>`, and `loadMore` appends the next cursor page.
 2. ~~**An icon set**~~ ✅ - 24 icons ✅, drawn on one 24x24 grid with a
    2px stroke ✅ so they read as one family ✅. `icon(name: "check")`
    inlines the SVG ✅: an icon is not a request ✅, and an icon that
@@ -282,16 +293,21 @@ specific entries ✅:
 
 ---
 
-## The order
+## The remaining work, in phases
 
-| # | What | Why it is here |
+The canonical phase plan and the first slice live in `docs/FRONTEND_COMPLETE_PLAN.md`. The short version:
+
+| Phase | Goal | Items |
 |---|---|---|
-| 1 | **Runtime env config** | the deployment seam: one artifact, many environments ✓ |
-| 2 | **Client-side routing, then route prefetching** | the compiler knows the route graph and each route's data ✓ - but the prefetch only pays off if the navigation does not reload the page ✗ (the Studio changes the frame's `src` ✗ today ✓) |
-| 3 | **A component kit + icons + fonts** | the design-system story ✓ |
-| 4 | **EXT-01 Phase 2b + SEC-04 Phase B** | the sandbox and the capability token ✓ |
-| 5 | **MCP server** | the agent story, built on the diagnostics contract ✓ (see the future-updates document ✓) |
-| 6 | **Optimistic updates, pagination, real-time, a typed client** | on top of the cache ✓ |
-| 7 | **3D** | host it ✓; the declarative scene graph comes last ✓ |
-| — | ~~The query cache, cancellation, retry, the error boundary~~ | ✅ **done** ✓ |
-| — | ~~Open the Studio in a real browser~~ | ✅ **done** - `e2e/studio.spec.ts` ✓ |
+| **1** | **Finish the app surface** | ~~F-24~~ ✅ |
+| 2 | Agent surface | ~~F-71~~ ✅ |
+| 3 | Data depth | ~~F-19, F-21, F-22, F-25~~ ✅ |
+| 4 | Performance and delivery | ~~F-07, F-08~~ ✅ |
+| 5 | Quality, DX and observability | ~~F-09, F-42, F-61, F-62, F-65, F-66~~ ✅ |
+| 6 | Deploy, growth and compliance | ~~F-35, F-63, F-64~~ ✅; ~~F-67 v1~~ ✅ (session replay shipped; monetization/billing open) |
+| 7 | Security, platform and ecosystem | ~~F-31, F-33, F-34~~ ✅; F-76 is a product decision |
+| 8 | Media and 3D | ~~F-50~~ done; F-54/F-56 v1+v2 shipped (`model` element + shipped Three.js viewer island via `nova add three`/scaffold; hash-addressed glTF/GLB/KTX2 store + `nova media model` + `media model-optimize` transcode plumbing); F-51 shipped as the model-adapter layer (`nova media cutout`, model project-supplied); F-55 deferred to Phase 10 by design |
+| 9 | AI | F-68, F-69, F-70, F-72, F-73, F-74 |
+| 10 | Architecture bets | F-10, F-11 |
+
+F-07, F-08, F-17, F-18, F-19, F-21, F-22, F-24, F-25, F-38, F-52 and F-71 are done, so **Phases 1 to 6 are complete**: the fmt/lint commands, the @nova/testing component harness, the committed visual baseline plus editor e2e, `window.__novaTelemetry` and the /__nova_api/metrics + /__nova_api/telemetry endpoints shipped. **Phase 6 shipped too:** `nova lint --fix`, the drag and drop e2e, and the deploy/growth/compliance phase: analytics consent with double-sided PII redaction (`/__nova_api/analytics`), per-branch previews (`nova preview`, `nova export --branch`, `nova preview --list`) and feature flags (`getFlag()` reading the deploy environment's variables, `nova dev --env <name>`). F-67 (session replay/monetization) stays open as a product decision. **Phase 7 shipped too:** Studio capability gating for `nova dev` (the ten mutating `/__nova_api` endpoints demand the `x-nova-capability` token the server injects into the Studio page), the auth runtime (`nova:auth-expired` on 401/403/419 with a guarded `?return=` login redirect) and the entropy-based secret scanner with the `nova.security.toml` allowlist. F-76 (installer/code-signing/auto-update) stays open as a product decision. Also in place: the data layer, runtime `if`/`for`, shared stores, the table, form validation, optimistic writes, theming, the fixed presets, virtualization, the MCP server, the API contract and the route chunks.
