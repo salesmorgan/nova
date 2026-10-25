@@ -309,6 +309,11 @@ export class BoundedLRUCache<K, V> {
     return this.map.has(key);
   }
 
+  /** A read-only snapshot of the live keys (MRU order first). */
+  public snapshotKeys(): K[] {
+    return [...this.map.keys()];
+  }
+
   public delete(key: K): boolean {
     const entry = this.map.get(key);
     if (!entry) return false;

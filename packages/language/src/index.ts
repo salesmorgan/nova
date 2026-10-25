@@ -100,6 +100,15 @@ export const NOVA_ELEMENT_CATALOG: Record<string, NovaElementSpec> = {
   // (`nova add three --scaffold model-viewer` does both). Element children
   // render as the no-JS fallback.
   model: { html: "div", void: false },
+  // F-55 v1: a declarative scene graph. A `scene3d` element's children are
+  // not HTML: `camera`, `light` and `object` nodes compile into one scene
+  // JSON graph (`data-nova-scene-props`) that the official scene viewer
+  // island (Nova ships it, the project's own three drives it) builds and
+  // renders. Without JS the element stays a labeled mount.
+  scene3d: { html: "div", void: false },
+  camera: { html: "div", void: false },
+  light: { html: "div", void: false },
+  object: { html: "div", void: false },
   // F-84 CSS pipeline: `stylesheet(src: "src/styles/theme.css")` links a CSS
   // entry. The build bundles the sheet (imports resolved + minified) and the
   // link href is rewritten to the bundled asset path.

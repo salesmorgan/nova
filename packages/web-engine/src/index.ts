@@ -1,4 +1,4 @@
-﻿/**
+/**
  * @nova/web-engine - HTML/CSS Compiler, Unified Project Pipeline & Dev Server
  * Renders Nova ElementNode trees to standard web output without third-party frameworks.
  */
@@ -989,6 +989,548 @@ export function diffBuildManifests(
   return { changed, unchanged };
 }
 
+// ---------------------------------------------------------------------------
+// F-10: incremental static generation (the ISR cache)
+// ---------------------------------------------------------------------------
+
+/** The project's exports cache, under `.nova/cache/export/`. */
+export const NOVA_ISR_CACHE_DIR = path.join(".nova", "cache", "export");
+/** Files skipped when keying the cache (cache itself, deps, output dirs). */
+const ISR_EXCLUDED_DIRS = new Set([
+  "node_modules",
+  ".nova",
+  "dist",
+  ".git",
+  "build",
+  ".build",
+  ".next",
+]);
+
+/**
+ * The fingerprint of everything a static export depends on: content hashes of
+ * all project source files (skipping caches, dependencies and output dirs).
+ * A change in any of them is a cache miss.
+ */
+export function exportIsrKey(projectDir: string): string {
+  const hash = crypto.createHash("sha256");
+  const files: string[] = [];
+  const walk = (dir: string): void => {
+    let entries;
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      if (entry.name.startsWith(".") && dir === projectDir) continue;
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        if (ISR_EXCLUDED_DIRS.has(entry.name)) continue;
+        walk(full);
+        continue;
+      }
+      if (!entry.isFile()) continue;
+      files.push(full);
+    }
+  };
+  walk(projectDir);
+  files.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  const inputs: string[] = [];
+  for (const file of files) {
+    const rel = path.relative(projectDir, file).replace(/\\/g, "/");
+    let stat: fs.Stats;
+    try {
+      stat = fs.statSync(file);
+    } catch {
+      inputs.push(`${rel}:unreadable`);
+      continue;
+    }
+    // Sources get a content hash; big binary assets get size + mtime, which
+    // is far cheaper and just as reliable for a build key.
+    if (stat.size > 512 * 1024) {
+      inputs.push(`${rel}:${stat.size}:${Math.floor(stat.mtimeMs)}`);
+    } else {
+      let content: string;
+      try {
+        content = fs.readFileSync(file).toString("utf-8");
+      } catch {
+        inputs.push(`${rel}:${stat.size}:${Math.floor(stat.mtimeMs)}`);
+        continue;
+      }
+      inputs.push(`${rel}:${crypto.createHash("sha256").update(content).digest("hex")}`);
+    }
+  }
+  hash.update(inputs.join("\n"));
+  return hash.digest("hex");
+}
+
+/**
+ * A previous export's ISR cache record: its key and the file list it stored.
+ * The cache is content-correct: `files.json` was captured after the export
+ * finished, so replaying it reproduces that artifact exactly.
+ */
+interface IsrCacheRecord {
+  key: string;
+  dir: string;
+  files: string[];
+  split: boolean;
+  at: number;
+  /** F-10 v3: the record dir's per-route fragment inputs file, when stored. */
+  fragmentsFile?: string;
+}
+interface IsrCacheMeta extends IsrCacheRecord {
+  version: 1;
+}
+
+function isrCacheMetaPath(projectDir: string): string {
+  return path.join(projectDir, NOVA_ISR_CACHE_DIR, "cache.json");
+}
+
+function readIsrCacheMeta(projectDir: string): IsrCacheMeta | undefined {
+  try {
+    const parsed = JSON.parse(fs.readFileSync(isrCacheMetaPath(projectDir), "utf-8")) as IsrCacheMeta;
+    if (
+      parsed &&
+      parsed.version === 1 &&
+      typeof parsed.key === "string" &&
+      typeof parsed.dir === "string" &&
+      Array.isArray(parsed.files)
+    ) {
+      return parsed;
+    }
+  } catch {
+    // Missing or malformed cache: a full rebuild.
+  }
+  return undefined;
+}
+
+/** The persisted shape of one route fragment in the cache. */
+type IsrFragmentEntries = Record<
+  string,
+  { key: string; html: string; reused?: boolean }
+>;
+
+/**
+ * F-10 v3: reads the previous record's per-route fragment inputs so a
+ * rebuild can reuse fragments whose input key is unchanged (their render is
+ * skipped). A missing or malformed file means full renders, never an error.
+ */
+function readIsrFragments(projectDir: string, record: IsrCacheRecord): IsrFragmentEntries {
+  if (!record.fragmentsFile) return {};
+  try {
+    const raw = path.join(projectDir, NOVA_ISR_CACHE_DIR, record.dir, record.fragmentsFile);
+    return JSON.parse(fs.readFileSync(raw, "utf-8")) as IsrFragmentEntries;
+  } catch {
+    return {};
+  }
+}
+
+/** Replays a cached export into the output directory. Returns the file count. */
+async function replayIsrCache(
+  projectDir: string,
+  record: IsrCacheRecord,
+  targetOut: string
+): Promise<number> {
+  const cacheDir = path.join(projectDir, NOVA_ISR_CACHE_DIR, record.dir);
+  for (const rel of record.files) {
+    const from = path.join(cacheDir, rel);
+    const to = path.join(targetOut, rel);
+    if (!path.resolve(to).startsWith(path.resolve(targetOut) + path.sep)) continue;
+    await fs.promises.mkdir(path.dirname(to), { recursive: true });
+    await fs.promises.copyFile(from, to);
+  }
+  return record.files.length;
+}
+
+/** Stores a finished export in the ISR cache (replacing older records). */
+async function primeIsrCache(
+  projectDir: string,
+  targetOut: string,
+  options: { key: string; split: boolean; fragments?: Record<string, { key: string; html: string; reused?: boolean }> }
+): Promise<void> {
+  const cacheRoot = path.join(projectDir, NOVA_ISR_CACHE_DIR);
+  const cacheDir = path.join(cacheRoot, options.key.slice(0, 16));
+  // One artifact is kept: older keys' records are dropped before replay.
+  try {
+    for (const entry of fs.readdirSync(cacheRoot, { withFileTypes: true })) {
+      if (entry.name === options.key.slice(0, 16) || entry.name === "cache.json") continue;
+      await fs.promises.rm(path.join(cacheRoot, entry.name), { recursive: true, force: true });
+    }
+  } catch {}
+  await fs.promises.mkdir(cacheDir, { recursive: true });
+  const files: string[] = [];
+  const walk = (dir: string): void => {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        walk(full);
+        continue;
+      }
+      const rel = path.relative(targetOut, full).replace(/\\/g, "/");
+      files.push(rel);
+    }
+  };
+  walk(targetOut);
+  for (const rel of files) {
+    const from = path.join(targetOut, rel);
+    const to = path.join(cacheDir, rel);
+    await fs.promises.mkdir(path.dirname(to), { recursive: true });
+    await fs.promises.copyFile(from, to);
+  }
+  const record: IsrCacheMeta & { fragmentsFile?: string } = {
+    version: 1,
+    key: options.key,
+    dir: options.key.slice(0, 16),
+    split: options.split,
+    at: Date.now(),
+    files,
+  };
+  if (options.fragments && Object.keys(options.fragments).length > 0) {
+    // The per-route fragment inputs ride next to the artifact (F-10 v3):
+    // the next rebuild reuses whichever fragments their key still matches.
+    const fragmentsFile = "fragments.json";
+    await fs.promises.writeFile(
+      path.join(cacheDir, fragmentsFile),
+      `${JSON.stringify(options.fragments, null, 2)}\n`,
+      "utf-8"
+    );
+    record.fragmentsFile = fragmentsFile;
+  }
+  await fs.promises.writeFile(
+    isrCacheMetaPath(projectDir),
+    `${JSON.stringify(record, null, 2)}\n`,
+    "utf-8"
+  );
+}
+
+/**
+ * F-10: incremental static regeneration — a production server for a static
+ * export. It serves the exported files with immutable-friendly caching, and
+ * when `revalidate` seconds have passed since a route file was written it
+ * serves that file immediately and fires `onStale` for the background
+ * rebuild (stale-while-revalidate: the visitor never waits).
+ */
+export interface ProdRevalidateRoute {
+  /** A route pattern: a plain prefix ("/blog/") or a glob with "*" ("/posts/*"). */
+  pattern: string;
+  /** The revalidation window in seconds. */
+  revalidate: number;
+}
+
+export class ProdServer {
+  private server: http.Server | null = null;
+  private readonly staleChecked = new Set<string>();
+  private refreshing = false;
+  private readonly routeRules: { re: RegExp; revalidate: number; pattern: string }[];
+  // F-11 v3: the streaming SSR routes and their coalesced in-flight renders.
+  private readonly ssrRules: {
+    re: RegExp;
+    pattern: string;
+    render: (urlPath: string) => Promise<string>;
+  }[];
+  private readonly ssrRunning = new Map<string, Promise<string>>();
+
+  constructor(
+    private readonly root: string,
+    private readonly options: {
+      revalidate?: number;
+      routes?: ProdRevalidateRoute[];
+      onStale?: (relativePath: string) => void;
+      silent?: boolean;
+      ssrRoutes?: Array<{
+        /* A route pattern as above ("", "/x", "/posts/*"). */
+        pattern: string;
+        /* Computes the page HTML at request time. */
+        render: (urlPath: string) => Promise<string>;
+      }>;
+    } = {}
+  ) {
+    // F-10 v2: per-route revalidation windows. The longest matching pattern
+    // wins; everything else uses the site-wide default.
+    this.routeRules = (options.routes ?? [])
+      .filter((route) => typeof route.pattern === "string" && route.pattern.length > 0)
+      .map((route) => {
+        // Patterns are route-style ("/blog/") but match the stored relative
+        // path ("blog/index.html"), so the leading slash never counts.
+        const pattern = route.pattern.replace(/^\/+/, "");
+        const source = pattern
+          .split("*")
+          .map((part) => part.replace(/[.+^${}()|[\]\\?]/g, "\\$&"))
+          .join("[\\s\\S]*");
+        return { re: new RegExp(`^${source}(.*)?$`), revalidate: Math.max(0, Number(route.revalidate) || 0), pattern: route.pattern };
+      });
+    // F-11 v3: SSR routes match the request URL path directly (so "/" is
+    // expressible). These pages are computed at request time, never cached
+    // on disk, and streamed to the visitor in chunks.
+    this.ssrRules = (options.ssrRoutes ?? []).map((route) => {
+      const pattern = route.pattern.replace(/^\/+/, "");
+      const source = pattern
+        .split("*")
+        .map((part) => part.replace(/[.+^${}()|[\]\\?]/g, "\\$&"))
+        .join("[\\s\\S]*");
+      return { re: new RegExp(`^${source}(.*)?$`), pattern: route.pattern, render: route.render };
+    });
+  }
+
+  /** The SSR rule matching a request URL path, or null. */
+  private ssrRuleFor(urlPath: string): { pattern: string; render: (urlPath: string) => Promise<string> } | null {
+    const bare = (urlPath.replace(/^\/+/, "")).replace(/\/+$/, "");
+    let best: { pattern: string; render: (urlPath: string) => Promise<string> } | null = null;
+    let bestLen = -1;
+    for (const rule of this.ssrRules) {
+      if (rule.re.test(bare) && rule.pattern.length > bestLen) {
+        bestLen = rule.pattern.length;
+        best = { pattern: rule.pattern, render: rule.render };
+      }
+    }
+    return best;
+  }
+
+  /**
+   * F-11 v3: compute and stream one SSR response. Concurrent requests to the
+   * same path share one render single-flight coalescing; every completed
+   * response streams its body in chunks so the page head reaches the
+   * visitor while the rest is still being flushed, not whole-block.
+   */
+  private async serveSsr(
+    req: http.IncomingMessage,
+    res: http.ServerResponse,
+    urlPath: string,
+    render: (urlPath: string) => Promise<string>
+  ): Promise<void> {
+    let beingRendered = this.ssrRunning.get(urlPath);
+    if (!beingRendered) {
+      beingRendered = render(urlPath).finally(() => {
+        this.ssrRunning.delete(urlPath);
+      });
+      this.ssrRunning.set(urlPath, beingRendered);
+    }
+    let html: string;
+    try {
+      html = await beingRendered;
+    } catch {
+      if (!res.headersSent) {
+        res.writeHead(500, { "Content-Type": "text/plain; charset=utf-8" });
+        res.end("SSR render failed");
+      } else {
+        res.end();
+      }
+      return;
+    }
+    const body = Buffer.from(html, "utf8");
+    const etag = `"${crypto.createHash("sha256").update(body).digest("hex").slice(0, 16)}"`;
+    if (req.headers["if-none-match"] === etag) {
+      res.writeHead(304, { ETag: etag });
+      res.end();
+      return;
+    }
+    res.writeHead(200, {
+      "Content-Type": "text/html; charset=utf-8",
+      ETag: etag,
+      // Request-scoped: the next request must ask us again. The etag keeps
+      // byte-identical reruns cheap for the browser cache.
+      "Cache-Control": "public, max-age=0, must-revalidate",
+      "X-Content-Type-Options": "nosniff",
+    });
+    if (req.method === "HEAD") {
+      res.end();
+      return;
+    }
+    const CHUNK = 16 * 1024;
+    res.flushHeaders();
+    for (let offset = 0; offset < body.length; offset += CHUNK) {
+      if (res.destroyed) return;
+      const slice = body.subarray(offset, Math.min(offset + CHUNK, body.length));
+      if (!slice.length) break;
+      await new Promise<void>((resolve) => {
+        res.write(slice, () => resolve());
+      });
+      // Let the event loop turn: the socket drains while the rest warms up.
+      await new Promise<void>((resolve) => setImmediate(resolve));
+    }
+    res.end();
+  }
+
+  private ttlFor(rel: string): number {
+    const fallback = Math.max(0, Number(this.options.revalidate ?? 0));
+    let best = -1;
+    let ttl = fallback;
+    for (const rule of this.routeRules) {
+      if (rule.re.test(rel) && rule.pattern.length > best) {
+        best = rule.pattern.length;
+        ttl = rule.revalidate;
+      }
+    }
+    return ttl;
+  }
+
+  private mimeOf(rel: string): string {
+    const ext = path.extname(rel).toLowerCase();
+    if (ext === ".html" || ext === ".htm") return "text/html; charset=utf-8";
+    if (ext === ".js" || ext === ".mjs") return "text/javascript; charset=utf-8";
+    if (ext === ".css") return "text/css; charset=utf-8";
+    if (ext === ".json") return "application/json; charset=utf-8";
+    if (ext === ".png") return "image/png";
+    if (ext === ".jpg" || ext === ".jpeg") return "image/jpeg";
+    if (ext === ".webp") return "image/webp";
+    if (ext === ".avif") return "image/avif";
+    if (ext === ".gif") return "image/gif";
+    if (ext === ".svg") return "image/svg+xml";
+    if (ext === ".webmanifest") return "application/manifest+json";
+    if (ext === ".woff") return "font/woff";
+    if (ext === ".woff2") return "font/woff2";
+    if (ext === ".wasm") return "application/wasm";
+    if (ext === ".glb") return "model/gltf-binary";
+    if (ext === ".gltf") return "model/gltf+json";
+    if (ext === ".ktx2") return "image/ktx2";
+    if (ext === ".txt") return "text/plain; charset=utf-8";
+    if (ext === ".xml") return "application/xml";
+    return "application/octet-stream";
+  }
+
+  /** The absolute file a URI maps to, refusing traversal outside the root. */
+  private resolveRequest(uri: string): string | null {
+    let pathname: string;
+    try {
+      pathname = decodeURIComponent(uri.split("?")[0]);
+    } catch {
+      return null;
+    }
+    const rel = pathname === "/" ? "index.html" : pathname.replace(/^\/+/, "");
+    try {
+      const abs = assertPathInside(this.root, path.join(this.root, rel), "Static file");
+      if (path.relative(this.root, abs).startsWith("..")) return null;
+      return abs;
+    } catch {
+      return null;
+    }
+  }
+
+  /** Expires: a cached response is fresh for the route's revalidate seconds. */
+  private isStale(rel: string): boolean {
+    const ttl = this.ttlFor(rel);
+    if (!(ttl > 0)) return false;
+    if (this.staleChecked.has(rel)) return false;
+    const abs = path.join(this.root, rel);
+    if (!fs.existsSync(abs)) return false;
+    const age = (Date.now() - fs.statSync(abs).mtimeMs) / 1000;
+    if (age <= ttl) return false;
+    // Check once per run: the rebuild decides how fresh the copy is.
+    this.staleChecked.add(rel);
+    return true;
+  }
+
+  private maybeRevalidate(rel: string): void {
+    if (!this.isStale(rel) || !this.options.onStale) return;
+    if (this.refreshing) return;
+    this.refreshing = true;
+    void Promise.resolve()
+      .then(() => this.options.onStale?.(rel))
+      .catch((err) => {
+        if (!this.options.silent) console.error("[nova-serve]", err);
+      })
+      .finally(() => {
+        this.refreshing = false;
+        for (const seen of [...this.staleChecked]) {
+          const abs = path.join(this.root, seen);
+          if (!fs.existsSync(abs)) continue;
+          const age = (Date.now() - fs.statSync(abs).mtimeMs) / 1000;
+          if (age <= this.ttlFor(seen)) this.staleChecked.delete(seen);
+        }
+      });
+  }
+
+  public async start(port = 3000, host = "127.0.0.1"): Promise<number> {
+    return new Promise((resolve, reject) => {
+      this.server = http.createServer((req, res) => {
+        if (req.method !== "GET" && req.method !== "HEAD") {
+          res.writeHead(405, {
+            Allow: "GET, HEAD",
+            "Content-Type": "text/plain; charset=utf-8",
+          });
+          res.end("Method not allowed");
+          return;
+        }
+        let rel = this.resolveRequest(req.url ?? "/");
+        if (rel !== null && fs.existsSync(rel) && fs.statSync(rel).isDirectory()) {
+          // A folder-style route maps to its index page.
+          rel = path.join(rel, "index.html");
+        }
+        // F-11 v3: an SSR route is computed at request time and streamed.
+        // SSR rules precede the filesystem: such a route answers even when
+        // no artifact for it exists on disk. Absolute URL path first (not
+        // the relative file path), so requests like /about?x=1 match too.
+        const requestUrlPath = (req.url ?? "/").split(/[?#]/)[0];
+        const ssrRule = this.ssrRuleFor(requestUrlPath);
+        if (ssrRule) {
+          void this.serveSsr(req, res, requestUrlPath, ssrRule.render);
+          return;
+        }
+        if (rel === null || !fs.existsSync(rel) || !fs.statSync(rel).isFile()) {
+          res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
+          res.end("Not found");
+          return;
+        }
+        // Everything that follows keys off the final file's relative path
+        // (a folder-style route already resolved above): the revalidation
+        // window, the MIME type and the freshness windows all agree.
+        const respectedRel = path.relative(this.root, rel).replace(/\\/g, "/");
+        // Stale-while-revalidate: the on-disk copy answers, the rebuild
+        // happens behind it.
+        this.maybeRevalidate(respectedRel);
+        const stat = fs.statSync(rel);
+        // F-11 v2: the response is a real stream - the first bytes (the page
+        // head) reach the browser while the rest is still on the wire, so a
+        // big page paints without waiting for the whole file.
+        const etag = `"${crypto
+          .createHash("sha256")
+          .update(`${stat.size}:${stat.mtimeMs}:${rel}`)
+          .digest("hex")
+          .slice(0, 16)}"`;
+        const routeTtl = this.ttlFor(respectedRel);
+        if (req.headers["if-none-match"] === etag) {
+          res.writeHead(304, { ETag: etag });
+          res.end();
+          return;
+        }
+        res.writeHead(200, {
+          "Content-Type": this.mimeOf(respectedRel),
+          "Content-Length": String(stat.size),
+          ETag: etag,
+          // The export is content-addressed (F-08); the route's revalidate
+          // window decides freshness, not the cache's guess.
+          "Cache-Control": `public, max-age=0, must-revalidate${
+            routeTtl > 0 ? `, stale-while-revalidate=${routeTtl}` : ""
+          }`,
+          "X-Content-Type-Options": "nosniff",
+        });
+        if (req.method === "HEAD") {
+          res.end();
+          return;
+        }
+        const stream = fs.createReadStream(rel);
+        stream.on("error", () => {
+          if (!res.headersSent) res.writeHead(500, { "Content-Type": "text/plain; charset=utf-8" });
+          res.end("Read error");
+        });
+        stream.pipe(res);
+      });
+      this.server.on("error", reject);
+      this.server.listen(port, host, () => {
+        const address = this.server?.address();
+        resolve(typeof address === "object" && address ? address.port : port);
+      });
+    });
+  }
+
+  public async stop(): Promise<void> {
+    const server = this.server;
+    this.server = null;
+    if (!server) return;
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+}
+
 /**
  * The inline runtime of the page, as a chunk (F-07 + F-08): the reactivity
  * script and the action dispatcher become one cacheable `nova.<hash>.js`
@@ -1057,6 +1599,120 @@ export function rewriteFragmentAssetSources(
     }
   }
   return out;
+}
+
+// ---------------------------------------------------------------------------
+// F-55 v1: the declarative scene graph
+// ---------------------------------------------------------------------------
+
+/** One node of a declarative scene (a camera, a light or an object). */
+export interface NovaSceneSpec {
+  kind: "camera" | "light" | "object";
+  [key: string]: unknown;
+}
+
+/** A compiled `scene3d` element: the graph JSON the scene viewer mounts on. */
+export interface NovaSceneGraph {
+  background?: string;
+  nodes: NovaSceneSpec[];
+}
+
+/** Parses a vector attribute: "[x, y, z]", "x, y, z" or "x y z". */
+export function sceneVector(value: unknown): number[] | undefined {
+  if (typeof value !== "string") return undefined;
+  const parts = value
+    .trim()
+    .replace(/^\[|\]$/g, "")
+    .split(/[,\s]+/)
+    .filter((part) => part.length > 0)
+    .map((part) => Number(part));
+  if (parts.length < 3 || parts.some((n) => !Number.isFinite(n))) return undefined;
+  return parts.slice(0, 3);
+}
+
+function sceneNumber(value: unknown, fallback: number): number {
+  const n = Number(value);
+  return Number.isFinite(n) ? n : fallback;
+}
+
+/**
+ * Compiles a `scene3d` element and its `camera`/`light`/`object` children
+ * into the scene JSON the shipped viewer island renders. Unrecognized
+ * children are ignored (they render as the page's no-JS fallback instead).
+ */
+export function sceneGraphFromNode(
+  node: Pick<ElementNode, "attributes" | "children">
+): NovaSceneGraph {
+  const graph: NovaSceneGraph = { nodes: [] };
+  const background = node.attributes?.background;
+  if (typeof background === "string" && background.trim()) {
+    graph.background = background.trim();
+  }
+  for (const child of node.children ?? []) {
+    if (typeof child === "string") continue;
+    const a = child.attributes as Record<string, unknown>;
+    if (child.tag === "camera") {
+      const camera: NovaSceneSpec = { kind: "camera" };
+      const pos = sceneVector(a.pos ?? a.position);
+      if (pos) camera.pos = pos;
+      const lookAt = sceneVector(a.lookAt);
+      if (lookAt) camera.lookAt = lookAt;
+      if (a.fov !== undefined) camera.fov = sceneNumber(a.fov, 60);
+      graph.nodes.push(camera);
+      continue;
+    }
+    if (child.tag === "light") {
+      const kind = String(a.type ?? a.kind ?? "ambient").trim().toLowerCase();
+      const allowed = ["ambient", "directional", "point", "spot"];
+      const light: NovaSceneSpec = {
+        kind: "light",
+        type: allowed.includes(kind) ? kind : "ambient",
+      };
+      if (a.intensity !== undefined) light.intensity = sceneNumber(a.intensity, kind === "ambient" ? 0.8 : 1);
+      if (typeof a.color === "string" && a.color.trim()) light.color = a.color.trim();
+      const pos = sceneVector(a.pos ?? a.position);
+      if (pos) light.pos = pos;
+      graph.nodes.push(light);
+      continue;
+    }
+    if (child.tag === "object") {
+      const obj: NovaSceneSpec = { kind: "object" };
+      if (typeof a.model === "string" && a.model.trim()) {
+        obj.model = a.model.trim();
+      } else {
+        const shape = String(a.shape ?? "box").trim().toLowerCase();
+        const allowed = ["box", "sphere", "knot", "torus", "cylinder", "cone", "plane"];
+        obj.shape = allowed.includes(shape) ? shape : "box";
+      }
+      const pos = sceneVector(a.pos ?? a.position);
+      if (pos) obj.pos = pos;
+      const rot = sceneVector(a.rot ?? a.rotation);
+      if (rot) obj.rot = rot;
+      const scale = sceneVector(a.scale);
+      if (scale) obj.scale = scale;
+      if (typeof a.color === "string" && a.color.trim()) obj.color = a.color.trim();
+      if (a.spin !== undefined) obj.spin = sceneNumber(a.spin, 0);
+      if (a.roughness !== undefined) obj.roughness = sceneNumber(a.roughness, 0.4);
+      if (a.metalness !== undefined) obj.metalness = sceneNumber(a.metalness, 0.1);
+      // F-55 v2: interactivity. An id labels the node (and reports it in the
+      // scene events), onclick routes a click to the action dispatcher, and
+      // anim declares one built-in looped motion (spin falls back to the
+      // plain `spin` attribute when the shorthand is used without it).
+      if (typeof a.id === "string" && a.id.trim()) obj.id = a.id.trim();
+      if (typeof a.onclick === "string" && a.onclick.trim()) obj.onclick = a.onclick.trim();
+      if (typeof a.hover === "boolean") obj.hover = a.hover;
+      else if (a.hover !== undefined) obj.hover = String(a.hover).trim().toLowerCase() === "true";
+      const anim = String(a.anim ?? a.animation ?? "")
+        .trim()
+        .toLowerCase();
+      const animAllowed = ["spin", "bob", "pulse", "orbit"];
+      if (animAllowed.includes(anim)) obj.anim = anim;
+      if (a.speed !== undefined) obj.speed = sceneNumber(a.speed, 1);
+      graph.nodes.push(obj);
+      continue;
+    }
+  }
+  return graph;
 }
 
 /**
@@ -1246,6 +1902,28 @@ export async function rewriteIslandEntries(
   return result;
 }
 
+const __embeddedFnSourceCache = new Map<Function, string>();
+
+/**
+ * Embedded runtime helpers must not depend on who compiled them: a function
+ * compiled by vitest from source and the same function compiled by tsc into
+ * dist have different whitespace and brace shaping, which would make the
+ * page bytes differ between the inline path and the worker path. Through
+ * one deterministic esbuild pass, every environment embeds the same bytes.
+ */
+function canonicalEmbeddedFnSource(fn: Function): string {
+  const cached = __embeddedFnSourceCache.get(fn);
+  if (cached !== undefined) return cached;
+  const { transformSync } = require("esbuild");
+  let canonical: string;
+  try {
+    canonical = transformSync(fn.toString(), { loader: "js", minify: true, target: "es2020" }).code;
+  } catch {
+    canonical = fn.toString();
+  }
+  __embeddedFnSourceCache.set(fn, canonical);
+  return canonical;
+}
 /**
  * F-54: the official model-viewer island Nova ships. It is written into the
  * project's `.nova/islands/` directory when a page uses a `model` element, so
@@ -1253,15 +1931,24 @@ export async function rewriteIslandEntries(
  * It deliberately depends on nothing Nova hosts: the viewer hosts whatever
  * Three.js version the project installed.
  */
-const MODEL_VIEWER_ISLAND_SOURCE = `// Generated by Nova (F-54): the official model viewer island.
+const MODEL_VIEWER_ISLAND_SOURCE = `// Generated by Nova (F-54 v2): the official model viewer island.
 // Hosts the installed Three.js inside a "model" element. Nova regenerates
 // this file on every build that uses a model element.
 import * as THREE from "three";
 import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
+import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
 
 export default function mount(api: {
   root: HTMLElement;
-  props: { src?: string; background?: string };
+  props: {
+    src?: string;
+    background?: string;
+    camera?: number[];
+    fov?: number;
+    controls?: boolean;
+    autorotate?: number;
+    spin?: boolean;
+  };
 }): void {
   var root: HTMLElement = api.root;
   var props = api.props || {};
@@ -1279,17 +1966,39 @@ export default function mount(api: {
   if (props.background) {
     scene.background = new THREE.Color(String(props.background));
   }
-  var camera = new THREE.PerspectiveCamera(45, width / height, 0.1, 1000);
-  camera.position.set(0, 1.5, 4);
+  var fov = typeof props.fov === "number" && props.fov > 0 ? props.fov : 45;
+  var camera = new THREE.PerspectiveCamera(fov, width / height, 0.1, 1000);
+  var camPos = Array.isArray(props.camera) ? props.camera : [0, 1.5, 4];
+  camera.position.set(Number(camPos[0]) || 0, Number(camPos[1]) || 0, Number(camPos[2]) || 0);
+  camera.lookAt(0, 0, 0);
 
   scene.add(new THREE.HemisphereLight(0xffffff, 0x333344, 1.5));
   scene.add(new THREE.DirectionalLight(0xffffff, 0.8));
 
+  // F-54 v2 viewer controls: drag to orbit, wheel to zoom, optional camera
+  // auto-rotate. Without controls the model keeps its own spin so existing
+  // pages keep rendering exactly as they did on v1.
+  var controls = props.controls ? new OrbitControls(camera, renderer.domElement) : null;
+  if (controls) {
+    controls.target.set(0, 0, 0);
+    controls.enableDamping = true;
+    controls.dampingFactor = 0.08;
+    if (typeof props.autorotate === "number" && props.autorotate > 0) {
+      controls.autoRotate = true;
+      controls.autoRotateSpeed = props.autorotate;
+    }
+  }
+
   var loader = new GLTFLoader();
   var model: THREE.Object3D | null = null;
+  var spin = typeof props.spin === "boolean" ? props.spin : true;
   var raf = 0;
   var render = function (): void {
-    if (model) model.rotation.y += 0.012;
+    if (controls) {
+      controls.update();
+    } else if (model && spin) {
+      model.rotation.y += 0.012;
+    }
     renderer.render(scene, camera);
     raf = requestAnimationFrame(render);
   };
@@ -1336,17 +2045,365 @@ async function bundleShippedModelViewer(
  * URL of the model file.
  */
 export function rewriteModelViewers(html: string, viewerBundleFile: string): string {
-  return html.replace(/data-nova-model-src="([^"]*)"/g, (_m, rawSrc: string) => {
+  return html.replace(/data-nova-model-src="([^"]*)"([^>]*)>/g, (_m, rawSrc: string, rest: string) => {
     const srcPath = unescapeHtmlAttribute(rawSrc).trim();
     const url = srcPath.startsWith("/") ? srcPath : "/" + srcPath;
-    let props = "";
-    try {
-      props = escapeHtml(JSON.stringify({ src: url }));
-    } catch {
-      props = escapeHtml('{"src":"' + url + '"}');
+    const props: Record<string, unknown> = { src: url };
+    // The background and the v2 viewer options ride on sibling attributes
+    // emitted into the same tag by the compiler.
+    const bgMatch = rest.match(/data-nova-model-bg="([^"]*)"/);
+    if (bgMatch) {
+      const bg = unescapeHtmlAttribute(bgMatch[1]).trim();
+      if (bg) props.background = bg;
     }
-    return `${_m} data-nova-widget-src="assets/bundles/${viewerBundleFile}" data-nova-widget-props="${props}"`;
+    const optsMatch = rest.match(/data-nova-model-opts="([^"]*)"/);
+    if (optsMatch) {
+      try {
+        const opts = JSON.parse(unescapeHtmlAttribute(optsMatch[1]));
+        if (opts && typeof opts === "object") {
+          for (const [optKey, optValue] of Object.entries(opts)) {
+            if (optValue !== null && optValue !== undefined) props[optKey] = optValue;
+          }
+        }
+      } catch {
+        // A malformed opts attribute must not kill the mount: the viewer
+        // stays functional with its defaults.
+      }
+    }
+    let serialized = "";
+    try {
+      serialized = JSON.stringify(props);
+    } catch {
+      serialized = '{"src":"' + url + '"}';
+    }
+    return `${_m} data-nova-widget-src="assets/bundles/${viewerBundleFile}" data-nova-widget-props="${escapeHtml(serialized)}">`;
   });
+}
+
+/**
+ * F-55 v1: the official scene viewer island. The declarative `scene3d`
+ * graph compiles to `data-nova-scene-props`; this island builds the actual
+ * Three.js scene (camera, lights, objects, optional GLTF models) from it and
+ * hosts the project's own three install.
+ */
+const SCENE_VIEWER_ISLAND_SOURCE = `// Generated by Nova (F-55): the official declarative scene viewer island.
+// Builds a Three.js scene from the compiled "scene3d" graph. Nova
+// regenerates this file on every build that uses a scene3d element.
+import * as THREE from "three";
+import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
+
+export default function mount(api: {
+  root: HTMLElement;
+  action?: (actionStr: string) => void;
+  props: {
+    background?: string;
+    nodes: Array<Record<string, any>>;
+  };
+}): void {
+  var root: HTMLElement = api.root;
+  var props = api.props || { nodes: [] };
+  var nodes: Array<Record<string, any>> = Array.isArray(props.nodes) ? props.nodes : [];
+  var dispatchAction = typeof api.action === "function" ? api.action : null;
+  root.textContent = "";
+  var width = root.clientWidth || 480;
+  var height = root.clientHeight || 360;
+  var renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+  renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+  renderer.setSize(width, height);
+  renderer.domElement.style.width = "100%";
+  renderer.domElement.style.display = "block";
+  root.appendChild(renderer.domElement);
+
+  var scene = new THREE.Scene();
+  if (props.background) {
+    scene.background = new THREE.Color(String(props.background));
+  }
+  if (scene.background === null || scene.background === undefined) {
+    scene.background = new THREE.Color("#1e1b4b");
+  }
+
+  var camera: THREE.PerspectiveCamera = new THREE.PerspectiveCamera(60, width / height, 0.1, 1000);
+  var cameraCamera = nodes.find(function (n: Record<string, any>) { return n.kind === "camera"; });
+  if (cameraCamera) {
+    if (cameraCamera.fov) camera.fov = Number(cameraCamera.fov);
+    var lookAt = cameraCamera.lookAt;
+    var pos = cameraCamera.pos || [0, 1.5, 4];
+    camera.position.set(pos[0] || 0, pos[1] || 1.5, pos[2] || 4);
+    if (Array.isArray(lookAt)) camera.lookAt(new THREE.Vector3(lookAt[0] || 0, lookAt[1] || 0, lookAt[2] || 0));
+  } else {
+    camera.position.set(0, 1.5, 4);
+    camera.lookAt(0, 0, 0);
+  }
+
+  var lights = nodes.filter(function (n: Record<string, any>) { return n.kind === "light"; });
+  for (var i = 0; i < lights.length; i++) {
+    var light = lights[i];
+    var lum = null;
+    if (light.type === "directional") lum = new THREE.DirectionalLight(0xffffff, light.intensity == null ? 1 : Number(light.intensity));
+    else if (light.type === "point") lum = new THREE.PointLight(0xffffff, light.intensity == null ? 1 : Number(light.intensity));
+    else if (light.type === "spot") lum = new THREE.SpotLight(0xffffff, light.intensity == null ? 1 : Number(light.intensity));
+    else lum = new THREE.AmbientLight(0xffffff, light.intensity == null ? 0.8 : Number(light.intensity));
+    if (lum && Array.isArray(light.pos) && light.type !== "ambient") lum.position.set(light.pos[0] || 0, light.pos[1] || 0, light.pos[2] || 0);
+    if (light.color && lum && typeof (lum as any).color !== "undefined") {
+      try { (lum as any).color = new THREE.Color(String(light.color)); } catch (err) {}
+    }
+    if (lum) scene.add(lum);
+  }
+
+  var objects = nodes.filter(function (n: Record<string, any>) { return n.kind === "object"; });
+  var loader = new GLTFLoader();
+  var spinning: Array<{ obj: THREE.Object3D; speed: number }> = [];
+  // F-55 v2: built-in looped motions. Every animator carries the base pose
+  // it bobs, pulses or orbits around, and the timeline is seconds.
+  var animators: Array<{ obj: THREE.Object3D; anim: string; speed: number; baseY: number; basePos: THREE.Vector3 }> = [];
+  // F-55 v2: interactive objects. Hover raises an emissive highlight, a
+  // click announces "nova:scene-click" (with the node id) and, when the
+  // compiled graph carries one, routes to the action dispatcher through the
+  // island bridge - the hydration runtime already handed it in.
+  var clickables: Array<{ mesh: THREE.Object3D; onclick: string; id: string; hoverable: boolean; materials: Array<any> }> = [];
+  var raycaster = new THREE.Raycaster();
+  var pointer = new THREE.Vector2();
+  var hoveredEntry: { mesh: THREE.Object3D; hoverable: boolean; materials: Array<any>; onclick: string; id: string } | null = null;
+  function collectMaterials(obj: THREE.Object3D): Array<any> {
+    var found: Array<any> = [];
+    obj.traverse(function (child: THREE.Object3D) {
+      var mat = (child as any).material;
+      if (mat && mat.emissive) found.push(mat);
+    });
+    return found;
+  }
+  function isDescendant(ancestor: THREE.Object3D, node: THREE.Object3D): boolean {
+    var walk = node;
+    while (walk) {
+      if (walk === ancestor) return true;
+      walk = walk.parent as THREE.Object3D;
+    }
+    return false;
+  }
+  for (var j = 0; j < objects.length; j++) {
+    (function (object: Record<string, any>) {
+      var color = object.color ? String(object.color) : "#8b5cf6";
+      var material = new THREE.MeshStandardMaterial({ color: new THREE.Color(color), roughness: object.roughness == null ? 0.4 : Number(object.roughness), metalness: object.metalness == null ? 0.1 : Number(object.metalness) });
+      var mesh: THREE.Mesh | null = null;
+      if (object.shape === "sphere") mesh = new THREE.Mesh(new THREE.SphereGeometry(1, 32, 24), material);
+      else if (object.shape === "torus" || object.shape === "knot") mesh = new THREE.Mesh(new THREE.TorusKnotGeometry(0.7, 0.24, 128, 24), material);
+      else if (object.shape === "cylinder") mesh = new THREE.Mesh(new THREE.CylinderGeometry(0.7, 0.7, 1.6, 32), material);
+      else if (object.shape === "cone") mesh = new THREE.Mesh(new THREE.ConeGeometry(0.8, 1.6, 32), material);
+      else if (object.shape === "plane") mesh = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), material);
+      else mesh = new THREE.Mesh(new THREE.BoxGeometry(1, 1, 1), material);
+      if (Array.isArray(object.pos)) mesh.position.set(object.pos[0] || 0, object.pos[1] || 0, object.pos[2] || 0);
+      if (Array.isArray(object.rot)) mesh.rotation.set(object.rot[0] || 0, object.rot[1] || 0, object.rot[2] || 0);
+      if (Array.isArray(object.scale)) mesh.scale.set(object.scale[0] == null ? 1 : object.scale[0], object.scale[1] == null ? 1 : object.scale[1], object.scale[2] == null ? 1 : object.scale[2]);
+      if (object.id) mesh.name = String(object.id);
+      scene.add(mesh);
+      var speed = object.speed == null ? 1 : Number(object.speed);
+      if (Number(object.spin)) spinning.push({ obj: mesh, speed: Number(object.spin) });
+      else if (object.anim === "spin") spinning.push({ obj: mesh, speed: Number(object.spin) || 0.02 });
+      var anim = object.anim ? String(object.anim) : "";
+      if (anim === "bob") animators.push({ obj: mesh, anim: "bob", speed: speed, baseY: mesh.position.y, basePos: mesh.position.clone() });
+      else if (anim === "pulse") animators.push({ obj: mesh, anim: "pulse", speed: speed, baseY: mesh.position.y, basePos: mesh.position.clone() });
+      else if (anim === "orbit") animators.push({ obj: mesh, anim: "orbit", speed: speed, baseY: mesh.position.y, basePos: mesh.position.clone() });
+      if (object.onclick || object.hover === true || object.id) {
+        clickables.push({
+          mesh: mesh,
+          onclick: object.onclick ? String(object.onclick) : "",
+          id: object.id ? String(object.id) : "",
+          hoverable: object.hover === true,
+          materials: collectMaterials(mesh)
+        });
+      }
+      if (object.model) {
+        loader.load(
+          String(object.model),
+          function (gltf: { scene: THREE.Object3D }) {
+            gltf.scene.position.add(mesh.position);
+            var inherited = mesh.rotation.clone();
+            gltf.scene.rotation.copy(inherited);
+            gltf.scene.name = mesh.name;
+            scene.add(gltf.scene);
+            if (Number(object.spin)) spinning.push({ obj: gltf.scene, speed: Number(object.spin) });
+            scene.remove(mesh);
+          }
+        );
+      }
+    })(objects[j]);
+  }
+
+  function pick(event: PointerEvent): THREE.Object3D | null {
+    var rect = root.getBoundingClientRect();
+    pointer.x = ((event.clientX - rect.left) / Math.max(rect.width, 1)) * 2 - 1;
+    pointer.y = -((event.clientY - rect.top) / Math.max(rect.height, 1)) * 2 + 1;
+    raycaster.setFromCamera(pointer, camera);
+    var targets: THREE.Object3D[] = [];
+    for (var c = 0; c < clickables.length; c++) targets.push(clickables[c].mesh);
+    var hits = raycaster.intersectObjects(targets, true);
+    return hits.length > 0 ? hits[0].object : null;
+  }
+  function setHighlight(entry: { materials: Array<any>; hoverable: boolean } | null, on: boolean): void {
+    if (!entry) return;
+    for (var m = 0; m < entry.materials.length; m++) {
+      try {
+        if (on) {
+          entry.materials[m].emissive = new THREE.Color(0x4c1d95);
+          entry.materials[m].emissiveIntensity = 0.55;
+        } else {
+          entry.materials[m].emissiveIntensity = 0;
+        }
+      } catch (err) {}
+    }
+  }
+  root.addEventListener("pointermove", function (event: PointerEvent) {
+    var found = pick(event);
+    var hit: typeof hoveredEntry = null;
+    if (found) {
+      for (var c = 0; c < clickables.length; c++) {
+        var entry = clickables[c];
+        if (entry.hoverable && (found === entry.mesh || isDescendant(entry.mesh, found))) hit = entry;
+      }
+    }
+    if (hit !== hoveredEntry) {
+      setHighlight(hoveredEntry, false);
+      hoveredEntry = hit;
+      setHighlight(hoveredEntry, true);
+      root.style.cursor = hoveredEntry ? "pointer" : "";
+    }
+  });
+  root.addEventListener("pointerleave", function () {
+    setHighlight(hoveredEntry, false);
+    hoveredEntry = null;
+    root.style.cursor = "";
+  });
+  root.addEventListener("pointerdown", function (event: PointerEvent) {
+    var found = pick(event);
+    if (!found) return;
+    for (var c = 0; c < clickables.length; c++) {
+      var entry = clickables[c];
+      if (found === entry.mesh || isDescendant(entry.mesh, found)) {
+        window.dispatchEvent(new CustomEvent("nova:scene-click", { detail: { id: entry.id } }));
+        if (entry.onclick && typeof api.action === "function") {
+          try { api.action(entry.onclick); } catch (err) {}
+        }
+        return;
+      }
+    }
+  });
+
+  var raf = 0;
+  var render = function (): void {
+    var now = Date.now() / 1000;
+    for (var s = 0; s < spinning.length; s++) spinning[s].obj.rotation.y += spinning[s].speed;
+    for (var a = 0; a < animators.length; a++) {
+      var an = animators[a];
+      var phase = now * an.speed * Math.PI * 2;
+      if (an.anim === "bob") an.obj.position.y = an.baseY + Math.sin(phase) * 0.25;
+      else if (an.anim === "pulse") {
+        var p = 1 + Math.sin(phase) * 0.15;
+        an.obj.scale.set(p, p, p);
+      } else if (an.anim === "orbit") {
+        var angle = phase;
+        an.obj.position.x = an.basePos.x + Math.cos(angle) * 1.2;
+        an.obj.position.z = an.basePos.z + Math.sin(angle) * 1.2;
+        an.obj.position.y = an.basePos.y;
+      }
+    }
+    renderer.render(scene, camera);
+    raf = requestAnimationFrame(render);
+  };
+  render();
+}
+`;
+
+/** Write the shipped scene viewer into the project; returns its entry path. */
+function shippedSceneViewerEntry(projectDir: string): string {
+  const dir = path.join(projectDir, ".nova", "islands");
+  fs.mkdirSync(dir, { recursive: true });
+  const file = path.join(dir, "nova-scene-viewer.ts");
+  fs.writeFileSync(file, SCENE_VIEWER_ISLAND_SOURCE, "utf8");
+  return file;
+}
+
+/** One bundle of the shipped scene viewer: resolved once per page. */
+async function bundleShippedSceneViewer(
+  bundler: { bundle: (req: { kind: "bundle.entry"; entry: string; params: { format: "esm"; minify: boolean } }) => Promise<{ bytes: Uint8Array; hash: string }> },
+  projectDir: string
+): Promise<string> {
+  const entry = shippedSceneViewerEntry(projectDir);
+  const output = await bundler.bundle({
+    kind: "bundle.entry",
+    entry,
+    params: { format: "esm", minify: true },
+  });
+  const fileName = `nova-scene-viewer-${output.hash.slice(0, 12)}.js`;
+  importAsset(projectDir, fileName, output.bytes, { subdir: "bundles" });
+  return fileName;
+}
+
+/**
+ * F-55: turn every `data-nova-scene-props` marker into a widget mount of the
+ * shipped scene viewer island. The props belong to the graph JSON the
+ * compiler embedded in the marker.
+ */
+export function rewriteScenes(html: string, sceneBundleFile: string): string {
+  return html.replace(/data-nova-scene-props="([^"]*)"/g, (_m, rawProps: string) => {
+    const props = unescapeHtmlAttribute(rawProps);
+    return `${_m} data-nova-widget-src="assets/bundles/${sceneBundleFile}" data-nova-widget-props="${props}"`;
+  });
+}
+
+/**
+ * F-11 v3: pages built outside the export (the streaming SSR server) still
+ * need their islands resolved and bundled. The DevServer preview and the SSR
+ * server both apply exactly this bundle pipeline, so there is no fork
+ * between them: one behavior, one default.
+ */
+export async function bundlePageIslands(
+  projectDir: string,
+  html: string,
+  bundler: { bundle: (req: { kind: "bundle.entry"; entry: string; params: { format: "esm"; minify: boolean } }) => Promise<{ bytes: Uint8Array; hash: string }> }
+): Promise<string> {
+  if (
+    html.indexOf("data-nova-widget-src") < 0 &&
+    html.indexOf("data-nova-css-src") < 0 &&
+    html.indexOf("data-nova-model-src") < 0 &&
+    html.indexOf("data-nova-scene-props") < 0
+  ) {
+    return html;
+  }
+  let result = await rewriteIslandEntries(html, projectDir, async (entryAbs) => {
+    const params = { format: "esm" as const, minify: true };
+    const output = await bundler.bundle({ kind: "bundle.entry", entry: entryAbs, params });
+    const baseName = path.basename(entryAbs).replace(/\.[^.]+$/, "");
+    const suffix = path.extname(entryAbs).toLowerCase() === ".css" ? ".css" : ".js";
+    const fileName = `${baseName}-${output.hash.slice(0, 12)}${suffix}`;
+    importAsset(projectDir, fileName, output.bytes, { subdir: "bundles" });
+    return { fileName, bytes: output.bytes };
+  });
+  if (result.indexOf("data-nova-model-src") >= 0) {
+    const viewerFile = await bundleShippedModelViewer(bundler, projectDir);
+    result = rewriteModelViewers(result, viewerFile);
+  }
+  if (result.indexOf("data-nova-scene-props") >= 0) {
+    const sceneViewerFile = await bundleShippedSceneViewer(bundler, projectDir);
+    result = rewriteScenes(result, sceneViewerFile);
+  }
+  return result;
+}
+
+/**
+ * F-11 v3: computes a page at request time and returns fully-bundled HTML for
+ * it. This is the compile-side half of streaming SSR: the server calls it per
+ * request (single-flight coalescing is the caller's decision) and streams the
+ * result. Without `scenes`/`three` islands the rewrite is a no-op.
+ */
+export async function renderSsrPage(projectDir: string): Promise<string> {
+  const result = await ProjectPipeline.runAsync(projectDir, { enableStudioBridge: false });
+  if (!result.success || typeof result.html !== "string") {
+    const firstError = result.diagnostics.find((d) => d.severity === "error");
+    throw new Error(
+      firstError ? `SSR compile failed: ${firstError.code} - ${firstError.message}` : "SSR compile failed"
+    );
+  }
+  return bundlePageIslands(projectDir, result.html, new Bundler({ maxConcurrentJobs: 2 }));
 }
 
 // Short-lived cache for interactive Studio API listings. The pipeline itself always rescans to
@@ -2373,6 +3430,14 @@ export class WebCompiler {
         });
 
         window.addEventListener("click", (e) => {
+          // The bridge only exists to report element selection up to the
+          // Studio's parent frame. When the page is loaded directly (not in
+          // the Studio's preview iframe) there is nothing to report, so the
+          // click must flow normally: swallowing it here would stop every
+          // plain click on the page (this runs in the capture phase, so it
+          // would otherwise kill the click before the element's own listeners
+          // and actions ever run).
+          if (window === window.parent) return;
           // A form is interactive surface, not something to select. Let clicks
           // inside it reach inputs and the submit button so previews work.
           if (e.target && e.target.closest && e.target.closest("[data-nova-submit]")) return;
@@ -2651,6 +3716,7 @@ export class WebCompiler {
     // so its marker counts here too.
     const islandsRuntimeScript = bodyHtml.indexOf("data-nova-widget-src") >= 0
       || bodyHtml.indexOf("data-nova-model-src") >= 0
+      || bodyHtml.indexOf("data-nova-scene-props") >= 0
       ? `
     <script id="__nova_islands_runtime">
       (() => {
@@ -2683,7 +3749,16 @@ export class WebCompiler {
           return api;
         }
         var mounts = Array.prototype.slice.call(document.querySelectorAll('[data-nova-widget-src]'));
-        mounts.forEach(function (root) {
+        // F-11 partial hydration: an island declares when it wakes up via
+        // its data-nova-widget-hydration attribute. "eager" (the default, and
+        // anything unrecognized) mounts immediately; "idle" waits for a
+        // browser idle slot and "visible" for the mount to enter the
+        // viewport. The island's code - possibly a heavy WebGL bundle - is
+        // not even imported before its strategy releases it.
+        function hydrationOf(root) {
+          return String(root.getAttribute('data-nova-widget-hydration') || 'eager').toLowerCase();
+        }
+        function wake(root) {
           var src = root.getAttribute('data-nova-widget-src');
           if (!src) return;
           // A bare 'assets/...' specifier is not a valid import, so it is
@@ -2698,6 +3773,35 @@ export class WebCompiler {
           }, function (err) {
             console.error('[nova-island]', src, err);
           });
+        }
+        mounts.forEach(function (root) {
+          var strategy = hydrationOf(root);
+          if (strategy === 'visible') {
+            if (typeof IntersectionObserver === 'function') {
+              var observer = new IntersectionObserver(function (entries) {
+                for (var i = 0; i < entries.length; i++) {
+                  if (entries[i].isIntersecting) {
+                    observer.disconnect();
+                    wake(root);
+                    return;
+                  }
+                }
+              }, { rootMargin: '0px 0px 10% 0px' });
+              observer.observe(root);
+            } else {
+              wake(root);
+            }
+            return;
+          }
+          if (strategy === 'idle') {
+            if (typeof requestIdleCallback === 'function') {
+              requestIdleCallback(function () { wake(root); });
+            } else {
+              setTimeout(function () { wake(root); }, 300);
+            }
+            return;
+          }
+          wake(root);
         });
       })();
     </script>`
@@ -2847,7 +3951,7 @@ export class WebCompiler {
 
         // The checker is the same code the CLI uses, embedded by value so the
         // page and the build never disagree about what the contract means.
-        var __novaValidate = ${validateNovaValue.toString()};
+        var __novaValidate = ${canonicalEmbeddedFnSource(validateNovaValue)};
 
         function __novaCheckContract(url, data) {
           if (!__novaContract || !__novaContract.schemas) return null;
@@ -5285,6 +6389,14 @@ ${scriptsBodyHtml}  ${reactivityScript}
     let modelSrc: string | null = null;
     let modelAlt: string | null = null;
     let modelBg: string | null = null;
+    // F-54 v2: the viewer controls (camera, fov, orbit controls, camera
+    // auto-rotate speed, model spin) are consumed here and emitted as one
+    // options attribute; everything else stays a plain HTML attribute.
+    let modelCamera: string | null = null;
+    let modelFov: number | null = null;
+    let modelControls = false;
+    let modelAutorotate: number | null = null;
+    let modelSpin: boolean | null = null;
 
     for (const [k, v] of Object.entries(node.attributes)) {
       cancellationToken?.throwIfCancelled();
@@ -5301,6 +6413,35 @@ ${scriptsBodyHtml}  ${reactivityScript}
         }
         if (key === "background" && String(v).trim()) {
           modelBg = String(v).trim();
+          continue;
+        }
+        if (key === "camera" && String(v).trim()) {
+          modelCamera = String(v).trim();
+          continue;
+        }
+        if (key === "fov") {
+          const fovNumber = Number(String(v).trim());
+          if (Number.isFinite(fovNumber) && fovNumber > 0) modelFov = fovNumber;
+          continue;
+        }
+        if (key === "controls") {
+          const raw = String(v).trim().toLowerCase();
+          modelControls = raw === "" || raw === "true" || raw === "drag" || raw === "orbit";
+          continue;
+        }
+        if (key === "autorotate") {
+          const raw = String(v).trim();
+          if (raw === "") {
+            modelAutorotate = 2.5;
+            continue;
+          }
+          const autorotateNumber = Number(raw);
+          if (Number.isFinite(autorotateNumber) && autorotateNumber > 0) modelAutorotate = autorotateNumber;
+          continue;
+        }
+        if (key === "spin") {
+          const raw = String(v).trim().toLowerCase();
+          modelSpin = raw !== "false" && raw !== "0" && raw !== "no";
           continue;
         }
       }
@@ -5369,6 +6510,17 @@ ${scriptsBodyHtml}  ${reactivityScript}
         }
         continue;
       }
+      // F-11 partial hydration: when an island wakes up is declarative and
+      // never runs the island's code before it is needed. `eager` (the
+      // default) mounts immediately; `idle` waits for a browser idle slot
+      // and `visible` for the island to enter the viewport.
+      if (node.tag === "widget" && k.toLowerCase() === "hydration") {
+        const strategy = String(v).trim().toLowerCase();
+        if (strategy === "idle" || strategy === "visible") {
+          attrs.push(`data-nova-widget-hydration="${strategy}"`);
+        }
+        continue;
+      }
       // F-84: a stylesheet's src does not leak as a plain attribute - the
       // element is a link carrying the raw entry plus the bundler marker.
       if (node.tag === "stylesheet" && k.toLowerCase() === "src") {
@@ -5404,7 +6556,40 @@ ${scriptsBodyHtml}  ${reactivityScript}
       attrs.push(`data-nova-model-src="${sanitizeAttributeValue("src", modelSrc)}"`);
       attrs.push('role="img"', `aria-label="${escapeHtml(modelAlt ?? "3D model")}"`);
       attrs.push('style="width: 100%; aspect-ratio: 4 / 3; min-height: 10rem;"');
+      // A WebGL island initializes a canvas: it mounts only when its slot
+      // enters the viewport (F-11 partial hydration).
+      attrs.push('data-nova-widget-hydration="visible"');
       if (modelBg) attrs.push(`data-nova-model-bg="${escapeHtml(modelBg)}"`);
+      // F-54 v2: the viewer options as one JSON attribute; the shipped
+      // viewer rewriter merges them into the widget props.
+      const viewerOpts: Record<string, unknown> = {};
+      if (modelCamera) {
+        const cameraVector = sceneVector(modelCamera);
+        if (cameraVector) viewerOpts.camera = cameraVector;
+      }
+      if (modelFov !== null) viewerOpts.fov = modelFov;
+      if (modelControls) viewerOpts.controls = true;
+      if (modelAutorotate !== null) viewerOpts.autorotate = modelAutorotate;
+      if (modelSpin !== null) viewerOpts.spin = modelSpin;
+      if (Object.keys(viewerOpts).length > 0) {
+        attrs.push(`data-nova-model-opts="${escapeHtml(JSON.stringify(viewerOpts))}"`);
+      }
+    }
+
+    // F-55 v1: a scene3d with at least one scene node becomes a declarative
+    // scene graph. The children stop being HTML: the graph is the state the
+    // shipped scene viewer builds its Three.js scene from, and the mount
+    // hydrates when its slot is visible like the model viewer.
+    let sceneSuppressChildren = false;
+    if (node.tag === "scene3d") {
+      const sceneGraph = sceneGraphFromNode(node);
+      if (sceneGraph.nodes.length > 0) {
+        attrs.push(`data-nova-scene-props="${escapeHtml(safeJsonForScript(sceneGraph))}"`);
+        attrs.push('aria-label="3D scene"', 'role="img"');
+        attrs.push('style="width: 100%; aspect-ratio: 4 / 3; min-height: 10rem;"');
+        attrs.push('data-nova-widget-hydration="visible"');
+        sceneSuppressChildren = true;
+      }
     }
 
     const responsive = this.activeResponsiveDecls ? this.collectResponsiveStyles(node) : null;
@@ -5466,7 +6651,7 @@ ${scriptsBodyHtml}  ${reactivityScript}
     const previousTableDepth = this.activeTableDepth;
     if (node.tag === "table") this.activeTableDepth = previousTableDepth + 1;
     try {
-      for (const child of node.children) {
+      for (const child of sceneSuppressChildren ? [] : node.children) {
         cancellationToken?.throwIfCancelled();
         if (typeof child === "string") {
           state.visited++;
@@ -5837,6 +7022,14 @@ ${scriptsBodyHtml}  ${reactivityScript}
     let modelSrc: string | null = null;
     let modelAlt: string | null = null;
     let modelBg: string | null = null;
+    // F-54 v2: the viewer controls (camera, fov, orbit controls, camera
+    // auto-rotate speed, model spin) are consumed here and emitted as one
+    // options attribute; everything else stays a plain HTML attribute.
+    let modelCamera: string | null = null;
+    let modelFov: number | null = null;
+    let modelControls = false;
+    let modelAutorotate: number | null = null;
+    let modelSpin: boolean | null = null;
 
     for (const [k, v] of Object.entries(node.attributes)) {
       if (k === "content" || k === "label") continue; // Rendered into element inner content
@@ -5853,6 +7046,35 @@ ${scriptsBodyHtml}  ${reactivityScript}
         }
         if (key === "background" && String(v).trim()) {
           modelBg = String(v).trim();
+          continue;
+        }
+        if (key === "camera" && String(v).trim()) {
+          modelCamera = String(v).trim();
+          continue;
+        }
+        if (key === "fov") {
+          const fovNumber = Number(String(v).trim());
+          if (Number.isFinite(fovNumber) && fovNumber > 0) modelFov = fovNumber;
+          continue;
+        }
+        if (key === "controls") {
+          const raw = String(v).trim().toLowerCase();
+          modelControls = raw === "" || raw === "true" || raw === "drag" || raw === "orbit";
+          continue;
+        }
+        if (key === "autorotate") {
+          const raw = String(v).trim();
+          if (raw === "") {
+            modelAutorotate = 2.5;
+            continue;
+          }
+          const autorotateNumber = Number(raw);
+          if (Number.isFinite(autorotateNumber) && autorotateNumber > 0) modelAutorotate = autorotateNumber;
+          continue;
+        }
+        if (key === "spin") {
+          const raw = String(v).trim().toLowerCase();
+          modelSpin = raw !== "false" && raw !== "0" && raw !== "no";
           continue;
         }
       }
@@ -5928,6 +7150,17 @@ ${scriptsBodyHtml}  ${reactivityScript}
         }
         continue;
       }
+      // F-11 partial hydration: when an island wakes up is declarative and
+      // never runs the island's code before it is needed. `eager` (the
+      // default) mounts immediately; `idle` waits for a browser idle slot
+      // and `visible` for the island to enter the viewport.
+      if (node.tag === "widget" && k.toLowerCase() === "hydration") {
+        const strategy = String(v).trim().toLowerCase();
+        if (strategy === "idle" || strategy === "visible") {
+          attrs.push(`data-nova-widget-hydration="${strategy}"`);
+        }
+        continue;
+      }
       // F-84: a stylesheet's src does not leak as a plain attribute - the
       // element is a link carrying the raw entry plus the bundler marker.
       if (node.tag === "stylesheet" && k.toLowerCase() === "src") {
@@ -5965,7 +7198,40 @@ ${scriptsBodyHtml}  ${reactivityScript}
       attrs.push(`data-nova-model-src="${sanitizeAttributeValue("src", modelSrc)}"`);
       attrs.push('role="img"', `aria-label="${escapeHtml(modelAlt ?? "3D model")}"`);
       attrs.push('style="width: 100%; aspect-ratio: 4 / 3; min-height: 10rem;"');
+      // A WebGL island initializes a canvas: it mounts only when its slot
+      // enters the viewport (F-11 partial hydration).
+      attrs.push('data-nova-widget-hydration="visible"');
       if (modelBg) attrs.push(`data-nova-model-bg="${escapeHtml(modelBg)}"`);
+      // F-54 v2: the viewer options as one JSON attribute; the shipped
+      // viewer rewriter merges them into the widget props.
+      const viewerOpts: Record<string, unknown> = {};
+      if (modelCamera) {
+        const cameraVector = sceneVector(modelCamera);
+        if (cameraVector) viewerOpts.camera = cameraVector;
+      }
+      if (modelFov !== null) viewerOpts.fov = modelFov;
+      if (modelControls) viewerOpts.controls = true;
+      if (modelAutorotate !== null) viewerOpts.autorotate = modelAutorotate;
+      if (modelSpin !== null) viewerOpts.spin = modelSpin;
+      if (Object.keys(viewerOpts).length > 0) {
+        attrs.push(`data-nova-model-opts="${escapeHtml(JSON.stringify(viewerOpts))}"`);
+      }
+    }
+
+    // F-55 v1: a scene3d with at least one scene node becomes a declarative
+    // scene graph. The children stop being HTML: the graph is the state the
+    // shipped scene viewer builds its Three.js scene from, and the mount
+    // hydrates when its slot is visible like the model viewer.
+    let sceneSuppressChildren = false;
+    if (node.tag === "scene3d") {
+      const sceneGraph = sceneGraphFromNode(node);
+      if (sceneGraph.nodes.length > 0) {
+        attrs.push(`data-nova-scene-props="${escapeHtml(safeJsonForScript(sceneGraph))}"`);
+        attrs.push('aria-label="3D scene"', 'role="img"');
+        attrs.push('style="width: 100%; aspect-ratio: 4 / 3; min-height: 10rem;"');
+        attrs.push('data-nova-widget-hydration="visible"');
+        sceneSuppressChildren = true;
+      }
     }
 
     const responsive = this.activeResponsiveDecls ? this.collectResponsiveStyles(node) : null;
@@ -6033,7 +7299,7 @@ ${scriptsBodyHtml}  ${reactivityScript}
     const previousTableDepth = this.activeTableDepth;
     if (node.tag === "table") this.activeTableDepth = previousTableDepth + 1;
     try {
-      for (const child of node.children) {
+      for (const child of sceneSuppressChildren ? [] : node.children) {
         cancellationToken?.throwIfCancelled();
         if (typeof child === "string") {
           let textVal = child;
@@ -6147,6 +7413,12 @@ export interface PipelineOptions {
    * never splits: its templates stay inline for the element picker.
    */
   splitRoutes?: boolean;
+  /**
+   * F-10 v3: the previous export's route fragments, keyed by route URL.
+   * A fragment whose input key still matches is used verbatim - its render
+   * is skipped - so a one-page edit recompiles one route, not every route.
+   */
+  previousRouteFragments?: Record<string, { key: string; html: string; reused?: boolean }>;
 }
 
 /**
@@ -6164,6 +7436,12 @@ export interface BuildOptions extends PipelineOptions {
    * the inline runtime becomes one cacheable `nova.<hash>.js` chunk.
    */
   split?: boolean;
+  /**
+   * F-10 incremental static generation: when the project's sources have not
+   * changed since the last export, the cached artifact is copied to the
+   * output directory and nothing is recompiled.
+   */
+  incremental?: boolean;
 }
 
 export interface PipelineResult {
@@ -6184,12 +7462,26 @@ export interface PipelineResult {
    */
   routeFragments?: Record<string, string>;
   /**
+   * F-10 v3: each route's fragment revisited with its input key and whether
+   * the render was skipped because a cached fragment with the same key was
+   * still valid. Keyed by URL route, persistable by the export layer.
+   */
+  routeFragmentInputs?: Record<
+    string,
+    { key: string; html: string; reused: boolean }
+  >;
+  /**
    * Non-fatal problems that occurred while producing the output (e.g. an image
    * ladder that could not be generated because a codec is unavailable). The
    * build still succeeded, but the caller should surface these to the user
    * instead of silently dropping the affected asset.
    */
   warnings?: string[];
+  /**
+   * F-10: the export was served from the ISR cache without recompiling
+   * (only meaningful when the caller passed an `incremental` option).
+   */
+  cached?: boolean;
 }
 
 interface PendingResolver {
@@ -7052,6 +8344,46 @@ export class ProjectPipeline {
     };
   }
 
+  /**
+   * F-10 v3: the input key of one route fragment: the route file's content,
+   * every other parsed source file's content (the shared component graph and
+   * the pages), and the flags that shape route HTML. A stable key means the
+   * previous fragment still describes this render exactly; a changed key in
+   * one route's own file recompiles only that route. Time and theme do not
+   * enter: route fragments are rendered theme-less (the page shell applies
+   * the theme), and the pipeline itself uses no wall-clock input.
+   */
+  private static routeFragmentInputKey(
+    projectDir: string,
+    routeAbs: string,
+    enableStudioBridge: boolean,
+    excludeAbs: Set<string> = new Set()
+  ): string {
+    const hash = crypto.createHash("sha256");
+    hash.update(`flags:${enableStudioBridge ? "bridge" : "plain"}`);
+    const routeRel = path.relative(projectDir, routeAbs).replace(/\\/g, "/");
+    let routeHash = "unreadable";
+    try {
+      routeHash = crypto.createHash("sha256").update(fs.readFileSync(routeAbs)).digest("hex");
+    } catch {}
+    hash.update(`route:${routeRel}:${routeHash}`);
+    const others: string[] = [];
+    for (const abs of ProjectPipeline.parseCache.snapshotKeys()) {
+      // The route's own file is covered by `routeHash`; the sibling routes are
+      // another route's render inputs, not this one's - their edits must not
+      // recompile this route. What remains in the fingerprint is exactly the
+      // shared component graph the fragment's render walks through.
+      if (abs === routeAbs || excludeAbs.has(abs)) continue;
+      const cachedParse = ProjectPipeline.parseCache.get(abs);
+      if (!cachedParse) continue;
+      const rel = path.relative(projectDir, abs).replace(/\\/g, "/");
+      others.push(`${rel}:${cachedParse.contentHash}`);
+    }
+    others.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+    hash.update(others.join("\n"));
+    return hash.digest("hex");
+  }
+
   public static async runAsync(
     projectDir: string,
     options: PipelineOptions = {}
@@ -7425,6 +8757,7 @@ export class ProjectPipeline {
     // (F-07) writes each route as its own file instead.
     let htmlWithRoutes = html;
     const routeFragments: Record<string, string> = {};
+    const renderInputs: Record<string, { key: string; html: string; reused: boolean }> = {};
     if (manifest.routes && typeof manifest.routes === "object" && graph) {
       const templates: string[] = [];
       const routeInfos: Record<
@@ -7432,6 +8765,12 @@ export class ProjectPipeline {
         { src?: string; loads: Record<string, string>; state: Record<string, unknown> }
       > = {};
       const usedSlugs = new Set<string>();
+      // Sibling route files are excluded from every route's fingerprint: they
+      // are that route's own key, not this route's render inputs.
+      const siblingRoutes = new Set<string>();
+      for (const file of Object.values(manifest.routes)) {
+        if (typeof file === "string" && file.length > 0) siblingRoutes.add(path.resolve(projectDir, file));
+      }
       for (const [route, file] of Object.entries(manifest.routes)) {
         if (typeof file !== "string" || file.length === 0) continue;
         const componentName = path.basename(file).replace(/\.nv$/i, "");
@@ -7440,16 +8779,30 @@ export class ProjectPipeline {
         const routeAbs = path.resolve(projectDir, file);
         const routeState = ProjectPipeline.parseCache.get(routeAbs)?.parseResult.state;
         const built = initialStateOf(routeState);
-        const routeHtml = await compiler.renderNodeAsync(
-          routeRoot,
-          (name: string) => graph.getComponent(name)?.root,
-          0,
-          options.cancellationToken,
-          { visited: 0 },
-          options.enableStudioBridge === true,
-          built.state as Record<string, string | number | boolean>,
-          undefined
-        );
+        // F-10 v3: the fragment is keyed by its real render inputs - the
+        // route file's content, all other parsed sources (shared components)
+        // and the HTML-shaping flags. An unchanged key reuses the previous
+        // fragment without a render.
+        const routeKey = ProjectPipeline.routeFragmentInputKey(projectDir, routeAbs, options.enableStudioBridge === true, siblingRoutes);
+        const previous = options.previousRouteFragments?.[route];
+        const reusable =
+          previous !== undefined &&
+          previous.key === routeKey &&
+          typeof previous.html === "string" &&
+          previous.html.length > 0;
+        const routeHtml = reusable
+          ? previous!.html
+          : await compiler.renderNodeAsync(
+              routeRoot,
+              (name: string) => graph.getComponent(name)?.root,
+              0,
+              options.cancellationToken,
+              { visited: 0 },
+              options.enableStudioBridge === true,
+              built.state as Record<string, string | number | boolean>,
+              undefined
+            );
+        renderInputs[route] = { key: routeKey, html: routeHtml, reused: reusable };
         const info: {
           src?: string;
           loads: Record<string, string>;
@@ -7483,6 +8836,7 @@ export class ProjectPipeline {
       entryRoot,
       entryState,
       routeFragments,
+      routeFragmentInputs: renderInputs,
     };
   }
 
@@ -7912,18 +9266,54 @@ export class ProjectPipeline {
       minify?: boolean;
       optimizeAssets?: boolean;
       split?: boolean;
+      incremental?: boolean;
       cancellationToken?: CancellationToken;
     } = {}
   ): Promise<PipelineResult> {
+    const targetOut = assertPathInside(projectDir, outDir, "Output directory");
+
+    // F-10: when the sources have not changed since the last export, the
+    // cached artifact is replayed and nothing is recompiled. A cache hit is
+    // reported so `nova export --incremental` can tell the difference.
+    // F-10 v3: on a miss, the previous record's per-route fragment inputs
+    // ride into the compile so unchanged routes skip their render.
+    const incremental = options.incremental === true;
+    const isrPayload = incremental ? readIsrCacheMeta(projectDir) : undefined;
+    if (incremental) {
+      const key = exportIsrKey(projectDir);
+      if (isrPayload && isrPayload.key === key) {
+        try {
+          if (!fs.existsSync(targetOut)) {
+            await fs.promises.mkdir(targetOut, { recursive: true });
+          }
+          const count = await replayIsrCache(projectDir, isrPayload, targetOut);
+          if (count > 0) {
+            const warning = `ISR cache hit: ${count} file(s) reused without a rebuild.`;
+            return {
+              success: true,
+              html: fs.readFileSync(path.join(targetOut, "index.html"), "utf-8"),
+              diagnostics: [],
+              scannedFiles: [],
+              totalTokens: 0,
+              cached: true,
+              warnings: [warning],
+            };
+          }
+        } catch {
+          // A broken cache record falls through to a normal rebuild.
+        }
+      }
+    }
+
     const result = await ProjectPipeline.runAsync(projectDir, {
       cancellationToken: options.cancellationToken,
       splitRoutes: options.split === true,
+      previousRouteFragments: isrPayload && isrPayload.fragmentsFile ? readIsrFragments(projectDir, isrPayload) : undefined,
     });
     if (!result.success || !result.html) {
       return result;
     }
 
-    const targetOut = assertPathInside(projectDir, outDir, "Output directory");
     if (!fs.existsSync(targetOut)) {
       await fs.promises.mkdir(targetOut, { recursive: true });
     }
@@ -7939,7 +9329,8 @@ export class ProjectPipeline {
     if (
       finalHtml.indexOf("data-nova-widget-src") >= 0 ||
       finalHtml.indexOf("data-nova-css-src") >= 0 ||
-      finalHtml.indexOf("data-nova-model-src") >= 0
+      finalHtml.indexOf("data-nova-model-src") >= 0 ||
+      finalHtml.indexOf("data-nova-scene-props") >= 0
     ) {
       try {
         const islandBundler = new Bundler({ maxConcurrentJobs: 2 });
@@ -7976,6 +9367,22 @@ export class ProjectPipeline {
             output.bytes
           );
           finalHtml = rewriteModelViewers(finalHtml, viewerFile);
+        }
+        // F-55: bundle the shipped scene viewer the same way.
+        if (finalHtml.indexOf("data-nova-scene-props") >= 0) {
+          const sceneEntry = shippedSceneViewerEntry(projectDir);
+          const output = await islandBundler.bundle({
+            kind: "bundle.entry",
+            entry: sceneEntry,
+            params: { format: "esm", minify: true },
+          });
+          const sceneViewerFile = `nova-scene-viewer-${output.hash.slice(0, 12)}.js`;
+          await fs.promises.mkdir(path.join(targetOut, "assets", "bundles"), { recursive: true });
+          await fs.promises.writeFile(
+            path.join(targetOut, "assets", "bundles", sceneViewerFile),
+            output.bytes
+          );
+          finalHtml = rewriteScenes(finalHtml, sceneViewerFile);
         }
       } catch (err) {
         buildWarnings.push(
@@ -8121,6 +9528,21 @@ export class ProjectPipeline {
 
     // The manifest of everything the export emitted (F-08).
     writeBuildManifest(targetOut);
+
+    // The fresh artifact becomes the ISR cache with the current source key,
+    // so the next `--incremental` export (or an on-demand revalidation) can
+    // replay it without compiling.
+    if (options.incremental === true) {
+      try {
+        await primeIsrCache(projectDir, targetOut, {
+          key: exportIsrKey(projectDir),
+          split,
+          fragments: result.routeFragmentInputs,
+        });
+      } catch {
+        // Priming is best-effort: a full rebuild is always correct.
+      }
+    }
 
     return {
       ...result,
@@ -15483,29 +16905,9 @@ export class DevServer {
    */
   public async bundleIslandsInHtml(html: string): Promise<string> {
     const projectDir = this.projectDir;
-    if (
-      !projectDir ||
-      (html.indexOf("data-nova-widget-src") < 0 &&
-        html.indexOf("data-nova-css-src") < 0 &&
-        html.indexOf("data-nova-model-src") < 0)
-    ) {
-      return html;
-    }
-    const bundler = this.getBundler();
-    let result = await rewriteIslandEntries(html, projectDir, async (entryAbs) => {
-      const params = { format: "esm" as const, minify: true };
-      const output = await bundler.bundle({ kind: "bundle.entry", entry: entryAbs, params });
-      const baseName = path.basename(entryAbs).replace(/\.[^.]+$/, "");
-      const suffix = path.extname(entryAbs).toLowerCase() === ".css" ? ".css" : ".js";
-      const fileName = `${baseName}-${output.hash.slice(0, 12)}${suffix}`;
-      importAsset(projectDir, fileName, output.bytes, { subdir: "bundles" });
-      return { fileName, bytes: output.bytes };
-    });
-    if (result.indexOf("data-nova-model-src") >= 0) {
-      const viewerFile = await bundleShippedModelViewer(bundler, projectDir);
-      result = rewriteModelViewers(result, viewerFile);
-    }
-    return result;
+    if (!projectDir) return html;
+    // One bundle pipeline for every page producer (F-11 v3).
+    return bundlePageIslands(projectDir, html, this.getBundler());
   }
 
 
@@ -15893,8 +17295,14 @@ export class DevServer {
         // cannot forge it, and a browser always sends it for a same-origin
         // request. A browser request that does not come from the Studio is
         // refused; a request without browser headers (the CLI, curl, a test)
-        // is not a browser request at all and stays allowed.
-        if (isApiRoute && !isStudioRequest(req)) {
+        // is not a browser request at all and stays allowed. The consented
+        // recorders (F-67 replay, F-35 analytics) are the exception: their
+        // ingestion arrives from the recording page's own browser by design
+        // and accepts nothing but validated stream events.
+        const recorderIngestion =
+          req.method === "POST" &&
+          (parsedUrl === "/__nova_api/replay" || parsedUrl === "/__nova_api/analytics");
+        if (isApiRoute && !recorderIngestion && !isStudioRequest(req)) {
           res.writeHead(403, { "Content-Type": "application/json; charset=utf-8", ...API_CORS_HEADERS });
           res.end(
             JSON.stringify({

@@ -22,6 +22,7 @@ import {
   exportProject,
   exportProjectResult,
   exportProjectResultAsync,
+  serveProject,
   devProject,
   diagnosticsProject,
   explainDiagnosticCode,
@@ -96,8 +97,12 @@ Commands:
   lsp               Start the Nova language server on stdio (JSON-RPC for editors)
   mcp               Start the Nova MCP server on stdio (tools for AI agents)
   build             Compile .nv component into HTML/CSS (--minify, --optimize-assets, --split)
-  export            Export production single-page build (--minify, --optimize-assets, --split)
+  export            Export production single-page build (--minify, --optimize-assets, --split,
+                    --incremental, F-10 ISR)
                     (--branch <name> exports a per-branch preview instead, F-63)
+  serve             Serve a finished static export (nova serve [port] [--outdir dist]
+                    [--revalidate <sec>, or '/pattern=<sec>' per route, F-10 v2; --ssr '/pattern' computes those routes per request (F-11 v3)]
+                    [--split] [--minify] [--optimize-assets] [--incremental])
   dev               Start lightweight local preview server [--env <name>] [--replay]:
                   --replay records consent-gated session replays into the preview's
                   observability API (GET /__nova_api/replay)
@@ -1158,15 +1163,102 @@ switch (command) {
     const minify = args.includes("--minify");
     const optimizeAssets = args.includes("--optimize-assets");
     const split = args.includes("--split");
+    const incremental = args.includes("--incremental");
     // The async export is used so `--optimize-assets` can generate the
     // responsive image ladder (the image engine runs in a worker).
-    exportProjectResultAsync(process.cwd(), "dist", { minify, optimizeAssets, split })
+    exportProjectResultAsync(process.cwd(), "dist", { minify, optimizeAssets, split, incremental })
       .then((result) => {
         if (!result.ok) process.exit(result.exitCode);
       })
       .catch((err: unknown) => {
         process.stderr.write(`Error: ${err instanceof Error ? err.message : String(err)}\n`);
         process.exit(3);
+      });
+    break;
+  }
+  case "serve": {
+    // F-10 ISR: serve the static export; `--revalidate <sec>` triggers a
+    // background rebuild (through the incremental export cache) when a route
+    // file is older than the TTL - the visitor is always served instantly.
+    // F-10 v2: '/<pattern>=<sec>' gives a route its own window (glob with *).
+    let port = 4173;
+    if (args[1] !== undefined && !args[1].startsWith("--")) {
+      const parsed = Number(args[1]);
+      if (!Number.isInteger(parsed) || parsed < 0 || parsed > 65535) {
+        process.stderr.write(`Error: Invalid port '${args[1]}'. Expected an integer between 0 and 65535.\n`);
+        process.exit(2);
+      }
+      port = parsed;
+    }
+    let revalidate: number | undefined;
+    let outDir = "dist";
+    const revalidateRoutes: Array<{ pattern: string; revalidate: number }> = [];
+    const ssrRoutes: string[] = [];
+    for (let i = 1; i < args.length; i++) {
+      const arg = args[i];
+      const takeRevalidate = (raw: string) => {
+        // F-10 v2: a bare number sets the site-wide window; "<pattern>=<sec>"
+        // gives one route (a prefix or a glob with *) its own window.
+        const eq = raw.indexOf("=");
+        if (eq > 0) {
+          const pattern = raw.slice(0, eq).trim();
+          const parsed = Number(raw.slice(eq + 1));
+          if (!pattern.startsWith("/") || !Number.isFinite(parsed) || parsed < 0) {
+            process.stderr.write(`Error: --revalidate route syntax is '/<pattern>=<seconds>' with seconds >= 0.\n`);
+            process.exit(2);
+          }
+          revalidateRoutes.push({ pattern, revalidate: parsed });
+          return;
+        }
+        const parsed = Number(raw);
+        if (!Number.isFinite(parsed) || parsed < 1) {
+          process.stderr.write(`Error: --revalidate requires a number of seconds >= 1, or '/<pattern>=<seconds>'.\n`);
+          process.exit(2);
+        }
+        revalidate = parsed;
+      };
+      if (arg === "--revalidate") {
+        takeRevalidate(args[++i] ?? "");
+      } else if (arg.startsWith("--revalidate=")) {
+        takeRevalidate(arg.slice("--revalidate=".length));
+      } else if (arg === "--ssr") {
+        // F-11 v3: compute-and-stream routes.
+        const pattern = args[++i] ?? "";
+        if (!pattern.startsWith("/")) {
+          process.stderr.write(`Error: --ssr requires a route pattern that starts with '/' ("/", "/admin/*").\n`);
+          process.exit(2);
+        }
+        ssrRoutes.push(pattern);
+      } else if (arg.startsWith("--ssr=")) {
+        const pattern = arg.slice("--ssr=".length);
+        if (!pattern.startsWith("/")) {
+          process.stderr.write(`Error: --ssr requires a route pattern that starts with '/' ("/", "/admin/*").\n`);
+          process.exit(2);
+        }
+        ssrRoutes.push(pattern);
+      } else if (arg === "--outdir" || arg.startsWith("--outdir=")) {
+        outDir = arg.includes("=") ? arg.slice("--outdir=".length) : args[++i];
+      }
+    }
+    serveProject(process.cwd(), {
+      port,
+      outDir,
+      revalidate,
+      revalidateRoutes: revalidateRoutes.length > 0 ? revalidateRoutes : undefined,
+      ssrRoutes: ssrRoutes.length > 0 ? ssrRoutes : undefined,
+      split: args.includes("--split"),
+      minify: args.includes("--minify"),
+      optimizeAssets: args.includes("--optimize-assets"),
+      incremental: args.includes("--incremental"),
+    })
+      .then((code) => {
+        if (code !== 0) process.exit(code);
+      })
+      .catch((err: unknown) => {
+        const message = err instanceof Error ? err.message : String(err);
+        const isConfig = /nova\.project\.json|manifest|Output directory|dist/i.test(message);
+        process.stderr.write(`Error: ${message}\n`);
+        process.exit(isConfig ? 2 : 3);
       });
     break;
   }

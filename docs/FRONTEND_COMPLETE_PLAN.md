@@ -35,8 +35,8 @@ to build a real product in Nova and not in a framework next to Nova.
 | F-07 | Route-level code splitting - the compiler knows the route graph | ✅ |
 | F-08 | Chunked assets and a manifest - the deploy uploads the hashed chunks | ✅ |
 | F-09 | A linter and a formatter for ``.nv`` (the serializer exists) | [DONE] `nova fmt` (--check, idempotent, never writes unparseable files) + `nova lint` (--max-warnings; parse + a11y + tree depth NOVA-LANG-2009, duplicate attribute NOVA-LANG-2010, unknown element NOVA-LANG-2011). Covered by `tests/cli_fmt.test.ts` and `tests/lang_lint.test.ts`. |
-| F-10 | Server rendering / SSG / ISR - today the export is static only | ⬜ |
-| F-11 | Streaming, partial hydration, islands | ⬜ |
+| F-10 | Server rendering / SSG / ISR - today the export is static only | ✅ v1+v2+v3 shipped: content-addressed ISR cache (`.nova/cache/export/<key16>`, key = sha256 of sorted source file list with content hashing ≤512KB), unchanged sources replay the previous build (`PipelineResult.cached: true` + `[ISR]` line, invalidated by any added/removed/changed file), `nova serve --revalidate <sec>` prod static server (ETag/304, sound headers, MIME incl. glb/gltf/ktx2/wasm/fonts, stale-while-revalidate serves instantly then fires one coalesced incremental rebuild). **v2: per-route revalidation windows** - `nova serve --revalidate "/blog/=15"` (repeatable; prefix or glob `*` patterns, longest match wins, site-wide number as fallback); folder-style routes revalidate against the resolved file's mtime, not the directory's. **v3: per-fragment/per-route compile reuse** - each route fragment is keyed by its real inputs (own file contentHash + all shared parsed sources + bridge flag; sibling route files excluded), `ProjectPipeline.runAsync` reuses a cached fragment whose key still matches (`PipelineResult.routeFragmentInputs` with `key/html/reused`), the ISR record persists `fragments.json` and rides the keys into the next incremental recompile, so a one-page edit recompiles one route instead of every route (`[ISR] N/M route fragments reused` log). Rendered bytes are identical to a fresh render (key = sha256, no wall clock; `tests/route_isr.test.ts` 5). Streaming SSR stays N/A (see F-11). |
+| F-11 | Streaming, partial hydration, islands | ✅ v1+v2+v3 shipped: per-island hydration strategies (`hydration="idle|visible"` on widgets, unknown → eager; model/scene mounts default `visible` via `data-nova-widget-hydration`), runtime schedules `visible` with IntersectionObserver (rootMargin 0px 0px 10% 0px) and `idle` with requestIdleCallback (setTimeout 300 fallback), eager stays immediate wake. **v2: streaming delivery** - ProdServer serves every response as a genuine disk stream (`createReadStream` pipe, not a pre-read buffer), so the browser gets the first bytes (the page head) before the whole file lands; etags derive from size+mtime+path. **v3: the compile-side half (streaming SSR)** - `nova serve --ssr '/pattern'` (repeatable, glob with `*`): matching URLs are computed at request time (`renderSsrPage`: the full pipeline run + island bundling through one shared `bundlePageIslands` helper that the dev preview also uses - no fork), then streamed to the visitor in chunks (head first, event-loop yielding between writes, no content-length, chunked transfer). SSR routes take precedence over static files, concurrent requests to the same path share one render request coalescing, fresh compile answers return live etags and 304 semantics, and render failures are 500s. Relationship to ISR: static+`revalidate` is the default serving mode; `--ssr` is opt-in per route for pages that must never lag a source change. Range covered by `tests/ssr_serve.test.ts` (6) - compute/coalesce/304/500/precedence/renderSsrPage; the remaining compile-side work beyond this (true order/direction beats, out-of-order React-style payloads) needs pipeline yield points, and is deferred until a real page shape demands it. |
 
 ### 2. State and data
 
@@ -114,9 +114,9 @@ to build a real product in Nova and not in a framework next to Nova.
 
 | # | Feature | Status |
 |---|---|---|
-| F-54 | Host 3D - an embedded custom element (`<model-viewer>`-style) or a Three.js canvas. **Do not build a WebGL engine** | 🟡 Both halves shipped. (1) `nova add <pkg> --scaffold <name>` installs any library (e.g. `nova add three`) and scaffolds a real island under `src/islands/<name>.ts` that imports it and mounts under the `widget` element (F-82 bundling); `three` gets a working WebGL starter, other packages a generic starter; the island is never overwritten and invalid names are refused. (2) The official `<model-viewer>` adapter: a `model` element (`model(src: "assets/models/scene.glb", alt: "...")` renders a `data-nova-model-src` mount with `role="img"` + `aria-label` and the children as the no-JS fallback; the build generates the shipped viewer island into `.nova/islands/nova-model-viewer.ts` (the project's own `three` resolves), bundles it to `assets/bundles/nova-model-viewer-<hash>.js` (dev: `DevServer.bundleIslandsInHtml`; export: inside the artifact) and rewrites the mount into a widget mount with `props.src`. Without `three` installed the page keeps the fallback and the export reports a warning. Runtime page URL for the model comes from the marker. Covered by `tests/models.test.ts` (F-54 rows). |
-| F-55 | A declarative scene graph (the R3F idea) - after the platform bets | ⬜ deferred by design: gated on the Phase 10 architecture bets (F-10/F-11) |
-| F-56 | The asset pipeline - glTF/Draco/KTX2, with the same hash-addressed storage | 🟡 Three layers shipped. (1) `glb`/`gltf`/`ktx2` are first-class asset kinds; `analyze3dFile` in `@nova/assets` validates containers by magic bytes; `nova media model <file> [--json]` stores hash-addressed under `assets/models/`; dev/preview/export serve `model/gltf-binary` / `model/gltf+json` / `image/ktx2`. (2) The transcodes stay external tooling with a planner case in `@nova/media` (`model.optimize`: argv construction + hash-addressed output storage; `toolCommand`/`toolArgs` point at the detected tool) and `nova media model-optimize <glb> [--no-draco] [--texture-compress ktx2] [--tool] [--json]` drives it - a missing tool is a config error (exit 2), like ffmpeg. Covered by `tests/models.test.ts` (F-56 rows). |
+| F-54 | Host 3D - an embedded custom element (`<model-viewer>`-style) or a Three.js canvas. **Do not build a WebGL engine** | 🟡 Both halves shipped. (1) `nova add <pkg> --scaffold <name>` installs any library (e.g. `nova add three`) and scaffolds a real island under `src/islands/<name>.ts` that imports it and mounts under the `widget` element (F-82 bundling); `three` gets a working WebGL starter, other packages a generic starter; the island is never overwritten and invalid names are refused. (2) The official `<model-viewer>` adapter: a `model` element (`model(src: "assets/models/scene.glb", alt: "...")` renders a `data-nova-model-src` mount with `role="img"` + `aria-label` and the children as the no-JS fallback; the build generates the shipped viewer island into `.nova/islands/nova-model-viewer.ts` (the project's own `three` resolves), bundles it to `assets/bundles/nova-model-viewer-<hash>.js` (dev: `DevServer.bundleIslandsInHtml`; export: inside the artifact) and rewrites the mount into a widget mount with `props.src`. Without `three` installed the page keeps the fallback and the export reports a warning. Runtime page URL for the model comes from the marker. **v2: viewer controls** - `model` accepts `camera: "[x, y, z]"` (initial camera position), `fov`, `controls: "true"` (drag-to-orbit + wheel zoom via OrbitControls with damping), `autorotate: "<n>"` (camera auto-rotate speed, `controls` implied) and `spin: "false"` (the model self-spin is on by default, unchanged from v1). The options compile to one `data-nova-model-opts` JSON attribute and merge into the widget props at rewrite time; `background` rides the rewriter too (fix: it was previously emitted but never reached the viewer). With controls the camera orbits; without them the model self-spins exactly as before. Covered by `tests/models.test.ts` (F-54 rows). |
+| F-55 | A declarative scene graph (the R3F idea) - after the platform bets | ✅ v1+v2 shipped (unblocked by F-10/F-11): `scene3d`, `camera`, `light`, `object` compile to one JSON graph mounted by a shipped Three.js viewer island (`nova-scene-viewer-<hash>.js`, same bundle pattern as the model viewer), hydrating `visible` like models. `object` accepts `model` (GLTF via GLTFLoader) or primitives (`box|sphere|knot|torus|cylinder|cone|plane`) with `pos/rot/scale/color/spin/roughness/metalness`; `camera` takes `pos/lookAt/fov`; `light` takes `ambient|directional|point|spot` + `intensity/color/pos`. An empty `scene3d` degrades to a plain div with its children. **v2: interactivity** - `object(id: "x", onclick: "<action>", hover: true, anim: "spin|bob|pulse|orbit", speed: <n>)`: hover raises a raycast emissive highlight with a pointer cursor, `anim` runs time-based looped motions (bob/pulse/orbit around the authored pose; `anim: "spin"` falls back to the `spin` attribute), and a click announces `nova:scene-click {id}` and routes the authored action through the island bridge's action dispatcher. |
+| F-56 | The asset pipeline - glTF/Draco/KTX2, with the same hash-addressed storage | 🟡 Three layers shipped. (1) `glb`/`gltf`/`ktx2` are first-class asset kinds; `analyze3dFile` in `@nova/assets` validates containers by magic bytes; `nova media model <file> [--json]` stores hash-addressed under `assets/models/`; dev/preview/export serve `model/gltf-binary` / `model/gltf+json` / `image/ktx2`. (2) The transcodes stay external tooling with a planner case in `@nova/media` (`model.optimize`: argv construction + hash-addressed output storage; `toolCommand`/`toolArgs` point at the detected tool) and `nova media model-optimize <glb> [--no-draco] [--texture-compress ktx2] [--tool] [--json]` drives it - a missing tool is a config error (exit 2), like ffmpeg. **v3: real-tool verification + precise tool plumbing** - the PATH tool is probed (`--version`) before any transcode, so an unusable install (missing, or a Windows `.cmd` shim that a `shell:false` spawn cannot execute) returns an actionable config error naming `npm i -g @gltf-transform/cli` and the `--tool node --tool-arg <path-to-cli.js>` escape hatch; when found, the human report adds the detected version (verified against the real gltf-transform 4.5.1 end-to-end: real GLB in, Draco-compressed GLB stored hash-addressed; note pm installs expose `bin/cli.js`, `dist/cli.mjs` is a library). Conditional tests run the real tool when it is on PATH and skip otherwise. Covered by `tests/models.test.ts` (F-56 rows). |
 
 ### 8. Tooling, quality and operations
 
@@ -138,19 +138,19 @@ to build a real product in Nova and not in a framework next to Nova.
 | F-64 | Feature flags - a flag is a variable in the deploy environment | [DONE] a flag **is** a variable of the deploy environment: `nova dev --env <name>` injects the `nova.deploy.toml` variables into every served page as `window.__NOVA_ENV__` (deployed sites already get them via `applyEnvironmentConfig`, and both paths share the escaping `novaEnvScript`), and the pages run the `__nova_flags_runtime`: `window.getFlag(name, fallback)`, `window.isFlagOn(name)` (true/1/on) and `window.__novaFlags()`. Covered by `tests/phase6_flags.test.ts`. |
 | F-65 | Error tracking and tracing - forward the `nova:state-changed` and `nova:form-result` events | [DONE] the runtime keeps a `window.__novaTelemetry` ring buffer (seq-tagged, 2 KB-capped payloads, `onEvent()` subscribe) over `nova:state-changed` / `nova:form-result` / `nova:runtime-error` / `nova:action` / `nova:invalidated` / `nova:stream-error`, calls `window.__novaOnError` for error events; the DevServer accepts batches via bounded `POST /__nova_api/telemetry` (allowlisted names, 413/400 rejects) and serves `GET /__nova_api/telemetry`. Covered by `tests/telemetry_client.test.ts` and `tests/observability.test.ts`. |
 | F-66 | Observability - the DevServer's status endpoints only | [DONE] `DevServer.getObservabilityStats()` (uptime, requests, apiOps, sseRefreshes, errors, lastError) is in `/__nova_api/status` and a new `GET /__nova_api/metrics`. Covered by `tests/observability.test.ts`. |
-| F-67 | Analytics, session replay, monetization, billing | 🟡 v1 shipped (the replay half): `settings.replay { enabled, maxEvents }` turns on a consent-gated, PII-safe recorder (`REPLAY_RUNTIME_SCRIPT`), or `nova dev --replay` instruments the preview. It records clicks (5-deep CSS path, text as mask bullets), inputs (values masked, passwords dropped), navigations, state notices and frontend errors into a session posted to `POST /__nova_api/replay` (10-event batches, allowlist `replay-*`, batch ≤50, body ≤100KiB, per-event ≤1KiB). Every string is redacted again server-side, sessions keep at most 500 events (overflow → `dropped`), and at most 20 sessions are kept. `GET /__nova_api/replay` lists summaries (`getReplayStats`), `?id=` returns the full session (`getReplaySession`). Covered by `tests/session_replay.test.ts` (8). The browser event-capture e2e, and the monetization and billing halves, stay open. |
+| F-67 | Analytics, session replay, monetization, billing | 🟡 v1 shipped (the replay half): `settings.replay { enabled, maxEvents }` turns on a consent-gated, PII-safe recorder (`REPLAY_RUNTIME_SCRIPT`), or `nova dev --replay` instruments the preview. It records clicks (5-deep CSS path, text as mask bullets), inputs (values masked, passwords dropped), navigations, state notices and frontend errors into a session posted to `POST /__nova_api/replay` (10-event batches, allowlist `replay-*`, batch ≤50, body ≤100KiB, per-event ≤1KiB). Every string is redacted again server-side, sessions keep at most 500 events (overflow → `dropped`), and at most 20 sessions are kept. `GET /__nova_api/replay` lists summaries (`getReplayStats`), `?id=` returns the full session (`getReplaySession`). Covered by `tests/session_replay.test.ts` (8) and `e2e/session_replay.spec.ts` (2: the consent door keeps the recorder inert until granted; clicks and inputs land masked and PII-redacted server-side). The monetization and billing halves are cut for now (by choice) and stay out of scope. |
 
 ### 9. AI and the protocol layer
 
 | # | Feature | Status |
 |---|---|---|
-| F-68 | **AI-01** - a provider adapter and structured ops: prompt -> validated ops -> diff -> accept/reject/rollback. The core works offline | ⬜ |
-| F-69 | Streaming responses | ⬜ |
-| F-70 | Tool calling and agents | ⬜ |
+| F-68 | **AI-01** - a provider adapter and structured ops: prompt -> validated ops -> diff -> accept/reject/rollback. The core works offline | ✂️ cut for now (by choice) - revisit later |
+| F-69 | Streaming responses | ✂️ cut for now (by choice) - revisit later |
+| F-70 | Tool calling and agents | ✂️ cut for now (by choice) - revisit later |
 | F-71 | **The MCP server** - expose Nova's tools to an agent. Nova already has both halves: the diagnostics contract and the LSP | ✅ |
-| F-72 | A copilot in the editor - diagnose, explain, fix (the ingredients exist) | ⬜ |
-| F-73 | AI-generated UI | ⬜ |
-| F-74 | **AI-02** - text-to-video orchestration: the jobs, the preview, the compression, the insert as an asset | ⬜ |
+| F-72 | A copilot in the editor - diagnose, explain, fix (the ingredients exist) | ✂️ cut for now (by choice) - revisit later |
+| F-73 | AI-generated UI | ✂️ cut for now (by choice) - revisit later |
+| F-74 | **AI-02** - text-to-video orchestration: the jobs, the preview, the compression, the insert as an asset | ✂️ cut for now (by choice) - revisit later |
 
 ### 10. The platform (not the frontend, but it ships the frontend)
 
@@ -173,11 +173,11 @@ first phase is deliberately made of small, already-unblocked work.
 | 3 | Data depth | ~~F-19, F-21, F-22, F-25~~ ✅ | **done** |
 | 4 | Performance and delivery | ~~F-07, F-08~~ ✅ | **done** |
 | 5 | Quality, DX and observability | ~~F-09, F-42, F-61, F-62, F-65, F-66~~ ✅ | **done** |
-| 6 | Deploy, growth and compliance | ~~F-35, F-63, F-64~~ ✅; ~~F-67 v1~~ ✅ (session replay shipped; monetization/billing open) | **done** |
+| 6 | Deploy, growth and compliance | ~~F-35, F-63, F-64~~ ✅; ~~F-67 v1~~ ✅ (session replay shipped; monetization/billing cut for now) | **done** |
 | 7 | Security, platform and ecosystem | ~~F-31, F-33, F-34~~ ✅; F-76 is a product decision | **done** |
 | 8 | Media and 3D | F-50, F-51, F-54, F-55, F-56 | after Phase 5 |
-| 9 | AI | F-68, F-69, F-70, F-72, F-73, F-74 | after Phases 2-3 |
-| 10 | Architecture bets | F-10, F-11 | last |
+| 9 | AI | ✂️ cut for now (by choice): F-68, F-69, F-70, F-72, F-73, F-74 - only F-71 (MCP) done | cut |
+| 10 | Architecture bets | F-10, F-11, F-55 v1+v2 (streaming SSR compile-side N/A by design) | last |
 
 ### Phase 1 - the easiest place to start
 
@@ -310,29 +310,25 @@ manifest of everything it emitted, and the deploy knows what it is uploading.
 - Covered by `tests/route_chunks.test.ts` (15) and a browser test that
   exports a split app, navigates and checks the cache survived.
 
-## The image menu at video parity - the concrete gap
+## The image menu at video parity
 
-The video menu has a **dialog** behind "Trim / Crop / Convert...". The image
-menu has two single-shot actions and no dialog, so it is **not at parity yet**.
+The image menu now has the same dialog as video: `openImageDialog(nodeId, src)`
+covers output format, crop box, target widths, quality and image info, and
+applies the result through the same undoable `applyOp`. What remains out of
+scope for the image menu itself is replacing the source image (handled by the
+assets panel) and background removal (MED-03, a product decision).
 
 | Action | Video | Image | Status |
 |---|---|---|---|
 | Convert the format | ✅ | ✅ (WebP, AVIF) | done |
 | Trim / duration | ✅ | n/a | - |
-| **Crop** | ✅ | - | ⬜ |
-| **Resize / scale** | ✅ | - | ⬜ |
-| **The quality** | ✅ | - | ⬜ |
-| **The image info** (the dimensions, the file size) | - | - | ⬜ |
-| Replace the source image | - | - | ⬜ (the assets panel does it) |
+| **Crop** | ✅ | ✅ | done |
+| **Resize / scale** | ✅ | ✅ | done |
+| **The quality** | ✅ | ✅ | done |
+| **The image info** (the dimensions, the file size) | ✅ | ✅ | done |
+| Replace the source image | - | ✅ (assets panel) | done |
 | Extract a frame | ✅ | n/a | - |
-| Background removal | - | ✅ (MED-03) | ⬜ |
-
-**The plan:** one `openImageDialog(nodeId, src)` that mirrors
-`openMediaDialog` - the output format ✅, the crop box ✅, the target widths
-✅, the quality ✅ - and applies the result through the same
-`applyOp` ✅ so it is undoable ✅. The endpoint grows a `crop` and a
-`quality` parameter ✅ and reuses the image engine ✅ (one engine, one
-governor ✅).
+| Background removal | - | ✅ (MED-03) | product decision |
 
 ## What is in flight
 

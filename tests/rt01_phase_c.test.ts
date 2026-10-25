@@ -106,6 +106,56 @@ describe("GAP-RT-01 Phase C: PipelineScheduler (inline fallback)", () => {
 const describeWorker = workerAvailable ? describe : describe.skip;
 
 describeWorker("GAP-RT-01 Phase C: pipeline worker (child process)", () => {
+  it("produces byte-identical output for an islands page (hydration + model + scene3d)", async () => {
+    const dir = tmpProject("parity-islands", 0);
+    try {
+      fs.mkdirSync(path.join(dir, "src", "islands"), { recursive: true });
+      fs.writeFileSync(
+        path.join(dir, "src", "islands", "counter.ts"),
+        'export default function mount(api: { root: HTMLElement }): void { api.root.textContent = "counter"; }'
+      );
+      fs.mkdirSync(path.join(dir, "assets", "models"), { recursive: true });
+      fs.writeFileSync(path.join(dir, "assets", "models", "scene.glb"), Buffer.alloc(16));
+      fs.writeFileSync(
+        path.join(dir, "src", "index.nv"),
+        [
+          "component App {",
+          "  render {",
+          "    view {",
+          '      widget(src: "src/islands/counter.ts", hydration: "idle") { text(content: "static fallback") }',
+          '      model(src: "assets/models/scene.glb", background: "#330044", camera: "[0, 2, 5]", fov: "55", controls: "true", autorotate: "2", spin: "false") { text(content: "Loading model...") }',
+          "      scene3d {",
+          '        camera(pos: "[3, 4, 5]", fov: "60")',
+          '        light(kind: "ambient", intensity: "0.4")',
+          '        object(shape: "box", anim: "bob", id: "cube", onclick: "noop")',
+          "      }",
+          "    }",
+          "  }",
+          "}",
+        ].join("\n")
+      );
+      const inline = await ProjectPipeline.runAsync(dir, { enableStudioBridge: true, port: 4331 });
+      const scheduler = new PipelineScheduler({
+        workerScript: WORKER_SCRIPT,
+        inlineRunner: (projectDir, options) => ProjectPipeline.runAsync(projectDir, options),
+      });
+      const child = await scheduler.run(dir, { enableStudioBridge: true, port: 4331 });
+      expect(child.success).toBe(true);
+      // Every interactive piece survives the serialization boundary.
+      expect(child.html).toContain("data-nova-widget-src");
+      expect(child.html).toContain('data-nova-widget-hydration="idle"');
+      expect(child.html).toContain("data-nova-model-src");
+      expect(child.html).toContain("data-nova-model-opts");
+      expect(child.html).toContain("data-nova-scene-props");
+      expect(child.html).toBe(inline.html);
+      expect(child.diagnostics.map((d) => d.code)).toEqual(inline.diagnostics.map((d) => d.code));
+      expect(scheduler.stats().mode).toBe("child");
+      await scheduler.dispose();
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("produces byte-identical output to the in-process pipeline", async () => {
     const dir = tmpProject("parity", 4);
     try {

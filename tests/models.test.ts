@@ -216,6 +216,13 @@ function installStubThree(dir: string): void {
     path.join(dir, "node_modules", "three", "examples", "jsm", "loaders", "GLTFLoader.js"),
     'export const GLTFLoader = function () { throw new Error("stub-gltf-loader"); };\n'
   );
+  fs.mkdirSync(path.join(dir, "node_modules", "three", "examples", "jsm", "controls"), {
+    recursive: true,
+  });
+  fs.writeFileSync(
+    path.join(dir, "node_modules", "three", "examples", "jsm", "controls", "OrbitControls.js"),
+    'export const OrbitControls = function () { throw new Error("stub-orbit-controls"); };\n'
+  );
 }
 
 const MODEL_PAGE =
@@ -300,6 +307,108 @@ describe("F-54 v2: the model element and the shipped viewer", () => {
     // warning (not a failure).
     expect(html).toContain("data-nova-model-src");
     expect((result.warnings ?? []).some((w) => /Island bundling skipped/.test(w))).toBe(true);
+  });
+});
+
+const MODEL_CONTROLS_PAGE =
+  'component App { render { view { model(src: "assets/models/scene.glb", background: "#330044", camera: "[0, 2, 5]", fov: "55", controls: "true", autorotate: "2", spin: "false") { text(content: "Loading model...") } } } }';
+
+describe("F-54 v2: the model viewer controls", () => {
+  it("emits the viewer options as one JSON attribute on the mount", () => {
+    const compiler = new WebCompiler();
+    const html = compiler.compileToHtml(parse(MODEL_CONTROLS_PAGE).root!, {
+      enableReactivity: false,
+    } as never);
+    const match = /data-nova-model-opts="([^"]*)"/.exec(html);
+    expect(match).not.toBeNull();
+    const opts = JSON.parse(
+      match![1].replace(/&quot;/g, '"').replace(/&amp;/g, "&").replace(/&lt;/g, "<").replace(/&gt;/g, ">")
+    );
+    expect(opts).toEqual({
+      camera: [0, 2, 5],
+      fov: 55,
+      controls: true,
+      autorotate: 2,
+      spin: false,
+    });
+  });
+
+  it("drops malformed viewer options instead of poisoning the attribute", () => {
+    const compiler = new WebCompiler();
+    const html = compiler.compileToHtml(
+      parse(
+        'component App { render { view { model(src: "m.glb", camera: "[1, 2]", fov: "-4", spin: "maybe") } } }'
+      ).root!,
+      { enableReactivity: false } as never
+    );
+    const match = /data-nova-model-opts="([^"]*)"/.exec(html);
+    expect(match).not.toBeNull();
+    expect(match![1]).not.toContain("camera");
+    expect(match![1]).not.toContain("fov");
+    // "maybe" is not a falsy keyword, so spin stays whatever the attr said.
+    expect(match![1]).toContain("spin");
+  });
+
+  it("emits no options attribute without viewer attrs (v1 compat)", () => {
+    const compiler = new WebCompiler();
+    const html = compiler.compileToHtml(parse(MODEL_PAGE).root!, { enableReactivity: false } as never);
+    expect(html).not.toContain("data-nova-model-opts");
+  });
+
+  it("serves viewer options through the dev preview into the widget props", async () => {
+    const dir = tmpProject();
+    installStubThree(dir);
+    fs.mkdirSync(path.join(dir, "assets", "models"), { recursive: true });
+    fs.writeFileSync(path.join(dir, "assets", "models", "scene.glb"), Buffer.from(makeGlb()));
+    fs.writeFileSync(path.join(dir, "src", "index.nv"), MODEL_CONTROLS_PAGE);
+    const server = new DevServer();
+    const port = await server.start(path.join(dir, "src", "index.nv"), 0);
+    try {
+      const res = await fetch(`http://127.0.0.1:${port}/`);
+      expect(res.status).toBe(200);
+      const html = await res.text();
+      // The background rides along (the fix: it used to be emitted but never
+      // consumed) and the options merge into the widget props.
+      const propsMatch = /data-nova-widget-props="([^"]*)"/.exec(html);
+      expect(propsMatch).not.toBeNull();
+      const props = propsMatch![1].replace(/&quot;/g, '"').replace(/\\u003c/g, "<");
+      const parsed = JSON.parse(props);
+      expect(parsed).toEqual({
+        src: "/assets/models/scene.glb",
+        background: "#330044",
+        camera: [0, 2, 5],
+        fov: 55,
+        controls: true,
+        autorotate: 2,
+        spin: false,
+      });
+      // The bundled viewer hosts the orbit controls.
+      const bundleMatch = /assets\/bundles\/nova-model-viewer-[0-9a-f]{12}\.js/.exec(html);
+      expect(bundleMatch).not.toBeNull();
+      const bundle = await fetch(`http://127.0.0.1:${port}/${bundleMatch![0]}`);
+      const bundleText = await bundle.text();
+      expect(bundleText).toContain("stub-orbit-controls");
+      expect(bundleText).toContain("stub-gltf-loader");
+    } finally {
+      await server.stop();
+    }
+  });
+
+  it("ships the controlled viewer through the export artifact", async () => {
+    const dir = tmpProject();
+    installStubThree(dir);
+    fs.mkdirSync(path.join(dir, "assets", "models"), { recursive: true });
+    fs.writeFileSync(path.join(dir, "assets", "models", "scene.glb"), Buffer.from(makeGlb()));
+    fs.writeFileSync(path.join(dir, "src", "index.nv"), MODEL_CONTROLS_PAGE);
+    const result = await ProjectPipeline.exportAsync(dir, "dist", {});
+    expect(result.success).toBe(true);
+    const html = fs.readFileSync(path.join(dir, "dist", "index.html"), "utf8");
+    expect(html).toContain("data-nova-model-opts");
+    const bundlePath = path.join(dir, "dist", "assets", "bundles");
+    const bundle = fs.readFileSync(
+      path.join(bundlePath, /assets\/bundles\/(nova-model-viewer-[0-9a-f]{12}\.js)/.exec(html)![1])
+    );
+    expect(Buffer.from(bundle).toString("utf8")).toContain("stub-orbit-controls");
   });
 });
 
@@ -408,5 +517,82 @@ describe("F-51: background removal is a model adapter (MED-03)", () => {
     expect(result.exitCode).toBe(2);
     expect(result.configError).toContain("does-not-exist");
   });
+});
+
+// F-56 v3: the real-tool verification. These run the actual gltf-transform
+// binary when it is installed (globally or on PATH); they are skipped
+// otherwise so the suite stays environment-independent.
+import { spawnSync } from "node:child_process";
+
+function realToolVersion(): string | null {
+  const probe = spawnSync("gltf-transform", ["--version"], { encoding: "utf8", timeout: 30000 });
+  if (probe.status !== 0 && probe.error) return null;
+  const line = `${probe.stdout ?? ""}${probe.stderr ?? ""}`.trim().split(/\r?\n/)[0] ?? "";
+  return /^\d/.test(line) ? line : null;
+}
+
+const realTool = realToolVersion();
+const describeRealTool = realTool ? describe : describe.skip;
+
+/** A minimal but real GLB: a valid JSON chunk and correct GLB framing. */
+function makeRealGlb(): Buffer {
+  const json = Buffer.from(JSON.stringify({ asset: { version: "2.0", generator: "nova-f56" } }), "utf8");
+  const padded = Buffer.alloc(Math.ceil(json.length / 4) * 4, 0x20);
+  json.copy(padded);
+  const chunkHeader = Buffer.alloc(8);
+  chunkHeader.writeUInt32LE(padded.length, 0);
+  chunkHeader.writeUInt32LE(0x4e4f534a, 4); // "JSON"
+  const totalLength = 12 + 8 + padded.length;
+  const header = Buffer.alloc(12);
+  header.write("glTF", 0, "ascii");
+  header.writeUInt32LE(2, 4);
+  header.writeUInt32LE(totalLength, 8);
+  return Buffer.concat([header, chunkHeader, padded]);
+}
+
+describeRealTool("F-56 v3: the real gltf-transform end-to-end (" + realTool + ")", () => {
+  it("transcodes a real GLB through the project command with the tool from PATH", async () => {
+    const dir = tmpProject();
+    fs.mkdirSync(path.join(dir, "assets", "models"), { recursive: true });
+    fs.writeFileSync(path.join(dir, "assets", "models", "hero.glb"), makeRealGlb());
+    const result = await mediaModelOptimizeProject(dir, { source: "assets/models/hero.glb" });
+    expect(result.exitCode).toBe(0);
+    expect(result.configError).toBeUndefined();
+    const stored = /Stored in: (.+)/.exec(result.output)?.[1]?.trim();
+    expect(stored).toBeTruthy();
+    const storedPath = path.join(dir, String(stored));
+    expect(fs.existsSync(storedPath)).toBe(true);
+    const storedBytes = fs.readFileSync(storedPath);
+    // The tool output is still a GLB.
+    expect(storedBytes.subarray(0, 4).toString("ascii")).toBe("glTF");
+    expect(storedBytes.length).toBeGreaterThan(0);
+  }, 120000);
+
+  it("reports the detected tool version in the human output", async () => {
+    const dir = tmpProject();
+    fs.mkdirSync(path.join(dir, "assets", "models"), { recursive: true });
+    fs.writeFileSync(path.join(dir, "assets", "models", "hero.glb"), makeRealGlb());
+    const result = await mediaModelOptimizeProject(dir, { source: "assets/models/hero.glb" });
+    expect(result.exitCode).toBe(0);
+    expect(result.output).toContain(`Tool: gltf-transform ${realTool!.split(/\s+/)[0]}`);
+  }, 120000);
+
+  it("reads a missing tool as a config error with an install hint", async () => {
+    // Force the probe path with a command that cannot exist even on PATH.
+    // This mirrors the environment without gltf-transform: the CLI must
+    // answer exit 2 and name the install command.
+    const dir = tmpProject();
+    fs.mkdirSync(path.join(dir, "assets", "models"), { recursive: true });
+    fs.writeFileSync(path.join(dir, "assets", "models", "hero.glb"), makeRealGlb());
+    const previousPath = process.env.PATH;
+    process.env.PATH = "";
+    try {
+      const result = await mediaModelOptimizeProject(dir, { source: "assets/models/hero.glb" });
+      expect(result.exitCode).toBe(2);
+      expect(result.configError).toContain("@gltf-transform/cli");
+    } finally {
+      process.env.PATH = previousPath;
+    }
+  }, 60000);
 });
 

@@ -24,7 +24,8 @@
     "@nova/language": "workspace:*",
     "@nova/media": "workspace:*",
     "@nova/motion": "workspace:*",
-    "@nova/project-model": "workspace:*"
+    "@nova/project-model": "workspace:*",
+    "esbuild": "^0.27.0 || ^0.28.0"
   },
   "devDependencies": {
     "@types/node": "^22.0.0",

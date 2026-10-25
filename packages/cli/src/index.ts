@@ -5,6 +5,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
+import { spawnSync } from "node:child_process";
 import { NovaProjectManifest, validateProjectManifest } from "@nova/project-model";
 import {
   findDuplicates,
@@ -19,6 +20,7 @@ import type { AssetIndex, AssetRecord, RemoveAssetResult, Model3dAnalysis } from
 import {
   ProjectPipeline,
   DevServer,
+  ProdServer,
   assertPathInside,
   atomicWriteFileSync,
   applyFix,
@@ -27,6 +29,7 @@ import {
   generateVideoSprite,
   processMediaToAsset,
   removeBackgroundToAsset,
+  renderSsrPage,
 } from "@nova/web-engine";
 import type { PipelineResult, ApplyFixResult, RemoveBackgroundResult } from "@nova/web-engine";
 import {
@@ -623,6 +626,13 @@ export interface CommandResult {
   /** Documented exit code: 0 ok, 1 project findings, 2 configuration error, 3 internal failure. */
   exitCode: number;
   ok: boolean;
+  /** F-10: true when the artifact replayed from the incremental ISR record. */
+  cached?: boolean;
+  /**
+   * F-10 v3: per-route fragment inputs with the reuse flags, from the async
+   * incremental export (undefined everywhere else).
+   */
+  routeFragmentInputs?: Record<string, { key: string; html: string; reused: boolean }>;
 }
 
 /**
@@ -897,7 +907,7 @@ export function exportProjectResult(
 export async function exportProjectResultAsync(
   projectDir: string,
   outDir = "dist",
-  options: { minify?: boolean; optimizeAssets?: boolean; split?: boolean } = {}
+  options: { minify?: boolean; optimizeAssets?: boolean; split?: boolean; incremental?: boolean } = {}
 ): Promise<CommandResult> {
   try {
     const result = await ProjectPipeline.exportAsync(projectDir, outDir, options);
@@ -911,7 +921,17 @@ export async function exportProjectResultAsync(
     for (const warning of result.warnings ?? []) {
       console.error(`   [WARN] ${warning}`);
     }
-
+    if (result.cached === true) {
+      console.error(`   [ISR] ${outDir} replayed from the incremental cache.`);
+    } else if (result.routeFragmentInputs) {
+      // F-10 v3: how much of the route work the previous one-record reuse
+      // already covered.
+      const entries = Object.entries(result.routeFragmentInputs);
+      const reused = entries.filter(([, v]) => v.reused).length;
+      if (reused > 0) {
+        console.error(`   [ISR] ${reused}/${entries.length} route fragments reused without a render.`);
+      }
+    }
     const flags: string[] = [];
     if (options.minify) flags.push("minified");
     if (options.optimizeAssets) flags.push("optimized assets");
@@ -922,7 +942,7 @@ export async function exportProjectResultAsync(
     const flagStr = flags.length > 0 ? ` (${flags.join(", ")})` : "";
 
     console.log(`\n  Export complete! Production build emitted to '${outDir}/index.html'${flagStr}\n`);
-    return { exitCode: 0, ok: true };
+    return { exitCode: 0, ok: true, routeFragmentInputs: result.routeFragmentInputs };
   } catch (err) {
     console.error(`Export failed: ${String(err)}`);
     // The export failed for a platform reason (BUILD-5003).
@@ -937,6 +957,82 @@ export function exportProject(
   options: { minify?: boolean; optimizeAssets?: boolean } = {}
 ): boolean {
   return exportProjectResult(projectDir, outDir, options).exitCode === 0;
+}
+
+export interface ServeCommandOptions {
+  port?: number;
+  /** The exported directory (default "dist"). */
+  outDir?: string;
+  /** Rebuild a route when it is older than this many seconds (F-10 ISR). */
+  revalidate?: number;
+  /** Per-route revalidation windows (F-10 v2): prefix or glob patterns. */
+  revalidateRoutes?: Array<{ pattern: string; revalidate: number }>;
+  /** F-11 v3: routes computed at request time and streamed (glob patterns allowed). */
+  ssrRoutes?: string[];
+  split?: boolean;
+  minify?: boolean;
+  optimizeAssets?: boolean;
+  incremental?: boolean;
+}
+
+/**
+ * F-10: serve a static export in production mode. With `revalidate`, a route
+ * cached longer than the TTL is answered immediately and rebuilt once in the
+ * background through `exportProjectResultAsync` (stale-while-revalidate, the
+ * incremental cache makes the rebuild cheap).
+ */
+export async function serveProject(
+  projectDir: string,
+  options: ServeCommandOptions = {}
+): Promise<number> {
+  const outDir = options.outDir ?? "dist";
+  if (!fs.existsSync(path.join(projectDir, outDir, "index.html"))) {
+    console.log(`  No export found in '${outDir}'. Building...`);
+    const result = await exportProjectResultAsync(projectDir, outDir, {
+      minify: options.minify === true,
+      optimizeAssets: options.optimizeAssets === true,
+      split: options.split === true,
+      incremental: options.incremental === true,
+    });
+    if (result.exitCode !== 0) {
+      console.error(`Error: The export failed; nothing to serve from '${outDir}'.`);
+      return 1;
+    }
+  }
+  // F-11 v3: SSR renders are computed per request; the ProdServer itself
+  // coalesces concurrent requests for the same path, so the hook stays
+  // stateless here.
+  const ssrRoutes = (options.ssrRoutes ?? [])
+    .filter((pattern) => typeof pattern === "string" && pattern.length > 0)
+    .map((pattern) => ({
+      pattern,
+      render: async () => renderSsrPage(projectDir),
+    }));
+  const server = new ProdServer(path.join(projectDir, outDir), {
+    revalidate: options.revalidate ?? 0,
+    routes: options.revalidateRoutes,
+    ssrRoutes: ssrRoutes.length > 0 ? ssrRoutes : undefined,
+    onStale: () => {
+      void exportProjectResultAsync(projectDir, outDir, {
+        minify: options.minify === true,
+        optimizeAssets: options.optimizeAssets === true,
+        split: options.split === true,
+        incremental: options.incremental !== false,
+      });
+    },
+  });
+  const port = options.port ?? 4173;
+  const actual = await server.start(port, "127.0.0.1");
+  const revalidateNote = options.revalidate
+    ? `, revalidate ${options.revalidate}s`
+    : options.revalidateRoutes && options.revalidateRoutes.length > 0
+      ? `, revalidate ${options.revalidateRoutes.length} route pattern(s)`
+      : "";
+  const ssrNote =
+    ssrRoutes.length > 0 ? `, SSR on ${ssrRoutes.map((r) => r.pattern).join(", ")}` : "";
+  console.log(`\n  Serving production build from '${outDir}' at http://127.0.0.1:${actual}${revalidateNote}${ssrNote}`);
+  console.log(`  Press Ctrl+C to stop.\n`);
+  return 0;
 }
 
 export interface AssetsCommandOptions {
@@ -1674,6 +1770,32 @@ export async function mediaModelOptimizeProject(
     return { exitCode: 2, output: "", configError: `Error: Source file not found: ${options.source}` };
   }
   const tool = path.basename(options.toolCommand ?? "gltf-transform");
+  // F-56 v3: when the tool must resolve on PATH, probe it first so a missing
+  // install reads as an actionable config error instead of a raw spawn stack.
+  // Custom toolCommand/toolArgs setups (node /path/tool.js) are picked up by
+  // the pipeline's own ENOENT classification.
+  let toolVersion: string | undefined;
+  if (!options.toolCommand) {
+    const probe = spawnSync("gltf-transform", ["--version"], { encoding: "utf8", timeout: 20000 });
+    if (probe.error) {
+      const code = (probe.error as { code?: string }).code;
+      // ENOENT = not installed; EINVAL on Windows = a .cmd npm shim that a
+      // shell:false spawn cannot execute. Both read as "unusable on PATH".
+      if (code === "ENOENT" || code === "EINVAL") {
+        return {
+          exitCode: 2,
+          output: "",
+          configError:
+            "Error: 'gltf-transform' is not on PATH or is a .cmd shim this spawn cannot execute - install it with 'npm i -g @gltf-transform/cli' and point at its CLI script with --tool node --tool-arg <path-to-cli.js>.",
+        };
+      }
+      return { exitCode: 3, output: "", configError: `Error: The 3D tool probe failed: ${String(probe.error)}` };
+    }
+    const versionLine = `${probe.stdout ?? ""}${probe.stderr ?? ""}`.trim().split(/\r?\n/) ?? [];
+    const candidate = versionLine[0]?.trim();
+    if (candidate && /^\d/.test(candidate)) toolVersion = candidate;
+  }
+
   const stem =
     path
       .basename(sourceAbs, path.extname(sourceAbs))
@@ -1712,7 +1834,7 @@ export async function mediaModelOptimizeProject(
   lines.push(`  Source: ${options.source}`);
   lines.push(`  Stored in: ${asset.path}`);
   lines.push(`  Format: ${asset.format} (${asset.bytes} bytes${asset.cached ? ", cached" : ""})`);
-  lines.push(`  Tool: ${tool}`);
+  lines.push(`  Tool: ${tool}${toolVersion ? ` ${toolVersion}` : ""}`);
   lines.push("");
   return { exitCode: 0, output: lines.join("\n") };
 }
