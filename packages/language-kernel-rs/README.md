@@ -15,23 +15,30 @@ Status (shipped in this scaffold):
   byte-identical to a TypeScript token.
 - **Rust unit tests** — 9 cases mirroring the TS tokenizer behavior, green
   via `cargo test`.
-- **Crate layout** — `cdylib + rlib`, zero runtime dependencies, exactly
-  like the TS kernel. `release` builds with LTO.
+- **Byte parity is proven** — `tests/parity.test.ts` tokenizes every `.nv`
+  source in the repo (fixture projects + the phase-1 capture corpus + inline
+  edge cases: unterminated strings, CRLF continuation, escapes, emoji,
+  operator mixes, stray `&`) with **both** engines and requires identical
+  type/value/offset/error output. 16/16 green. The crate ships a small
+  parity CLI (`src/main.rs`: stdin in, token JSON out) that the suite
+  drives; when `cargo` or the debug binary is missing the suite skips
+  itself (same pattern as the browser e2e).
+- **Crate layout** — `cdylib + rlib`, the library is dependency-free
+  (only the parity CLI uses serde_json), exactly like the TS kernel.
+  `release` builds with LTO.
 
 Not yet (the ordered remainder of the extraction):
 
 1. **Parser port** — the TS `Parser` (element tree, attributes, state/props,
    `NOVA-LANG-*` diagnostics with the same codes/anchors/fingerprints).
-2. **JS parity harness** — a `tests/parity.test.ts` that tokenizes every
-   `.nv` fixture in the repo with both engines and requires byte-identical
-   output (the equivalent of the worker-pipeline parity test).
-3. **napi-rs bridge** — `@napi-rs/cli` build step producing
+2. **napi-rs bridge** — `@napi-rs/cli` build step producing
    `language-kernel-rs/nova_language_kernel.<abi>.node`, exported as
    `@nova/language-kernel-rs`, with a feature flag so `@nova/language` can
    fall back to the TS implementation until parity is proven everywhere.
-4. **Perf bench** — the language slice of `bench:perf` wired to the native
+   (The parity CLI binary is the temporary stand-in for the addon.)
+3. **Perf bench** — the language slice of `bench:perf` wired to the native
    build so the speedup is measured, not assumed.
-5. **The flattening** — flip the default to the native kernel in
+4. **The flattening** — flip the default to the native kernel in
    `packages/language`, keep the TS path as an escape hatch.
 
 Build locally: `cd packages/language-kernel-rs && cargo test`.

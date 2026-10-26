@@ -10,9 +10,16 @@ license = "MIT"
 # (.cdylib -> the native .node addon); unit tests run against the `rlib`.
 crate-type = ["cdylib", "rlib"]
 
+# The parity CLI (what `tests/parity.test.ts` drives): stdin -> token JSON.
+[[bin]]
+name = "nova-language-kernel"
+path = "src/main.rs"
+
 [dependencies]
-# Deliberately empty: the kernel carries no runtime dependencies, exactly
-# like the TypeScript tokenizer/parser it must byte-match.
+# Deliberately empty for the *library*: the kernel carries no runtime
+# dependencies, exactly like the TypeScript tokenizer/parser it must
+# byte-match. (The small parity CLI alone uses serde_json.)
+serde_json = "1"
 
 [dev-dependencies]
 

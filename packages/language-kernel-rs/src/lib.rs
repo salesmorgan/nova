@@ -4,7 +4,6 @@
 //! suite (`tests/parity.test.ts` on the JS side, `cargo test` here) is the
 //! gate for that. Zero runtime dependencies, exactly like the TS kernel.
 
-/// Token types - the exact strings the TS `TokenType` union uses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TokenType {
     Keyword,
