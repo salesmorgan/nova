@@ -511,12 +511,21 @@ switch (command) {
       let source: string | undefined;
       let json = false;
       let adapter: string | undefined;
+      let tool: string | undefined;
+      let toolArg: string | undefined;
+      let model: string | undefined;
       for (let i = 0; i < rest.length; i++) {
         const arg = rest[i];
         if (arg === "--json") {
           json = true;
         } else if (arg === "--adapter" || arg.startsWith("--adapter=")) {
           adapter = arg.includes("=") ? arg.slice("--adapter=".length) : rest[++i];
+        } else if (arg === "--tool" || arg.startsWith("--tool=")) {
+          tool = arg.includes("=") ? arg.slice("--tool=".length) : rest[++i];
+        } else if (arg === "--tool-arg" || arg.startsWith("--tool-arg=")) {
+          toolArg = arg.includes("=") ? arg.slice("--tool-arg=".length) : rest[++i];
+        } else if (arg === "--model" || arg.startsWith("--model=")) {
+          model = arg.includes("=") ? arg.slice("--model=".length) : rest[++i];
         } else if (arg.startsWith("-")) {
           process.stderr.write(`Error: Unknown option '${arg}' for 'nova media cutout'.\n`);
           process.exit(2);
@@ -527,7 +536,7 @@ switch (command) {
           process.exit(2);
         }
       }
-      mediaCutoutProject(process.cwd(), { source, adapter, json })
+      mediaCutoutProject(process.cwd(), { source, adapter, tool, toolArg, model, json })
         .then((res) => {
           if (res.configError !== undefined) {
             process.stderr.write(

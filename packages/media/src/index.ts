@@ -31,6 +31,7 @@ export * from "./process.js";
 // MED-03 (F-51): the background-removal adapter surface. The model itself is
 // project-supplied; Nova owns only the contract, the registry and the errors.
 export * from "./cutout.js";
+export * from "./rembg.js";
 export { getImageWorkerCode, getImageWorkerScriptPath } from "./image.worker.code.js";
 
 /** A media job submitted to the engine. `input` bytes are the raw source. */

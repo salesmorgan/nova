@@ -64,6 +64,9 @@ importers:
       '@nova/language':
         specifier: workspace:*
         version: link:../language
+      '@nova/media':
+        specifier: workspace:*
+        version: link:../media
       '@nova/project-model':
         specifier: workspace:*
         version: link:../project-model

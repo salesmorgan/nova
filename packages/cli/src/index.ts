@@ -32,6 +32,7 @@ import {
   renderSsrPage,
   streamSsrResponse,
 } from "@nova/web-engine";
+import { ensureRembgAdapter } from "@nova/media";
 import type { PipelineResult, ApplyFixResult, RemoveBackgroundResult } from "@nova/web-engine";
 import {
   compareDiagnostics,
@@ -1855,6 +1856,12 @@ export interface MediaCutoutOptions {
   source?: string;
   /** The background-removal adapter id. Default "default". */
   adapter?: string;
+  /** The tool the adapter should run (`--tool`, default "rembg"). */
+  tool?: string;
+  /** The tool wrapper argument (`--tool-arg`, e.g. a CLI script path). */
+  toolArg?: string;
+  /** The model the runtime serves (`--model`, default "u2net"). */
+  model?: string;
   /** Emit JSON. */
   json?: boolean;
 }
@@ -1880,6 +1887,15 @@ export async function mediaCutoutProject(
     };
   }
   const adapterId = options.adapter ?? "default";
+  // `--adapter rembg`: the first shipping runtime. The tool options are part
+  // of the command, so the adapter is constructed from them on each run.
+  if (adapterId === "rembg" || adapterId.startsWith("rembg-")) {
+    ensureRembgAdapter({
+      tool: options.tool,
+      toolArg: options.toolArg,
+      ...(options.model ? { model: options.model } : {}),
+    });
+  }
   let result: RemoveBackgroundResult;
   try {
     result = await removeBackgroundToAsset({
@@ -1890,7 +1906,7 @@ export async function mediaCutoutProject(
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     const isConfig =
-      /No background-removal adapter|Source image not found|Source media not found/i.test(message);
+      /No background-removal adapter|Source image not found|Source media not found|ENOENT|pip install rembg|runtime is not reachable/i.test(message);
     return { exitCode: isConfig ? 2 : 3, output: "", configError: `Error: ${message}` };
   }
 

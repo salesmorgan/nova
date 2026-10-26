@@ -28,6 +28,7 @@
     "@nova/core": "workspace:*",
     "@nova/diagnostics": "workspace:*",
     "@nova/language": "workspace:*",
+    "@nova/media": "workspace:*",
     "@nova/project-model": "workspace:*",
     "@nova/web-engine": "workspace:*",
     "chokidar": "^3.6.0",

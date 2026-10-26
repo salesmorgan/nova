@@ -75,7 +75,7 @@ import { createMediaEngine } from "@nova/media";
 import type { MediaEngine, MediaEngineStats } from "@nova/media";
 import { PipelineScheduler } from "./pipeline.scheduler.js";
 import { AssetIndexScheduler } from "./assets.scheduler.js";
-import { extractFrameToAsset, processMediaToAsset } from "./media.js";
+import { extractFrameToAsset, processMediaToAsset, removeBackgroundToAsset } from "./media.js";
 import { findDuplicates, findUnusedAssets, importAsset, removeAsset, scanAssets, watchAssets } from "@nova/assets";
 import type { AssetIndex } from "@nova/assets";
 import { AnalysisScheduler } from "./analysis.js";
@@ -20088,6 +20088,44 @@ export class DevServer {
                 error: err?.message || String(err),
                 // The media job failed (unsupported/invalid media or cancelled).
                 diagnostics: [this.makeMediaDiagnostic(err, mediaBody?.sourcePath)],
+              })
+            );
+          }
+          return;
+        }
+
+        // Studio API: the background removal of an asset (MED-03). The
+        // adapter (the model runtime) must be registered for the project;
+        // a missing runtime is a diagnosable error, not a crash.
+        if (parsedUrl === "/__nova_api/media/cutout" && req.method === "POST") {
+          let cutoutBody: any = undefined;
+          try {
+            cutoutBody = (await readJsonBody(req)) as any;
+            const body = cutoutBody;
+            if (!this.projectDir) {
+              res.writeHead(400, { "Content-Type": "application/json; charset=utf-8", ...API_CORS_HEADERS });
+              res.end(JSON.stringify({ success: false, error: "No project directory available" }));
+              return;
+            }
+            if (!body || typeof body.sourcePath !== "string" || body.sourcePath.length === 0) {
+              res.writeHead(400, { "Content-Type": "application/json; charset=utf-8", ...API_CORS_HEADERS });
+              res.end(JSON.stringify({ success: false, error: "sourcePath is required" }));
+              return;
+            }
+            const asset = await removeBackgroundToAsset({
+              projectDir: this.projectDir,
+              sourcePath: body.sourcePath,
+              adapterId: typeof body.adapter === "string" && body.adapter ? body.adapter : "default",
+            });
+            res.writeHead(200, { "Content-Type": "application/json; charset=utf-8", ...API_CORS_HEADERS });
+            res.end(JSON.stringify({ success: true, asset }));
+          } catch (err: any) {
+            res.writeHead(400, { "Content-Type": "application/json; charset=utf-8", ...API_CORS_HEADERS });
+            res.end(
+              JSON.stringify({
+                success: false,
+                error: err?.message || String(err),
+                diagnostics: [this.makeMediaDiagnostic(err, cutoutBody?.sourcePath)],
               })
             );
           }
