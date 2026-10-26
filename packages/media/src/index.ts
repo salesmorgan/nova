@@ -28,10 +28,19 @@ import { ProcessJobBackend, createFfmpegPlanner } from "./process.js";
 import { getImageWorkerCode, getImageWorkerScriptPath } from "./image.worker.code.js";
 
 export * from "./process.js";
-// MED-03 (F-51): the background-removal adapter surface. The model itself is
-// project-supplied; Nova owns only the contract, the registry and the errors.
+// MED-03 (F-51): the background-removal adapter surface. Nova owns the
+// contract, the registry and the errors; a model runtime (rembg) or an API
+// adapter may be registered by the CLI/Studio/project, and the built-in
+// chroma fill ("builtin-chroma") is always there - no Python, no installs.
 export * from "./cutout.js";
 export * from "./rembg.js";
+export * from "./chroma-cutout.js";
+import { registerBackgroundRemovalAdapter } from "./cutout.js";
+import { BUILTIN_CHROMA_ADAPTER } from "./chroma-cutout.js";
+import { getBackgroundRemovalAdapter as hasBackgroundRemovalAdapter } from "./cutout.js";
+if (!hasBackgroundRemovalAdapter(BUILTIN_CHROMA_ADAPTER.id)) {
+  registerBackgroundRemovalAdapter(BUILTIN_CHROMA_ADAPTER);
+}
 export { getImageWorkerCode, getImageWorkerScriptPath } from "./image.worker.code.js";
 
 /** A media job submitted to the engine. `input` bytes are the raw source. */

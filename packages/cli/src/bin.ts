@@ -199,9 +199,12 @@ Media options:
   --tool <cmd>      Use another tool executable than gltf-transform
   --tool-arg <a>    Extra argument passed through to the tool (repeatable)
   --json            Emit the result as JSON
-  cutout <image>    Remove the background of a stored image with a registered
-                    model adapter (MED-03); the cutout is stored under
-                    assets/cutouts and the original is kept (restorable)
+  cutout <image>    Remove the background of a stored image (MED-03);
+                    --adapter builtin-chroma: built-in chroma fill (no installs,
+                    works on even backgrounds), --adapter rembg: a pip-installed
+                    segmentation model runtime (--model/--tool/--tool-arg);
+                    the cutout is stored under assets/cutouts and the original
+                    is kept (restorable)
 
 Security options:
   secrets           Scan only the working tree for credentials
