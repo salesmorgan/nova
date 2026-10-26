@@ -305,8 +305,8 @@ Security already implemented: loopback-only bind by default, Host allow-list, pa
 - [x] **GAP-EDT-01** full inspector controls (layout/spacing/typography/borders)
 - [x] **GAP-EDT-02** responsive breakpoints
 
-### Phase 4 — Installable developer platform **→ TODO**
-- [ ] **GAP-PKG-01** desktop shell
+### Phase 4 - Installable developer platform **- DONE**
+- [x] **GAP-PKG-01** desktop shell (production signing is external)
 - [x] **GAP-DIAG-04, GAP-DIAG-05** `doctor`, `check --watch`, CI exit codes
 
 ### Phase 5 — Motion & advanced app features **→ in progress**
@@ -320,7 +320,7 @@ Security already implemented: loopback-only bind by default, Host allow-list, pa
 - [x] **GAP-AST-01** asset index + reference tracking (`@nova/assets`) with Studio asset panel (list/import/insert/remove), drag-drop upload, REST import/remove, and `nova assets` CLI (watch-mode TODO)
 - [x] **GAP-MED-02 (Phase A)** video poster/extract-frame + trim/crop/convert (+ lossless `-c copy`) via FFmpeg process backend, wired to REST + Studio menu/dialog (HLS/DASH TODO)
 - [x] **GAP-MED-01 (Phase B)** image ladder — `sharp` worker (AVIF/WebP/JPEG/PNG × widths → ladder + `srcset` + `<picture>`), `image.optimize`, `image.trace` (raster→SVG via `@neplex/vectorizer`), `image.optimize-svg` (SVGO); hash-addressed names / LQIP / 1×2× variants still TODO
-- [ ] **GAP-MED-03** background removal
+- [~] **GAP-MED-03** background removal - cut by choice
 
 ### Phase 7 — AI integration **→ TODO**
 - [ ] **GAP-AI-01, GAP-AI-02** provider adapters, structured ops, text-to-video
