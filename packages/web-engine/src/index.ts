@@ -18169,7 +18169,15 @@ export class DevServer {
         const recorderIngestion =
           req.method === "POST" &&
           (parsedUrl === "/__nova_api/replay" || parsedUrl === "/__nova_api/analytics");
-        if (isApiRoute && !recorderIngestion && !isStudioRequest(req)) {
+
+        // The media image utilities (GAP-SEC-04 Phase B): the preview computes
+        // LQIP placeholders and image facts for every local image. They are
+        // pure read-and-compute calls (no project writes, no Studio state),
+        // the same trust class the recorders are in.
+        const pageImageUtility =
+          req.method === "POST" &&
+          (parsedUrl === "/__nova_api/media/lqip" || parsedUrl === "/__nova_api/media/image-info");
+        if (isApiRoute && !recorderIngestion && !pageImageUtility && !isStudioRequest(req)) {
           res.writeHead(403, { "Content-Type": "application/json; charset=utf-8", ...API_CORS_HEADERS });
           res.end(
             JSON.stringify({
@@ -18195,6 +18203,7 @@ export class DevServer {
           this.capabilityGating &&
           this.capabilityGateReads &&
           !recorderIngestion &&
+          !pageImageUtility &&
           req.method !== "OPTIONS" &&
           this.maybeRespondCapability(req, res)
         ) {

@@ -289,7 +289,144 @@ export const DEPLOY_TARGETS: readonly DeployTarget[] = Object.freeze([
     },
     missingHint: "rsync needs the destination in the environment section (RSYNC_HOST, RSYNC_PATH).",
   },
+  {
+    id: "zip",
+    name: "A zip artifact (manual upload)",
+    requires: [],
+    configKeys: ["path"],
+    plan: () => [],
+    publish: (context) => {
+      const destination =
+        context.vars.ZIP_PATH ??
+        path.join(context.projectDir, DEPLOY_STATE_DIR, "artifacts", `${context.releaseId}.zip`);
+      fs.mkdirSync(path.dirname(destination), { recursive: true });
+      writeDeterministicZip(context.siteDir, destination);
+    },
+    missingHint: "The environment section optionally needs ZIP_PATH (where the zip is written).",
+  },
 ]);
+
+const ZIP_LOCAL_HEADER_SIZE = 30;
+const ZIP_END_SIZE = 22;
+
+/**
+ * The CRC-32 of a buffer (the ISO 3309 polynomial, as zips use it).
+ *
+ * The table is built once; it makes the checksum cheap for large artifacts.
+ */
+const CRC_TABLE = (() => {
+  const table = new Uint32Array(256);
+  for (let i = 0; i < 256; i++) {
+    let c = i;
+    for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    table[i] = c >>> 0;
+  }
+  return table;
+})();
+
+function zipCrc32(data: Buffer): number {
+  let crc = 0xffffffff;
+  for (let i = 0; i < data.length; i++) crc = CRC_TABLE[(crc ^ data[i]) & 0xff] ^ (crc >>> 8);
+  return (crc ^ 0xffffffff) >>> 0;
+}
+
+/**
+ * The DOS timestamp of all zip entries.
+ *
+ * A build artifact must byte-identical for the same source: a "now" timestamp
+ * would make every release a different file (2020-01-01 00:00:00).
+ */
+const ZIP_FIXED_DOS_TIME = ((2020 - 1980) << 9) | (1 << 5) | 1;
+
+/** The files under a directory, relative, sorted, directories last. */
+function listZipFiles(dir: string, base = dir): { path: string; data: Buffer }[] {
+  const files: { path: string; data: Buffer }[] = [];
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      files.push(...listZipFiles(full, base));
+    } else if (entry.isFile()) {
+      const rel = path.relative(base, full).split(path.sep).join("/");
+      files.push({ path: rel, data: fs.readFileSync(full) });
+    }
+  }
+  return files;
+}
+
+/**
+ * Write a zip archive of a directory.
+ *
+ * The entries are stored uncompressed in sorted order with a fixed timestamp,
+ * so building the same site twice produces the same bytes (a verifiable
+ * release artifact). The zip is valid for every unarchiver: local headers,
+ * a central directory, and the end record.
+ */
+export function writeDeterministicZip(siteDir: string, destination: string): number {
+  const entries = listZipFiles(siteDir);
+  const chunks: Buffer[] = [];
+  const central: { name: Buffer; crc: number; size: number; offset: number }[] = [];
+
+  for (const entry of entries) {
+    if (entry.path.length > 0xffff || entry.data.length > 0xffffffff) {
+      throw new Error(`The file does not fit in a zip entry: ${entry.path}`);
+    }
+    const name = Buffer.from(entry.path, "utf-8");
+    for (const byte of name) {
+      if (byte > 0x7f) throw new Error(`The deploy zip only stores ASCII paths, found: ${entry.path}`);
+    }
+    const crc = zipCrc32(entry.data);
+    const offset = chunks.reduce((sum, chunk) => sum + chunk.length, 0);
+    const header = Buffer.alloc(ZIP_LOCAL_HEADER_SIZE);
+    header.writeUInt32LE(0x04034b50, 0);
+    header.writeUInt16LE(20, 4); // version needed
+    header.writeUInt16LE(0, 6); // flags
+    header.writeUInt16LE(0, 8); // stored
+    header.writeUInt16LE(ZIP_FIXED_DOS_TIME, 10);
+    header.writeUInt16LE(ZIP_FIXED_DOS_TIME, 12);
+    header.writeUInt32LE(crc, 14);
+    header.writeUInt32LE(entry.data.length, 18);
+    header.writeUInt32LE(entry.data.length, 22);
+    header.writeUInt16LE(name.length, 26);
+    header.writeUInt16LE(0, 28);
+    chunks.push(header, name, entry.data);
+    central.push({ name, crc, size: entry.data.length, offset });
+  }
+
+  const centralStart = chunks.reduce((sum, chunk) => sum + chunk.length, 0);
+  for (const entry of central) {
+    const record = Buffer.alloc(46);
+    record.writeUInt32LE(0x02014b50, 0);
+    record.writeUInt16LE(20, 4);
+    record.writeUInt16LE(20, 6);
+    record.writeUInt16LE(0, 8);
+    record.writeUInt16LE(0, 10);
+    record.writeUInt16LE(ZIP_FIXED_DOS_TIME, 12);
+    record.writeUInt16LE(ZIP_FIXED_DOS_TIME, 14);
+    record.writeUInt32LE(entry.crc, 16);
+    record.writeUInt32LE(entry.size, 20);
+    record.writeUInt32LE(entry.size, 24);
+    record.writeUInt16LE(entry.name.length, 28);
+    record.writeUInt16LE(0, 30);
+    record.writeUInt16LE(0, 32);
+    record.writeUInt16LE(0, 34);
+    record.writeUInt16LE(0, 36);
+    record.writeUInt32LE(entry.offset, 42);
+    chunks.push(record, entry.name);
+  }
+
+  const end = Buffer.alloc(ZIP_END_SIZE);
+  end.writeUInt32LE(0x06054b50, 0);
+  end.writeUInt16LE(0, 4);
+  end.writeUInt16LE(0, 6);
+  end.writeUInt16LE(entries.length, 8);
+  end.writeUInt16LE(entries.length, 10);
+  end.writeUInt32LE(chunks.reduce((sum, chunk) => sum + chunk.length, 0) - centralStart, 12);
+  end.writeUInt32LE(centralStart, 16);
+  chunks.push(end);
+
+  fs.writeFileSync(destination, Buffer.concat(chunks));
+  return entries.length;
+}
 
 /** The target with that id, if there is one. */
 export function findDeployTarget(id: string): DeployTarget | undefined {

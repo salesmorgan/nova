@@ -181,7 +181,10 @@ highlight, scroll, overflow and navigate messages with `POST
 is deliberately routed outside `/__nova_api/` so the preview needs no Studio
 capability token. The Studio runs at `.../?desktop=1` (that flag switches it
 off the embedded iframe and onto the relay); the low-quality image
-placeholders stay an embedded-frame-only feature.
+placeholders work in the preview too: the sidecar passes the pure
+read-and-compute image utilities (`media/lqip`, `media/image-info`) through
+(GAP-MED-01), while every other `/__nova_api` route stays invisible from the
+preview origin.
 
 The preview window gets its own `data_directory` and an `on_navigation`
 allow-list (the preview origin + `about:blank`), so it cannot navigate

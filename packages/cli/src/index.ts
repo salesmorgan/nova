@@ -1921,6 +1921,8 @@ export interface DeployCommandOptions {
   optimizeAssets?: boolean;
   /** Route-level code splitting: each route becomes its own chunk (F-07). */
   split?: boolean;
+  /** Plan the deployment but do not run it: print what would have happened. */
+  dryRun?: boolean;
   /** Emit JSON. */
   json?: boolean;
 }
@@ -1975,7 +1977,13 @@ export async function deployProjectResult(
   }
 
   const environmentName = options.environment ?? "production";
-  const environment = config.environments[environmentName];
+  // A project without a deploy configuration is still deployable: production
+  // has an empty environment (no variables, no public path override).
+  const environment =
+    config.environments[environmentName] ??
+    (environmentName === "production" && config.problems.length === 0
+      ? { name: environmentName }
+      : undefined);
   if (!environment) {
     const known = Object.keys(config.environments).join(", ") || "(none)";
     return {
@@ -1988,6 +1996,39 @@ export async function deployProjectResult(
 
   const production = options.production ?? environmentName === "production";
   const releaseId = newReleaseId();
+
+  // A dry run needs no artifact: the plan follows from the target and the
+  // environment alone, so nothing is exported and no tool is required.
+  if (options.dryRun === true) {
+    const commands = target.plan({
+      projectDir: path.resolve(projectDir),
+      siteDir: releaseArtifactDir(projectDir, releaseId),
+      environment: environmentName,
+      production,
+      vars: { ...(config.environments[environmentName]?.vars ?? {}), ...(config.environments[environmentName]?.target ?? {}) },
+      releaseId,
+      target: target.id,
+    });
+    if (options.json === true) {
+      return {
+        exitCode: 0,
+        ok: true,
+        output: JSON.stringify({ schemaVersion: 1, dryRun: true, target: target.id, environment: environmentName, production, commands }, null, 2) + "\n",
+      };
+    }
+    const lines = ["", `Dry run: ${target.name}${production ? " (production)" : ""}`, ""];
+    lines.push("  Commands:");
+    if (commands.length === 0) {
+      lines.push("    (none - the target publishes the site itself)");
+    } else {
+      for (const command of commands) {
+        lines.push(`    ${command.command} ${command.args.join(" ")}`);
+      }
+    }
+    lines.push("");
+    return { exitCode: 0, ok: true, output: lines.join("\n") };
+  }
+
   const artifactDir = releaseArtifactDir(projectDir, releaseId);
 
   // 1. Export the static site into the release artifact.

@@ -11,6 +11,7 @@ import {
   loadDeployConfig,
   loadDeployLedger,
   newReleaseId,
+  writeDeterministicZip,
 } from "@nova/cli";
 
 function tmpProject(): string {
@@ -133,6 +134,80 @@ describe("DEP-01: the target adapters", () => {
     });
     expect(commands[0].args.join(" ")).toContain("--alias staging");
     expect(commands[0].args).not.toContain("--prod");
+  });
+});
+
+describe("DEP-02: the deterministic zip artifact", () => {
+  it("packs the site sorted and fixed-timestamped", () => {
+    const site = path.join(dir, "site");
+    fs.mkdirSync(path.join(site, "sub"), { recursive: true });
+    fs.writeFileSync(path.join(site, "index.html"), "<html></html>");
+    fs.writeFileSync(path.join(site, "sub", "b.txt"), "world");
+    fs.writeFileSync(path.join(site, "a.txt"), "hello");
+
+    const out = path.join(dir, "one.zip");
+    const entries = writeDeterministicZip(site, out);
+    expect(entries).toBe(3);
+
+    // The bytes are stable: packing the same site twice gives the same file.
+    const again = path.join(dir, "two.zip");
+    writeDeterministicZip(site, again);
+    expect(fs.readFileSync(again).equals(fs.readFileSync(out))).toBe(true);
+    expect(fs.existsSync(path.join(site, "one.zip"))).toBe(false);
+
+    // A valid zip: the signatures of the start, the end, and the directory.
+    const zip = fs.readFileSync(out);
+    expect(zip.subarray(0, 4).toString("latin1")).toBe("PK\x03\x04");
+    expect(zip.subarray(zip.length - 22, zip.length - 18).toString("latin1")).toBe("PK\x05\x06");
+    expect(zip.toString("latin1")).toContain("PK\x01\x02");
+  });
+
+  it("refuses to store a non-ASCII path", () => {
+    const site = path.join(dir, "site");
+    fs.mkdirSync(site, { recursive: true });
+    fs.writeFileSync(path.join(site, "\u00e9clair.html"), "x");
+    expect(() => writeDeterministicZip(site, path.join(dir, "bad.zip"))).toThrow(/ASCII/);
+  });
+
+  it("publishes the site as the zip artifact of the release", async () => {
+    const result = await deployProjectResult(dir, { target: "zip" });
+    expect(result.exitCode).toBe(0);
+    // The artifact defaults to .nova/artifacts/<release>.zip.
+    const zip = path.join(dir, ".nova", "artifacts", `${result.release!.id}.zip`);
+    expect(fs.existsSync(zip)).toBe(true);
+    expect(fs.statSync(zip).size).toBeGreaterThan(0);
+    expect(fs.readFileSync(zip).subarray(0, 4).toString("latin1")).toBe("PK\x03\x04");
+    const ledger = loadDeployLedger(dir);
+    expect(ledger[0].target).toBe("zip");
+  });
+});
+
+describe("DEP-02: the deployment dry run", () => {
+  it("shows the plan without running any command or recording a release", async () => {
+    fs.writeFileSync(path.join(dir, "nova.deploy.toml"), `[environments.staging.target]\nVERCEL_PROJECT = "my-app"\n`, "utf-8");
+
+    const result = await deployProjectResult(dir, { target: "vercel", environment: "staging", production: false, dryRun: true });
+    expect(result.exitCode).toBe(0);
+    expect(result.release).toBeUndefined();
+    expect(result.output).toContain("Dry run: Vercel");
+    expect(result.output).toContain("--target staging");
+    expect(result.output).not.toContain("--prod");
+    // Nothing was exported or recorded.
+    expect(fs.existsSync(path.join(dir, ".nova"))).toBe(false);
+    expect(deployListResult(dir).output).not.toContain("staging");
+  });
+
+  it("reports the plan as JSON when asked", async () => {
+    const result = await deployProjectResult(dir, {
+      target: "s3",
+      dryRun: true,
+      json: true,
+    });
+    expect(result.exitCode).toBe(0);
+    const parsed = JSON.parse(result.output);
+    expect(parsed.dryRun).toBe(true);
+    expect(parsed.target).toBe("s3");
+    expect(parsed.commands[0].command).toBe("aws");
   });
 });
 

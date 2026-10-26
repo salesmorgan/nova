@@ -105,3 +105,30 @@ jobs:
         # The tests use the Chrome that is already installed on the runner
         # (`channel: "chrome"`), so no browser download is needed.
         run: pnpm exec playwright test --config playwright.config.ts
+
+  perf-budget:
+    name: Performance budget
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        # The version is taken from the `packageManager` field of package.json.
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - name: Install
+        run: pnpm install --frozen-lockfile
+
+      - name: Build
+        # The harness measures the packaged desktop runtime and the
+        # save-to-diagnostics latency of the real pipeline.
+        run: pnpm -r run build
+
+      - name: Perf budget
+        # Exits 1 when the sidecar's idle memory/CPU or the save-to-diagnostics
+        # p95 exceeds `docs/PERFORMANCE_BUDGET.md`.
+        run: pnpm bench:perf

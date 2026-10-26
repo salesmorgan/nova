@@ -932,6 +932,7 @@ switch (command) {
     let minify = false;
     let optimizeAssets = false;
     let split = false;
+    let dryRun = false;
     let json = false;
 
     for (let i = 1; i < args.length; i++) {
@@ -958,6 +959,8 @@ switch (command) {
         optimizeAssets = true;
       } else if (arg === "--split") {
         split = true;
+      } else if (arg === "--dry-run") {
+        dryRun = true;
       } else if (arg === "--json") {
         json = true;
       } else {
@@ -973,6 +976,7 @@ switch (command) {
       minify,
       optimizeAssets,
       split,
+      dryRun,
       json,
     })
       .then((result) => {

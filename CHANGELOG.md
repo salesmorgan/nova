@@ -7,7 +7,11 @@ versioned releases yet, so everything lands under Unreleased.
 ## [Unreleased]
 
 ### Added
-- **Out-of-order streaming SSR (F-11 v4).** SSR rules may carry a
+- 
+- **`nova deploy` dry run + deterministic zip target (GAP-DEP-01).** `nova deploy --dry-run` plans the deployment after the target and environment alone: no export, no external tool, nothing recorded. The new `zip` target packs the exported site with a self-contained store-mode zip writer: entries sorted, one fixed DOS timestamp, no compression - so building the same site twice produces byte-identical release artifacts. A project without `nova.deploy.toml` now deploys to a default empty `production` environment.
+- **Cross-origin LQIP in the desktop preview (GAP-MED-01).** The sidecar passes two pure read-and-compute image utilities (`POST /__nova_api/media/lqip`, `/media/image-info`) through to the preview origin; every other `/__nova_api` route stays gated there. The image assistants work in the preview window too.
+- **CI perf-budget gate.** CI grows a `perf-budget` job (Windows) running `pnpm bench:perf` against `docs/PERFORMANCE_BUDGET.md` on every PR and push.
+**Out-of-order streaming SSR (F-11 v4).** SSR rules may carry a
   `stream` render alongside the string `render`; the ProdServer answers those
   routes progressively - the page shell (route registry + client stream shim,
   no inline templates) leaves first, and each route fragment flows as its own

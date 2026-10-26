@@ -120,6 +120,43 @@ describe("PKG-01: the desktop sidecar", () => {
     expect(await studioRes.text()).toContain("__NOVA_CAPABILITY__");
   }, 40000);
 
+  it.skipIf(!sidecarAvailable)("lets the preview reach the image utilities but not the project API (GAP-SEC-04 Phase B)", async () => {
+    projectDir = tmpProject();
+    const { port, preview } = await startSidecar(projectDir);
+
+    // The preview origin can compute the image utilities (they are pure
+    // read-and-compute calls, no Studio state behind them).
+    const lqip = await fetch(`${preview}__nova_api/media/lqip`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ sourcePath: "missing.png" }),
+    });
+    expect([200, 400].includes(lqip.status)).toBe(true);
+    // A missing image is not an auth failure: the utility answered.
+    if (lqip.status === 400) {
+      const body = await lqip.json();
+      expect(body.success).toBe(false);
+    }
+
+    // The recorders are still gated to POSTs.
+    const getReplay = await fetch(`${preview}__nova_api/replay`);
+    expect(getReplay.status).toBe(404);
+
+    // Everything else of the API stays invisible from the preview origin.
+    const status = await fetch(`${preview}__nova_api/status`);
+    expect(status.status).toBe(404);
+
+    // From the DevServer origin the utility is open page-side (it does not
+    // need a capability token once reads are gated), so the same computed
+    // placeholder power the Studio had is available to the preview page.
+    const direct = await fetch(`http://127.0.0.1:${port}/__nova_api/media/image-info`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ sourcePath: "missing.png" }),
+    });
+    expect(direct.status).toBe(400);
+  }, 40000);
+
   it.skipIf(!sidecarAvailable)("relays canvas messages between the Studio and the separate preview", async () => {
     projectDir = tmpProject();
     const { port, preview } = await startSidecar(projectDir);

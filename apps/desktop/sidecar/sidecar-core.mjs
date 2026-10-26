@@ -47,10 +47,15 @@ function startPreviewProxy(targetPort) {
   const server = http.createServer((req, res) => {
     const urlPath = (req.url ?? "/").split("?")[0];
     // The consented recorders (F-67 replay, F-35 analytics) ingest from the
-    // previewed page itself; they are the only API calls the preview needs.
+    // previewed page itself; the image utilities (GAP-MED-01: LQIP + image
+    // info) are pure read-and-compute calls. They are the only API calls the
+    // preview needs.
     const recorder =
       req.method === "POST" &&
-      (urlPath === "/__nova_api/replay" || urlPath === "/__nova_api/analytics");
+      (urlPath === "/__nova_api/replay" ||
+        urlPath === "/__nova_api/analytics" ||
+        urlPath === "/__nova_api/media/lqip" ||
+        urlPath === "/__nova_api/media/image-info");
     if (blocked(urlPath) && !recorder) {
       res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
       res.end("not found");
