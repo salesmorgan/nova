@@ -83,8 +83,8 @@ Signing (fail-closed unless `--unsigned`):
 
 | variable | meaning |
 |---|---|
-| `NOVA_SIGN_CERT_THUMBPRINT` | a certificate in the runner's store |
-| `NOVA_SIGN_PFX` + `NOVA_SIGN_PFX_PASSWORD` | a PFX file, signed through `scripts/sign-windows.mjs` |
+| `NOVA_SIGN_CERT_THUMBPRINT` | signs from the certificate store (`/sha1`, self-hosted runners) |
+| `NOVA_SIGN_PFX` + `NOVA_SIGN_PFX_PASSWORD` | a PFX **file path**, or the PFX's base64 content (`sign-windows.mjs` writes the secret to a temp file for signtool and removes it afterwards) |
 | `NOVA_SIGNTOOL` | `signtool` (default: from the PATH) |
 | `NOVA_SIGN_TIMESTAMP_URL` | the timestamp server |
 | `NOVA_SIGN_DIGEST` | `sha256` (default) |
@@ -111,8 +111,19 @@ compares versions, downloads the artifact, checks its SHA-256, and (with
 prints one `{"type":"update", ...}` line; `NOVA_AUTO_UPDATE=1` applies it.
 
 The CI workflow (`.github/workflows/desktop.yml`) builds an unsigned installer
-on every PR and a signed one on a tag/manual run. Hosting `latest.json` and
-owning the certificate are deployment inputs, not code.
+on every PR and a signed one on a tag/manual run. The repository secrets the
+signed run consumes are `NOVA_SIGN_CERT_THUMBPRINT` **or**
+`NOVA_SIGN_PFX` + `NOVA_SIGN_PFX_PASSWORD` (base64 content or a file path),
+`NOVA_UPDATE_SIGNING_KEY` and `NOVA_UPDATE_BASE_URL`.
+
+For the public `latest.json` hosting the workflow can publish the release
+artifacts and the signed manifest to a `gh-pages` branch for you: set the
+repository **variable** `NOVA_UPDATE_GHPAGES=1` and point
+`NOVA_UPDATE_BASE_URL` at the Pages URL of the `update/` subtree
+(`https://<owner>.github.io/<repo>/update/`). Only that subtree is written;
+the rest of the branch is left alone, and a run that changes nothing does not
+create a commit (`scripts/publish-update-pages.mjs`). Owning the real
+certificate remains the only external input.
 
 ### Trying signing and the update host locally
 

@@ -87,6 +87,12 @@ export interface PluginHostOptions {
   resolveCapability: CapabilityResolver;
   /** The worker factory. The tests inject their own. */
   createWorker?: (script: string) => PluginWorker;
+  /**
+   * Kill a plugin's worker after this many idle milliseconds (no calls, no
+   * pending work) and respawn it on the next call (GAP-RT-01: an idle plugin
+   * must not cost a thread). 0 keeps the worker forever (default).
+   */
+  workerIdleTimeoutMs?: number;
 }
 
 /** The error a denied call raises. */
@@ -162,23 +168,67 @@ interface PendingCall {
  *     host's answer.
  */
 export class NodePluginWorker implements PluginWorker {
-  private worker: Worker;
+  private worker: Worker | null;
   private nextId = 1;
   private pending = new Map<number, PendingCall>();
   private host: {
     call: (operation: string, args: any) => Promise<unknown>;
   };
+  private idleTimeoutMs: number;
+  private reaper: ReturnType<typeof setTimeout> | null = null;
+  private script: string;
+  private messageListener: ((message: any) => void) | null = null;
+  private errorListener: ((error: Error) => void) | null = null;
 
-  constructor(script: string, host: { call: (operation: string, args: any) => Promise<unknown> }) {
+  constructor(
+    script: string,
+    host: { call: (operation: string, args: any) => Promise<unknown> },
+    options: { idleTimeoutMs?: number } = {}
+  ) {
     this.host = host;
-    this.worker = new Worker(script);
-    this.worker.on("message", (message: any) => this.handle(message));
-    this.worker.on("error", (error: Error) => this.failAll(error));
+    this.script = script;
+    this.idleTimeoutMs = options.idleTimeoutMs ?? 0;
+    this.worker = this.start();
+  }
+
+  /** Start (or restart after an idle reap) the plugin's worker. */
+  private start(): Worker {
+    const worker = new Worker(this.script);
+    this.messageListener = (message: any) => this.handle(message);
+    this.errorListener = (error: Error) => this.failAll(error);
+    worker.on("message", this.messageListener);
+    worker.on("error", this.errorListener);
+    this.scheduleReap();
+    return worker;
+  }
+
+  /** Stop the reaper; the plugin was used, so it is not idle. */
+  private markActivity(): void {
+    if (this.reaper !== null) {
+      clearTimeout(this.reaper);
+      this.reaper = null;
+    }
+    this.scheduleReap();
+  }
+
+  private scheduleReap(): void {
+    if (this.idleTimeoutMs <= 0) return;
+    if (this.reaper !== null) clearTimeout(this.reaper);
+    this.reaper = setTimeout(() => {
+      this.reaper = null;
+      const worker = this.worker;
+      if (!worker || this.pending.size > 0) return;
+      // The idle enforcement: the thread goes away, the plugin survives.
+      worker.terminate();
+      this.worker = null;
+    }, this.idleTimeoutMs);
+    this.reaper.unref?.();
   }
 
   private handle(message: any): void {
     if (!message || typeof message !== "object") return;
     if (message.__novaType === "plugin-result") {
+      this.markActivity();
       const pending = this.pending.get(message.id);
       if (!pending) return;
       this.pending.delete(message.id);
@@ -193,19 +243,28 @@ export class NodePluginWorker implements PluginWorker {
       return;
     }
     if (message.__novaType === "plugin-host-call") {
+      const worker = this.worker;
+      if (!worker) {
+        this.failAll(new Error("The plugin's worker was reaped (idle)."));
+        return;
+      }
       this.host
         .call(message.operation, message.args)
         .then((value) => {
-          this.worker.postMessage({ __novaType: "plugin-host-result", id: message.id, ok: true, value });
+          if (this.worker) {
+            this.worker.postMessage({ __novaType: "plugin-host-result", id: message.id, ok: true, value });
+          }
         })
         .catch((error: any) => {
-          this.worker.postMessage({
-            __novaType: "plugin-host-result",
-            id: message.id,
-            ok: false,
-            error: error?.message || String(error),
-            code: error?.code,
-          });
+          if (this.worker) {
+            this.worker.postMessage({
+              __novaType: "plugin-host-result",
+              id: message.id,
+              ok: false,
+              error: error?.message || String(error),
+              code: error?.code,
+            });
+          }
         });
     }
   }
@@ -215,17 +274,30 @@ export class NodePluginWorker implements PluginWorker {
     this.pending.clear();
   }
 
+  /**
+   * Has a plugin operation to run. The worker is respawned transparently when
+   * an idle reap stopped it.
+   */
   call(operation: string, args: unknown): Promise<unknown> {
+    if (!this.worker) this.worker = this.start();
+    this.markActivity();
     const id = this.nextId++;
+    const worker = this.worker;
     return new Promise((resolve, reject) => {
       this.pending.set(id, { resolve, reject });
-      this.worker.postMessage({ __novaType: "plugin-call", id, operation, args });
+      worker.postMessage({ __novaType: "plugin-call", id, operation, args });
     });
   }
 
   async terminate(): Promise<void> {
+    if (this.reaper !== null) {
+      clearTimeout(this.reaper);
+      this.reaper = null;
+    }
     this.failAll(new Error("The plugin was shut down."));
-    await this.worker.terminate();
+    const worker = this.worker;
+    this.worker = null;
+    if (worker) await worker.terminate();
   }
 }
 
@@ -292,7 +364,10 @@ export class PluginHost {
     }
     let worker = this.workers.get(plugin.name);
     if (!worker) {
-      const create = this.options.createWorker ?? ((script: string) => new NodePluginWorker(script, { call: (o, a) => this.callHost(plugin, o, a) }));
+      const create =
+        this.options.createWorker ??
+        ((script: string) =>
+          new NodePluginWorker(script, { call: (o, a) => this.callHost(plugin, o, a) }, { idleTimeoutMs: this.options.workerIdleTimeoutMs }));
       worker = create(plugin.entry);
       this.workers.set(plugin.name, worker);
     }

@@ -18039,10 +18039,12 @@ export class DevServer {
     if (projectDir && fs.existsSync(path.join(projectDir, "nova.project.json"))) {
       this.projectDir = projectDir;
     // The plugin host: every privileged call a plugin makes is checked
-    // against the capabilities the project approved.
+    // against the capabilities the project approved. An idle plugin's worker
+    // is reaped after a minute (GAP-RT-01): a thread must not be a leak.
     this.pluginHost = new PluginHost({
       projectDir,
       resolveCapability: options.resolveCapability ?? (() => false),
+      workerIdleTimeoutMs: PERFORMANCE_LIMITS.pluginWorkerIdleTimeoutMs,
     });
 
       // Reconcile any writes interrupted by a previous crash before reading anything.

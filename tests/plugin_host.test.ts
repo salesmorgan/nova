@@ -1,6 +1,7 @@
-import { describe, it, expect, afterEach } from "vitest";
+import { describe, it, expect, afterEach, vi } from "vitest";
 import * as path from "node:path";
-import { DevServer, PluginHost, capabilityForOperation, PluginPermissionError } from "@nova/web-engine";
+import { DevServer, PluginHost, NodePluginWorker, capabilityForOperation, PluginPermissionError } from "@nova/web-engine";
+import { PERFORMANCE_LIMITS } from "@nova/core";
 import { loadPermissions, isGranted } from "@nova/cli";
 
 const FIXTURE = path.join(process.cwd(), "tests", "fixtures", "plugin-project");
@@ -13,13 +14,15 @@ afterEach(async () => {
   if (server) await server.stop();
   host = undefined;
   server = undefined;
+  vi.useRealTimers();
 });
 
-function makeHost(granted: boolean): PluginHost {
+function makeHost(granted: boolean, idleTimeoutMs?: number): PluginHost {
   return new PluginHost({
     projectDir: FIXTURE,
     resolveCapability: (packageName, capability) =>
       granted && packageName === "@nova/test-plugin" && capability === "fs:src/index.nv",
+    ...(idleTimeoutMs !== undefined ? { workerIdleTimeoutMs: idleTimeoutMs } : {}),
   });
 }
 
@@ -54,6 +57,35 @@ describe("the plugin host: the capability check", () => {
     const plugin = host.discover(["@nova/test-plugin"])[0];
     const value = await host.call(plugin, "readTheSource", {});
     expect(String(value)).toContain("The plugin project");
+  });
+
+  it("reaps an idle worker and respawns it transparently (GAP-RT-01)", async () => {
+    host = makeHost(true, 30);
+    const plugin = host.discover(["@nova/test-plugin"])[0];
+    expect(await host.call(plugin, "readTheSource", {})).toBeTruthy();
+
+    // The worker goes away once it has idled past the timeout.
+    await new Promise((resolve) => setTimeout(resolve, 80));
+    await expect(host.call(plugin, "readTheSource", {})).resolves.toContain("The plugin project");
+    await host.close();
+  });
+
+  it("keeps the plugin budget constant in the single place", async () => {
+    expect(PERFORMANCE_LIMITS.pluginWorkerIdleTimeoutMs).toBeGreaterThan(0);
+    host = makeHost(true, PERFORMANCE_LIMITS.pluginWorkerIdleTimeoutMs);
+    const plugin = host.discover(["@nova/test-plugin"])[0];
+    // Nothing was reaped yet: the budget is minutes, not milliseconds.
+    expect(await host.call(plugin, "readTheSource", {})).toBeTruthy();
+  });
+
+  it("serves calls across multiple reap cycles", async () => {
+    host = makeHost(true, 30);
+    const plugin = host.discover(["@nova/test-plugin"])[0];
+    for (let round = 0; round < 3; round++) {
+      expect(await host.call(plugin, "readTheSource", {})).toContain("The plugin project");
+      // Idle long enough for the reaper to stop the worker between rounds.
+      await new Promise((resolve) => setTimeout(resolve, 80));
+    }
   });
 
   it("refuses a call the project has not approved", async () => {

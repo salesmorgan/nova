@@ -7,6 +7,9 @@ versioned releases yet, so everything lands under Unreleased.
 ## [Unreleased]
 
 ### Added
+- **Idle plugin workers are reaped (GAP-RT-01).** `NodePluginWorker` now respawns lazily: a plugin worker with no pending calls is terminated after `PERFORMANCE_LIMITS.pluginWorkerIdleTimeoutMs` (60 s) and restarted on the next call, so sleeping plugins no longer hold worker threads. Off by default for injected hosts; the DevServer enables it.
+- **Optional public `latest.json` hosting on GitHub Pages (A1).** `apps/desktop/scripts/publish-update-pages.mjs` publishes the release artifacts and the signed manifest into the `update/` subtree of a git branch (typically `gh-pages`), preserving the rest of the branch and skipping no-op runs; the release workflow calls it behind the `NOVA_UPDATE_GHPAGES` repository variable. `sign-windows.mjs` also signs from the certificate store (`NOVA_SIGN_CERT_THUMBPRINT`) and accepts the PFX as base64 content.
+- **Roadmap bookkeeping:** GAP-EXT-01 (page contributions), GAP-RT-01, and the D3/P2 rows are recorded DONE now that the work shipped; the full gate is 1449 unit tests + 28 browser e2e.
 - 
 - **`nova deploy` dry run + deterministic zip target (GAP-DEP-01).** `nova deploy --dry-run` plans the deployment after the target and environment alone: no export, no external tool, nothing recorded. The new `zip` target packs the exported site with a self-contained store-mode zip writer: entries sorted, one fixed DOS timestamp, no compression - so building the same site twice produces byte-identical release artifacts. A project without `nova.deploy.toml` now deploys to a default empty `production` environment.
 - **Cross-origin LQIP in the desktop preview (GAP-MED-01).** The sidecar passes two pure read-and-compute image utilities (`POST /__nova_api/media/lqip`, `/media/image-info`) through to the preview origin; every other `/__nova_api` route stays gated there. The image assistants work in the preview window too.

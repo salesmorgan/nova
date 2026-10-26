@@ -26,6 +26,8 @@ export const PERFORMANCE_LIMITS = Object.freeze({
   devServerRssBudgetMb: 100,
   harnessRssCeilingMb: 250,
   studioMeterWarnMb: 80,
+  /** An idle plugin worker is reaped after this long (GAP-RT-01). */
+  pluginWorkerIdleTimeoutMs: 60_000,
 });
 
 const MIB = 1024 * 1024;

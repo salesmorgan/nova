@@ -71,6 +71,11 @@ jobs:
     name: Build (signed) + latest.json
     if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')
     runs-on: windows-latest
+    permissions:
+      # The job is manually dispatched or a tag push, and its optional Pages
+      # step commits into the gh-pages branch - so the release job gets write
+      # to the repository's contents while the default CI stays read-only.
+      contents: write
     env:
       NOVA_SIGN_CERT_THUMBPRINT: ${{ secrets.NOVA_SIGN_CERT_THUMBPRINT }}
       NOVA_SIGN_PFX: ${{ secrets.NOVA_SIGN_PFX }}
@@ -78,6 +83,10 @@ jobs:
       NOVA_UPDATE_SIGNING_KEY: ${{ secrets.NOVA_UPDATE_SIGNING_KEY }}
       NOVA_UPDATE_BASE_URL: ${{ secrets.NOVA_UPDATE_BASE_URL }}
       NOVA_UPDATE_NOTES: ${{ github.event.inputs.notes }}
+      # The optional public hosting: set the repository variable
+      # NOVA_UPDATE_GHPAGES=1 and NOVA_UPDATE_BASE_URL to the GitHub Pages URL
+      # of `update/` (https://<owner>.github.io/<repo>/update/).
+      NOVA_UPDATE_GHPAGES: ${{ vars.NOVA_UPDATE_GHPAGES }}
     steps:
       - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v4
@@ -96,6 +105,11 @@ jobs:
       - name: Build the signed installer and the update manifest
         working-directory: apps/desktop
         run: node scripts/build-installer.mjs
+      - name: Publish the update manifest and the artifacts to the Pages branch
+        # Optional public hosting (A1): the branch itself is the latest.json
+        # directory; only the update/ subtree is touched.
+        if: env.NOVA_UPDATE_GHPAGES == '1'
+        run: node apps/desktop/scripts/publish-update-pages.mjs --artifacts apps/desktop/target/release/bundle --manifest apps/desktop/target/release/bundle/latest.json
       - uses: actions/upload-artifact@v4
         with:
           name: nova-installer-signed
