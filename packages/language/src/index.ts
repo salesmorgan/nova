@@ -109,6 +109,10 @@ export const NOVA_ELEMENT_CATALOG: Record<string, NovaElementSpec> = {
   camera: { html: "div", void: false },
   light: { html: "div", void: false },
   object: { html: "div", void: false },
+  // F-55 v3: a `timeline` child of a scene3d carries `track` children. Both
+  // render as plain divs; the scene graph compiles them away like camera/light.
+  timeline: { html: "div", void: false },
+  track: { html: "div", void: false },
   // F-84 CSS pipeline: `stylesheet(src: "src/styles/theme.css")` links a CSS
   // entry. The build bundles the sheet (imports resolved + minified) and the
   // link href is rewritten to the bundled asset path.

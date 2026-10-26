@@ -50,6 +50,7 @@ import { contractCheckResult, contractGenerateResult } from "./contract.js";
 import { formatProjectFiles, formatResultOutput } from "./fmt.js";
 import { lintProjectFiles } from "./lint.js";
 import { loadDeployConfig, applyEnvironmentConfig } from "./deploy.js";
+import { updateCommandResult, renderUpdateCheck } from "./update.js";
 import {
   StaticPreviewServer,
   slugifyBranch,
@@ -103,6 +104,10 @@ Commands:
   serve             Serve a finished static export (nova serve [port] [--outdir dist]
                     [--revalidate <sec>, or '/pattern=<sec>' per route, F-10 v2; --ssr '/pattern' computes those routes per request (F-11 v3)]
                     [--split] [--minify] [--optimize-assets] [--incremental])
+  update            Check the signed update manifest, and with --apply download
+                    and launch this platform's installer (F-76)
+                    (--manifest <url>, --public-key <file|pem>, --current-version <v>,
+                     --platform <os-arch>, --apply, --json, --allow-unsigned)
   dev               Start lightweight local preview server [--env <name>] [--replay]:
                   --replay records consent-gated session replays into the preview's
                   observability API (GET /__nova_api/replay)
@@ -1173,6 +1178,60 @@ switch (command) {
       .catch((err: unknown) => {
         process.stderr.write(`Error: ${err instanceof Error ? err.message : String(err)}\n`);
         process.exit(3);
+      });
+    break;
+  }
+  case "update": {
+    // F-76: the signed update channel. The signature is verified before a
+    // download starts; `--apply` launches the installer detached.
+    const readKey = (value: string): string =>
+      fs.existsSync(value) ? fs.readFileSync(value, "utf-8") : value;
+    const options: Parameters<typeof updateCommandResult>[0] = {
+      manifestUrl: process.env.NOVA_UPDATE_MANIFEST,
+      publicKey: process.env.NOVA_UPDATE_PUBLIC_KEY ? readKey(process.env.NOVA_UPDATE_PUBLIC_KEY) : undefined,
+      currentVersion: NOVA_VERSION,
+      allowUnsigned: process.env.NOVA_UPDATE_ALLOW_UNSIGNED === "1",
+    };
+    let json = false;
+    for (let i = 1; i < args.length; i++) {
+      const arg = args[i];
+      if (arg === "--manifest" || arg === "--public-key" || arg === "--current-version" || arg === "--platform") {
+        const value = args[++i];
+        if (value === undefined) {
+          process.stderr.write(`Error: '${arg}' needs a value.\n`);
+          process.exit(2);
+        }
+        if (arg === "--manifest") options.manifestUrl = value;
+        else if (arg === "--public-key") options.publicKey = readKey(value);
+        else if (arg === "--current-version") options.currentVersion = value;
+        else options.platform = value;
+      } else if (arg === "--apply") {
+        options.apply = true;
+      } else if (arg === "--json") {
+        json = true;
+      } else if (arg === "--allow-unsigned") {
+        options.allowUnsigned = true;
+      } else {
+        process.stderr.write(`Error: Unknown option '${arg}' for 'nova update'.\n`);
+        process.exit(2);
+      }
+    }
+    updateCommandResult(options)
+      .then((result) => {
+        if (json) {
+          process.stdout.write(
+            `${JSON.stringify({ check: result.check, installer: result.installer, installed: result.installed }, null, 2)}\n`
+          );
+        } else {
+          process.stdout.write(
+            `${renderUpdateCheck(result.check, { applied: result.installed !== undefined, installer: result.installer })}\n`
+          );
+        }
+        process.exit(result.exitCode);
+      })
+      .catch((err: unknown) => {
+        process.stderr.write(`Error: ${err instanceof Error ? err.message : String(err)}\n`);
+        process.exit(2);
       });
     break;
   }

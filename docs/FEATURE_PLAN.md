@@ -57,7 +57,7 @@ not direction**.
 
 ## 2. Partial — started, not finished
 
-### 2.1 Desktop shell — `GAP-PKG-01` — **Phase 1 done (the shell, the sidecar, the origin tightening)**
+### 2.1 Desktop shell - `GAP-PKG-01` - **DONE (both phases)**
 - **Build:** Wrap the existing DevServer + Studio in **Tauri** (Rust, uses the OS **WebView2** — honours the "no second browser" rule). Run the Node DevServer as a managed **sidecar**; the Rust shell owns lifecycle, native file dialogs, auto-update (`tauri-updater`), and code-signing (MSI/MSIX on Windows).
 - **Use:** install one `.msi`, launch "Nova"; the Studio window opens and the dev server starts automatically — no terminal, no browser.
 - **Plugs in:** Tauri / WebView2, the current `/__nova_api/*` REST API, OS file watchers (`ReadDirectoryChangesW`), signing certificates.
@@ -71,15 +71,22 @@ not direction**.
   origin is `tauri://localhost` - can no longer use Nova's API. The desktop
   app is deliberately **not** a pnpm workspace member: its Tauri CLI would
   otherwise be installed by every `pnpm install` (in CI too).
-- **Phase 2 (the rest):** the installer is not self-contained yet (the
-  sidecar is `node` plus the workspace's `node_modules`; bundling Node
-  dominates the installer's size), code signing needs a certificate the
-  project owns, and auto-update needs a server for the manifests. The
-  **preview in its own webview** is also still open: it would give the
-  preview its own JavaScript realm - and with it a capability token that a
-  compromised renderer cannot read - but the visual editor reads the
-  preview's DOM, and that only works in the same realm, so it needs the DOM
-  bridge first.
+- **Phase 2 (done):** `scripts/package-runtime.mjs` assembles a self-contained
+  runtime - the Node binary, one esbuild bundle of the sidecar (with the media
+  worker code) and the esbuild/sharp native payloads - into
+  `apps/desktop/runtime/`, which `tauri.conf.json` ships as a resource; the
+  shell prefers it over the development `node`. `scripts/build-installer.mjs`
+  builds the MSI/NSIS installers and **fails closed** unless a certificate is
+  configured (`NOVA_SIGN_CERT_THUMBPRINT`, or `NOVA_SIGN_PFX` through a wrapper
+  that keeps the password out of the generated config); it verifies the
+  signature and, when `NOVA_UPDATE_SIGNING_KEY` is present, emits a signed
+  `latest.json`. `nova update` (and the sidecar's background check) verifies
+  that manifest's Ed25519 signature before downloading anything, checks the
+  artifact's SHA-256, and launches the installer. The shell also opens a
+  separate `preview` WebviewWindow (its own origin/realm, the F-31 origin
+  gate); the Studio's visual editor still reads the preview DOM through its
+  embedded frame, so the DOM bridge remains the one open piece. Hosting
+  `latest.json` and owning the certificate are deployment inputs, not code.
 
 ### 2.2 LSP adapter — `GAP-LSP-01` (**DONE**, shipped as `GAP-DIAG-03` in earlier mapping)
 - **Built:** `nova lsp [--stdio]` speaks LSP 3.17 over stdio with **no external deps** (hand-rolled JSON-RPC framing, not `vscode-languageserver`); reuses `@nova/language` (parse/diagnostics) and `@nova/diagnostics` (codes/quick-fix → LSP `WorkspaceEdit`); `editors/vscode/` is now a real Node extension (`src/protocol.ts` client + `src/extension.ts` wiring: diagnostics, quick fixes, hover, completion, go-to-definition) packaged in `nova-tools-1.0.0.vsix`. Verified by unit + real-stdio tests; the in-host extension run is compile-verified only.

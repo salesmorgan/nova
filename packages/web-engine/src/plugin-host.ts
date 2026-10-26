@@ -1,8 +1,11 @@
+import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { Worker } from "node:worker_threads";
 import { DiagnosticCodes } from "@nova/diagnostics";
 import type { Diagnostic } from "@nova/diagnostics";
+import { validateComponentSpec } from "@nova/project-model";
+import type { ComponentSpec } from "@nova/project-model";
 
 /**
  * The sandboxed plugin host (EXT-01, Phase 2b).
@@ -36,6 +39,14 @@ export interface PluginManifest {
   };
   /** The plugin API version the plugin was written against. */
   apiVersion?: number;
+  /**
+   * Declarative contributions, applied at build time. They are inert data
+   * (no worker is started), so they work in sync builds, exports and SSR.
+   */
+  contributes?: {
+    /** Components the plugin adds to every page of the project. */
+    components?: ComponentSpec[];
+  };
 }
 
 /** The plugin API version this host speaks. */
@@ -350,4 +361,193 @@ export class PluginHost {
     }
     this.workers.clear();
   }
+}
+
+/**
+ * A component a plugin contributes to the project (EXT-01 page contributions).
+ * The spec is inert data; the pipeline registers it into the project graph
+ * before validation, so pages can use it exactly like a `.nv` component.
+ */
+export interface PluginComponentContribution {
+  /** The package that declared the component. */
+  packageName: string;
+  /** The validated spec (JSON, never code). */
+  spec: ComponentSpec;
+}
+
+export interface DiscoveredPluginComponents {
+  components: PluginComponentContribution[];
+  diagnostics: Diagnostic[];
+  /**
+   * Content hash of every discovered `nova.plugin.json` (sorted). The export
+   * and route-fragment caches include it, so editing a plugin manifest is a
+   * cache miss instead of a stale page.
+   */
+  fingerprint: string;
+}
+
+function pluginManifestDiagnostic(
+  packageName: string,
+  code: string,
+  title: string,
+  message: string,
+  projectRevision: number
+): Diagnostic {
+  return {
+    id: `diag-ext-plugin-${packageName}-${code}`,
+    code,
+    severity: "warning",
+    impact: "degraded",
+    recovery: "continue",
+    origin: "nova-web-engine",
+    title,
+    message,
+    fingerprint: `fp:${code}:${packageName}`,
+    projectRevision,
+    primary: { uri: `node_modules/${packageName}/nova.plugin.json`, start: 0, end: 0 },
+  };
+}
+
+/**
+ * Discovers the declarative component contributions of the project's plugin
+ * packages. A package without `nova.plugin.json` is not a plugin and is
+ * skipped; a malformed manifest or an incompatible API version is reported
+ * (`PROJ_INVALID_CONFIG` / `EXT_INCOMPATIBLE_API`) and contributes nothing.
+ * Invalid specs are reported by `validateComponentSpec` and skipped, so one
+ * broken component cannot fail the whole build.
+ */
+export function discoverPluginComponents(
+  projectDir: string,
+  packageNames: string[],
+  projectRevision = 1
+): DiscoveredPluginComponents {
+  const components: PluginComponentContribution[] = [];
+  const diagnostics: Diagnostic[] = [];
+  const seen = new Set<string>();
+  const fingerprint = crypto.createHash("sha256");
+  const nodeModules = path.resolve(projectDir, "node_modules");
+
+  for (const name of [...packageNames].sort()) {
+    const packageDir = path.resolve(nodeModules, ...name.split("/"));
+    // A package name must not escape node_modules.
+    if (!packageDir.startsWith(nodeModules + path.sep)) continue;
+    const manifestPath = path.join(packageDir, "nova.plugin.json");
+    if (!fs.existsSync(manifestPath)) continue;
+
+    let raw: string;
+    try {
+      raw = fs.readFileSync(manifestPath, "utf-8");
+    } catch {
+      continue;
+    }
+    fingerprint.update(`${name}:${crypto.createHash("sha256").update(raw).digest("hex")}\n`);
+
+    let manifest: PluginManifest;
+    try {
+      manifest = JSON.parse(raw);
+    } catch {
+      diagnostics.push(
+        pluginManifestDiagnostic(
+          name,
+          DiagnosticCodes.PROJ_INVALID_CONFIG,
+          "Plugin manifest is not valid JSON",
+          `The plugin '${name}' ships a 'nova.plugin.json' that cannot be parsed, so its contributions are ignored.`,
+          projectRevision
+        )
+      );
+      continue;
+    }
+    if (!manifest || typeof manifest !== "object" || Array.isArray(manifest)) {
+      diagnostics.push(
+        pluginManifestDiagnostic(
+          name,
+          DiagnosticCodes.PROJ_INVALID_CONFIG,
+          "Plugin manifest is not an object",
+          `The plugin '${name}' ships a 'nova.plugin.json' whose root is not an object, so its contributions are ignored.`,
+          projectRevision
+        )
+      );
+      continue;
+    }
+
+    const apiVersion = manifest.apiVersion;
+    if (apiVersion !== undefined && apiVersion !== PLUGIN_API_VERSION) {
+      diagnostics.push(
+        pluginManifestDiagnostic(
+          name,
+          DiagnosticCodes.EXT_INCOMPATIBLE_API,
+          "Plugin API version is not supported",
+          `The plugin '${name}' targets plugin API ${String(apiVersion)}; this host speaks ${PLUGIN_API_VERSION}, so its contributions are ignored.`,
+          projectRevision
+        )
+      );
+      continue;
+    }
+
+    const contributes = manifest.contributes;
+    if (contributes === undefined) continue;
+    if (!contributes || typeof contributes !== "object" || Array.isArray(contributes)) {
+      diagnostics.push(
+        pluginManifestDiagnostic(
+          name,
+          DiagnosticCodes.PROJ_INVALID_CONFIG,
+          "Plugin contributions are malformed",
+          `The plugin '${name}' declares 'contributes' that is not an object, so its contributions are ignored.`,
+          projectRevision
+        )
+      );
+      continue;
+    }
+    const specs = contributes.components;
+    if (specs === undefined) continue;
+    if (!Array.isArray(specs)) {
+      diagnostics.push(
+        pluginManifestDiagnostic(
+          name,
+          DiagnosticCodes.PROJ_INVALID_CONFIG,
+          "Plugin components are malformed",
+          `The plugin '${name}' declares 'contributes.components' that is not an array, so its contributions are ignored.`,
+          projectRevision
+        )
+      );
+      continue;
+    }
+
+    for (const spec of specs) {
+      const validation = validateComponentSpec(spec);
+      // A plugin is an extension: a broken contribution is reported but must
+      // not fail the project build, so spec errors are advisory here.
+      diagnostics.push(
+        ...validation.map((d) => ({
+          ...d,
+          severity: d.severity === "error" ? "warning" : d.severity,
+          impact: d.severity === "error" ? "degraded" : d.impact,
+          recovery: d.severity === "error" ? "continue" : d.recovery,
+          projectRevision,
+        }))
+      );
+      if (validation.some((d) => d.severity === "error")) continue;
+      const component = spec as ComponentSpec;
+      if (seen.has(component.name)) {
+        diagnostics.push({
+          id: `diag-ext-plugin-duplicate-${name}-${component.name}`,
+          code: DiagnosticCodes.EXT_RESOLUTION_FAILED,
+          severity: "warning",
+          impact: "degraded",
+          recovery: "continue",
+          origin: "nova-web-engine",
+          title: "Plugin component name is already taken",
+          message: `The plugin '${name}' contributes '${component.name}', which another contribution already declared. Rename one of them.`,
+          fingerprint: `fp:${DiagnosticCodes.EXT_RESOLUTION_FAILED}:${name}:${component.name}`,
+          projectRevision,
+          primary: { uri: `node_modules/${name}/nova.plugin.json`, start: 0, end: 0 },
+        });
+        continue;
+      }
+      seen.add(component.name);
+      components.push({ packageName: name, spec: component });
+    }
+  }
+
+  return { components, diagnostics, fingerprint: fingerprint.digest("hex") };
 }

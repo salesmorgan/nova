@@ -86,9 +86,11 @@ describe("hot reload (in-place patch)", () => {
     // The SSE handler must trigger the in-place patch, not a reload.
     expect(html).toMatch(/event\.data === 'reload'\)\s*hotPatch\(\)/);
 
-    // A full reload must remain only as the error fallback (exactly one occurrence).
+    // Full reload remains an error fallback (the SSE hot patch failing) and
+    // the Studio-requested reload via the bridge: exactly two intentional
+    // occurrences, never a blanket reload in the SSE data path.
     const reloadCount = (html.match(/window\.location\.reload\(\)/g) || []).length;
-    expect(reloadCount).toBe(1);
+    expect(reloadCount).toBe(2);
   });
 
   it("emits syntactically valid client scripts", async () => {

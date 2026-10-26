@@ -54,3 +54,12 @@ editors/vscode/*.vsix
 
 # Raw scraped research notes (kept locally, not source)
 research docs/security.txt
+
+# The assembled desktop runtime (built by apps/desktop/scripts/package-runtime.mjs)
+apps/desktop/runtime/**
+!apps/desktop/runtime/.gitkeep
+apps/desktop/runtime-test/
+
+
+# Local signing material (never committed)
+apps/desktop/.secrets/

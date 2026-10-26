@@ -433,3 +433,100 @@ describe("F-55 v1: the declarative scene graph", () => {
     expect(out).toContain('data-nova-widget-src="assets/bundles/nova-scene-viewer-abc.js"');
   });
 });
+
+describe("F-55 v3: scene timelines", () => {
+  it("the graph carries timelines with parsed keys and defaults", () => {
+    const src = `component App {
+      render {
+        scene3d {
+          camera(pos: "0 2 5")
+          object(shape: "box", id: "hero", pos: "0 0 0")
+          timeline(name: "entrance", duration: "2.5", easing: "easeInOut", autostart: "true", loop: "pingpong") {
+            track(object: "hero", channel: "pos", keys: "0=0,4,0; 1=0,0,0")
+            track(object: "hero", channel: "scale", keys: "0=0.4; 1=1")
+            track(object: "hero", channel: "rot", keys: "0=0; 2=360")
+          }
+        }
+      }
+    }`;
+    const graph = sceneGraphFromNode(parse(src).root! as any);
+    expect(graph.timelines).toBeDefined();
+    const tl = graph.timelines![0];
+    expect(tl.name).toBe("entrance");
+    expect(tl.duration).toBe(2.5);
+    expect(tl.easing).toBe("easeInOut");
+    expect(tl.loop).toBe("pingpong");
+    expect(tl.autostart).toBe(true);
+    expect(tl.tracks).toHaveLength(3);
+    // pos is a literal vector; scale unfolds the single value; rot converts
+    // degrees to radians and the single value becomes a yaw.
+    expect(tl.tracks[0]).toMatchObject({ object: "hero", channel: "pos", mode: "point" });
+    expect(tl.tracks[0].keys[0]).toEqual({ t: 0, v: [0, 4, 0] });
+    expect(tl.tracks[0].keys[1]).toEqual({ t: 1, v: [0, 0, 0] });
+    expect(tl.tracks[1].keys[0].v).toEqual([0.4, 0.4, 0.4]);
+    expect(tl.tracks[2].keys[1].v).toEqual([0, Math.PI * 2, 0]);
+    // Keys are sorted by time and groups without a valid vector are dropped.
+    const messy = sceneGraphFromNode(
+      parse(`component Bad {
+        render {
+          scene3d {
+            object(shape: "box", id: "x")
+            timeline { track(object: "x", channel: "pos", keys: "1=0,0,0; 0=1,1,1; junk; 0.5=bad") }
+          }
+        }
+      }`).root! as any
+    );
+    expect(messy.timelines![0].tracks[0].keys.map((k) => k.t)).toEqual([0, 1]);
+  });
+
+  it("an unknown track easing falls back and duration clamps", () => {
+    const src = `component App {
+      render {
+        scene3d {
+          object(shape: "box", id: "x")
+          timeline(duration: "99999", easing: "snappy") { track(object: "x", channel: "scale", keys: "0=0.1; 1=1") }
+        }
+      }
+    }`;
+    const graph = sceneGraphFromNode(parse(src).root! as any);
+    const tl = graph.timelines![0];
+    expect(tl.duration).toBe(3600);
+    expect(tl.easing).toBe("linear");
+    expect(tl.loop).toBe("restart");
+  });
+
+  it("the exported page carries the timelines in the graph props and the viewer supports playback", async () => {
+    const dir = tmpProject(
+      baseManifest(),
+      `component App { render { view { scene3d {
+        camera(pos: "0 2 5")
+        object(shape: "box", id: "hero", onclick: "playTimeline('hero-entrance')")
+        timeline(name: "hero-entrance", duration: "2", autostart: "true") { track(object: "hero", channel: "pos", keys: "0=0,3,0; 1=0,0,0") }
+      } } } }`
+    );
+    installStubThree(dir);
+    const upstream = await import("@nova/web-engine");
+    const exportResult = await upstream.ProjectPipeline.exportAsync(dir, "dist", {});
+    expect(exportResult.success).toBe(true);
+    const html = fs.readFileSync(path.join(dir, "dist", "index.html"), "utf-8");
+    const unescaped = html
+      .replace(/\\u003c/g, "<")
+      .replace(/\\u003e/g, ">")
+      .replace(/\\u0026/g, "&")
+      .replace(/&quot;/g, '"');
+    // The compiled graph props carry the timeline and its keys.
+    expect(unescaped).toContain('"timelines"');
+    expect(unescaped).toContain('"hero-entrance"');
+    expect(unescaped).toContain('"autostart":true');
+    // The viewer listens for the playback events and holds the base pose.
+    const bundleDir = path.join(dir, "dist", "assets", "bundles");
+    const bundleFile = fs.readdirSync(bundleDir).find((f) => f.startsWith("nova-scene-viewer-"))!;
+    const bundle = fs.readFileSync(path.join(bundleDir, bundleFile), "utf-8");
+    expect(bundle).toContain("nova:scene-timeline");
+    expect(bundle).toContain("scene-timeline-end");
+    // The click action routes to the playback dispatcher arm in the page.
+    expect(unescaped).toContain("playTimeline('hero-entrance')");
+    expect(unescaped).toContain("playTimeline|pauseTimeline|stopTimeline");
+    expect(unescaped).toContain("nova:scene-timeline");
+  });
+});

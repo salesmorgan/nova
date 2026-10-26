@@ -7,7 +7,8 @@ Rust (Tauri) window around it:
 ┌──────────────────────────┐
 │  nova-desktop (Rust)     │
 │  ├── sidecar: node       │  ← the DevServer (the filesystem lives here)
-│  └── webview: the Studio │  ← http://127.0.0.1:<port>/__nova_studio
+│  ├── webview: the Studio │  ← http://127.0.0.1:<port>/__nova_studio
+│  └── webview: the preview│  ← its own realm (origin-gated API)
 └──────────────────────────┘
 ```
 
@@ -23,9 +24,15 @@ Rust (Tauri) window around it:
 
 | path | what it is |
 |---|---|
-| `src/main.rs` | the shell: starts the sidecar, opens the Studio, stops the sidecar on exit |
-| `sidecar/nova-sidecar.mjs` | the sidecar: starts the DevServer and reports the port |
-| `tauri.conf.json` | the Tauri configuration (the window, the CSP, the bundle) |
+| `src/main.rs` | the shell: resolves the runtime, starts the sidecar, opens the Studio and the preview, stops the sidecar on exit |
+| `sidecar/sidecar-core.mjs` | the sidecar logic: starts the DevServer, reports the port, runs the background update check |
+| `sidecar/nova-sidecar.mjs` | the development entry point (loads the built workspace packages) |
+| `scripts/package-runtime.mjs` | assembles `runtime/`: the bundled Node, one sidecar bundle, the esbuild/sharp payloads, the media worker |
+| `scripts/build-installer.mjs` | builds the MSI/NSIS installers, verifies the signature, emits a signed `latest.json` |
+| `scripts/sign-windows.mjs` | the `signtool` wrapper; the PFX password stays in the environment |
+| `scripts/sign-update-manifest.mjs` | re-signs a `latest.json` with the release key |
+| `scripts/lib/signing.mjs` | the signing/update-manifest rules (used by the scripts and the tests) |
+| `tauri.conf.json` | the Tauri configuration (windows, CSP, bundle resources) |
 | `icons/icon.ico` | the application icon |
 
 ## Running it
@@ -50,15 +57,98 @@ Environment variables:
 | variable | meaning |
 |---|---|
 | `NOVA_PROJECT` | the project to open (default: the current directory) |
-| `NOVA_NODE` | the node executable (default: `node` from the PATH) |
+| `NOVA_NODE` | the node executable for development (default: `node` from the PATH) |
+| `NOVA_SIDECAR` | the sidecar script for development (default: `sidecar/nova-sidecar.mjs`) |
+| `NOVA_PREVIEW_WINDOW` | `0` disables the separate preview window |
+| `NOVA_AUTO_UPDATE` | `1` downloads and runs the installer when an update is found |
+| `NOVA_UPDATE_MANIFEST` | the manifest URL; the check is disabled when unset |
+| `NOVA_UPDATE_PUBLIC_KEY` | the Ed25519 public key that signs the manifest |
+| `NOVA_UPDATE_ALLOW_UNSIGNED` | `1` skips signature verification (development only) |
 
 ## Building the installer
 
 ```bash
-pnpm shell:build
+pnpm runtime:build                  # assemble runtime/ (bundled Node + sidecar)
+pnpm installer:build:unsigned       # a local, unsigned build
+pnpm installer:build                # a distribution build (requires a certificate)
 ```
 
-This needs the **Rust MSVC toolchain** and the **WebView2 SDK** (the
+The installer is **self-contained**: `runtime/node/node.exe` is the Node the
+sidecar runs on, `runtime/app/nova-sidecar.cjs` is one esbuild bundle of the
+sidecar, and `runtime/app/node_modules` holds the native payloads the bundle
+needs (esbuild, optionally sharp). `tauri.conf.json` ships `runtime/**/*` as a
+bundle resource, and `main.rs` prefers it over the development `node`.
+
+Signing (fail-closed unless `--unsigned`):
+
+| variable | meaning |
+|---|---|
+| `NOVA_SIGN_CERT_THUMBPRINT` | a certificate in the runner's store |
+| `NOVA_SIGN_PFX` + `NOVA_SIGN_PFX_PASSWORD` | a PFX file, signed through `scripts/sign-windows.mjs` |
+| `NOVA_SIGNTOOL` | `signtool` (default: from the PATH) |
+| `NOVA_SIGN_TIMESTAMP_URL` | the timestamp server |
+| `NOVA_SIGN_DIGEST` | `sha256` (default) |
+
+The build verifies each installer with `signtool verify /pa`. With
+`NOVA_UPDATE_SIGNING_KEY` and `NOVA_UPDATE_BASE_URL` set it also writes a
+signed `target/release/bundle/latest.json`:
+
+```json
+{
+  "version": "0.2.0",
+  "notes": "...",
+  "pub_date": "2026-10-25T00:00:00.000Z",
+  "platforms": {
+    "windows-x86_64": { "url": "https://.../Nova_0.2.0_x64.msi", "sha256": "...", "size": 1 }
+  },
+  "signature": "base64(ed25519(canonical payload))"
+}
+```
+
+`nova update --manifest <url> --public-key <pem>` verifies that signature,
+compares versions, downloads the artifact, checks its SHA-256, and (with
+`--apply`) runs it. The sidecar runs the same check in the background and
+prints one `{"type":"update", ...}` line; `NOVA_AUTO_UPDATE=1` applies it.
+
+The CI workflow (`.github/workflows/desktop.yml`) builds an unsigned installer
+on every PR and a signed one on a tag/manual run. Hosting `latest.json` and
+owning the certificate are deployment inputs, not code.
+
+### Trying signing and the update host locally
+
+A real distribution certificate and a public host are external inputs, but the
+whole pipeline can be exercised locally:
+
+```powershell
+# 1. A self-signed code-signing certificate (CurrentUser\My) + PFX export.
+pnpm cert:dev
+$env:NOVA_SIGN_CERT_THUMBPRINT = "<thumbprint printed by the script>"
+
+# 2. The Ed25519 key that signs latest.json (written to .secrets/, git-ignored).
+pnpm update:key
+
+# 3. Build, then serve the artifacts + a signed latest.json on one origin.
+pnpm installer:build
+pnpm update:host --dir target/release/bundle --port 8099 `
+  --key .secrets/update-key.pem --base-url http://127.0.0.1:8099
+
+# 4. Verify from the CLI (check + download; add --apply to run the installer).
+node ../../packages/cli/dist/bin.js update \
+  --manifest http://127.0.0.1:8099/latest.json \
+  --public-key .secrets/update-key.pub.pem --current-version 0.1.0
+```
+
+`dev-certificate.ps1` keeps the private key in the certificate store (or the
+PFX under `.secrets/`, never in the generated Tauri config). A self-signed
+certificate still triggers SmartScreen on other machines - it proves the
+pipeline, not public trust. `serve-update-manifest.mjs` reads the version from
+`package.json` (or `--version`), signs with `packages/cli/dist/update.js`, and
+serves only the installers it finds under `msi/`/`nsis/`; put it behind TLS for
+anything beyond localhost.
+
+## The Rust toolchain
+
+The build needs the **Rust MSVC toolchain** and the **WebView2 SDK** (the
 `webview2-com-sys` crate builds the COM bindings from it). With the default
 *GNU* toolchain the build fails inside a path that contains a space - the
 resource compiler passes the path to the C compiler unquoted:
@@ -71,18 +161,29 @@ So either build from a path without spaces, or install the MSVC toolchain
 (`rustup toolchain install stable-x86_64-pc-windows-msvc`) and the Visual
 Studio Build Tools.
 
-**Code signing is not set up.** An unsigned `.msi` installs fine locally, but
-it cannot be distributed - that needs a certificate you own.
+## The preview window
 
-## What is not done yet
+The shell opens the preview as a separate `WebviewWindow` (its own JavaScript
+realm), pointed at a **separate preview origin**: the sidecar runs a second
+loopback proxy (`http://127.0.0.1:<proxyPort>/`) in front of the DevServer. The
+proxy forwards pages, assets, HMR and the canvas relay only - `/__nova_api/*`
+is blocked except the page-side recorder endpoints (`/__nova_api/replay` and
+`/__nova_api/analytics` POSTs) - and `/__nova_studio`/`/studio` never resolve,
+so a compromise or stray script inside the preview cannot reach the Studio's
+API surface, DOM bridge or capability token.
 
-- **The installer is not self-contained.** The sidecar is `node` plus the
-  workspace's `node_modules`, so the "installer" is the repository. Bundling
-  Node (as a sidecar binary) is the remaining work, and it dominates the
-  installer's size.
-- **The preview still runs in the Studio's frame.** Moving it into its own
-  webview would give it its own JavaScript realm - and with it a capability
-  token that a compromised renderer cannot read - but the visual editor reads
-  the preview's DOM, and that only works in the same realm. That needs the
-  DOM bridge (the preview reporting its state to the Studio) first.
-- **Auto-update** is not configured: it needs a server to host the manifests.
+Because the two windows no longer share an origin, the DOM bridge cannot use
+`postMessage` frame plumbing. Instead, both sides talk through a small
+server relay on the DevServer origin: the bridge sends selection, drag,
+highlight, scroll, overflow and navigate messages with `POST
+/__nova_preview/send` and receives Studio commands on an
+`EventSource('/__nova_preview/events?role=preview|studio')` stream. The relay
+is deliberately routed outside `/__nova_api/` so the preview needs no Studio
+capability token. The Studio runs at `.../?desktop=1` (that flag switches it
+off the embedded iframe and onto the relay); the low-quality image
+placeholders stay an embedded-frame-only feature.
+
+The preview window gets its own `data_directory` and an `on_navigation`
+allow-list (the preview origin + `about:blank`), so it cannot navigate
+elsewhere. The proxy also strips the `Origin` header on forwarded requests, so
+the DevServer's trust checks for the Studio keep working behind it.

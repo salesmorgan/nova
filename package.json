@@ -9,6 +9,7 @@
     "test": "vitest run",
     "test:e2e": "playwright test --config playwright.config.ts",
     "benchmark": "node --expose-gc --max-old-space-size=128 benchmarks/run.js",
+    "bench:perf": "node bench/perf-budget.mjs",
     "security": "node packages/cli/dist/bin.js security",
     "typecheck": "tsc --noEmit -p tsconfig.json"
   },

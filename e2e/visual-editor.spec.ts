@@ -117,9 +117,19 @@ test("the inspector edits a style and the change lands in the source", async ({ 
     .poll(async () => fs.existsSync(entryFile) ? fs.readFileSync(entryFile, "utf-8") : "")
     .toContain("style_padding");
 
-  // And the preview element shows it.
+  // And the preview element shows it. The preview may reload between the
+  // write-back and this assertion, so poll the computed style (a detached
+  // frame retries) instead of a one-shot CSS expectation.
   const previewText = frame.locator('p', { hasText: "Editor target" }).first();
-  await expect(previewText).toHaveCSS("padding", /12px/, { timeout: 15_000 });
+  await expect
+    .poll(
+      async () =>
+        previewText
+          .evaluate((el) => getComputedStyle(el).paddingTop)
+          .catch(() => ""),
+      { timeout: 30_000 }
+    )
+    .toBe("12px");
 });
 
 test("a source conflict surfaces the resolution panel and Keep Mine wins", async ({ page }) => {

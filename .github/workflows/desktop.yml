@@ -1,0 +1,106 @@
+# GAP-PKG-01 Phase 2: the desktop installer (F-76)
+#
+# Two jobs:
+# - `installer` validates the whole pipeline on every PR/push with an unsigned
+#   build (the runtime is assembled, Tauri bundles it, the artifact is
+#   uploaded). No secrets needed.
+# - `release` is manual: it signs with the certificate/keys from the
+#   repository secrets and publishes the signed installer plus latest.json.
+#   It fails closed when the secrets are missing.
+#
+# Required release secrets (either certificate mode):
+#   NOVA_SIGN_CERT_THUMBPRINT  (a certificate in the runner's store), or
+#   NOVA_SIGN_PFX + NOVA_SIGN_PFX_PASSWORD
+# Plus:
+#   NOVA_UPDATE_SIGNING_KEY  (Ed25519, base64 or PEM) for latest.json
+#   NOVA_UPDATE_BASE_URL       (the public directory the artifacts are served from)
+
+name: Desktop installer
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      notes:
+        description: Release notes for latest.json
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: desktop-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  installer:
+    name: Build (unsigned)
+    if: github.event_name == 'pull_request' || github.event_name == 'push'
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install
+        run: pnpm install --frozen-lockfile
+      - name: Install the Tauri CLI
+        working-directory: apps/desktop
+        run: pnpm install --no-frozen-lockfile
+      - name: Build the workspace
+        run: pnpm -r run build
+      - name: Build the installer (unsigned)
+        working-directory: apps/desktop
+        run: node scripts/build-installer.mjs --unsigned
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nova-installer-unsigned
+          path: |
+            apps/desktop/target/release/bundle/msi/*.msi
+            apps/desktop/target/release/bundle/nsis/*.exe
+          if-no-files-found: error
+
+  release:
+    name: Build (signed) + latest.json
+    if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')
+    runs-on: windows-latest
+    env:
+      NOVA_SIGN_CERT_THUMBPRINT: ${{ secrets.NOVA_SIGN_CERT_THUMBPRINT }}
+      NOVA_SIGN_PFX: ${{ secrets.NOVA_SIGN_PFX }}
+      NOVA_SIGN_PFX_PASSWORD: ${{ secrets.NOVA_SIGN_PFX_PASSWORD }}
+      NOVA_UPDATE_SIGNING_KEY: ${{ secrets.NOVA_UPDATE_SIGNING_KEY }}
+      NOVA_UPDATE_BASE_URL: ${{ secrets.NOVA_UPDATE_BASE_URL }}
+      NOVA_UPDATE_NOTES: ${{ github.event.inputs.notes }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install
+        run: pnpm install --frozen-lockfile
+      - name: Install the Tauri CLI
+        working-directory: apps/desktop
+        run: pnpm install --no-frozen-lockfile
+      - name: Build the workspace
+        run: pnpm -r run build
+      - name: Build the signed installer and the update manifest
+        working-directory: apps/desktop
+        run: node scripts/build-installer.mjs
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nova-installer-signed
+          path: |
+            apps/desktop/target/release/bundle/msi/*.msi
+            apps/desktop/target/release/bundle/nsis/*.exe
+            apps/desktop/target/release/bundle/latest.json
+          if-no-files-found: error

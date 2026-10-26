@@ -55,6 +55,7 @@ import {
   ComponentInstantiation,
   ComponentResolution,
   ComponentResolver,
+  createComponentRegistry,
 } from "@nova/project-model";
 import {
   MotionDocument,
@@ -69,7 +70,7 @@ import { generateImageLadder, generateImagePlaceholder, generateVideoRenditions,
 import { findNovaIcon, novaIconNames } from "./icons.js";
 import { novaFontCatalog } from "./font-catalog.js";
 import { downloadFontFile, addFontToManifest } from "./font-download.js";
-import { PluginHost, type CapabilityResolver } from "./plugin-host.js";
+import { PluginHost, discoverPluginComponents, type CapabilityResolver } from "./plugin-host.js";
 import { createMediaEngine } from "@nova/media";
 import type { MediaEngine, MediaEngineStats } from "@nova/media";
 import { PipelineScheduler } from "./pipeline.scheduler.js";
@@ -970,10 +971,58 @@ export function readBuildManifest(targetOut: string): BuildManifest | undefined 
 }
 
 /**
+ * The names an export generates. Only these are ever pruned: a user file in
+ * the output directory (robots.txt, CNAME) is never the build's to delete.
+ */
+const NOVA_GENERATED_ARTIFACT_RE = /^(?:index\.html|nova\.[0-9a-f]{8}\.js|routes\/[^/]+\.[0-9a-f]{8}\.html|assets\/.+)$/;
+
+/**
+ * F-08: the artifact directory is managed. Files the previous manifest listed,
+ * that this build did not emit, and that carry a generated name (an old hashed
+ * route fragment, runtime chunk, or asset) are stale and are removed - with
+ * the directories that only held them. Returns the removed paths.
+ */
+function pruneStaleBuildFiles(
+  targetOut: string,
+  previous: BuildManifest | undefined,
+  emitted: Iterable<string>
+): string[] {
+  if (!previous) return [];
+  const root = path.resolve(targetOut);
+  const keep = new Set(emitted);
+  const removed: string[] = [];
+  const emptiedDirs = new Set<string>();
+  for (const file of previous.files) {
+    if (keep.has(file.path) || !NOVA_GENERATED_ARTIFACT_RE.test(file.path)) continue;
+    const abs = path.resolve(root, file.path);
+    if (!abs.startsWith(`${root}${path.sep}`)) continue;
+    try {
+      fs.unlinkSync(abs);
+      removed.push(file.path);
+      emptiedDirs.add(path.dirname(abs));
+    } catch {
+      // A file already gone is already pruned.
+    }
+  }
+  for (const dir of [...emptiedDirs].sort((a, b) => b.length - a.length)) {
+    let current = dir;
+    while (current !== root && current.startsWith(`${root}${path.sep}`)) {
+      try {
+        if (fs.readdirSync(current).length > 0) break;
+        fs.rmdirSync(current);
+      } catch {
+        break;
+      }
+      current = path.dirname(current);
+    }
+  }
+  return removed;
+}
+
+/**
  * The files of two build manifests that differ: a path that is new, or whose
  * hash changed. This is what an incremental upload needs.
- */
-export function diffBuildManifests(
+ */export function diffBuildManifests(
   previous: BuildManifest | undefined,
   current: BuildManifest | undefined
 ): { changed: string[]; unchanged: number } {
@@ -1061,6 +1110,16 @@ export function exportIsrKey(projectDir: string): string {
     }
   }
   hash.update(inputs.join("\n"));
+  // Plugin manifests live under node_modules, which the walk skips, but their
+  // declarative components shape the export: include them in the cache key.
+  let pluginPackages: string[] = [];
+  try {
+    const project = JSON.parse(fs.readFileSync(path.join(projectDir, "nova.project.json"), "utf-8"));
+    if (project && typeof project === "object" && project.packages && typeof project.packages === "object") {
+      pluginPackages = Object.keys(project.packages);
+    }
+  } catch {}
+  hash.update(`plugins:${discoverPluginComponents(projectDir, pluginPackages).fingerprint}`);
   return hash.digest("hex");
 }
 
@@ -1227,6 +1286,7 @@ export class ProdServer {
     re: RegExp;
     pattern: string;
     render: (urlPath: string) => Promise<string>;
+    stream?: (urlPath: string) => AsyncIterable<string>;
   }[];
   private readonly ssrRunning = new Map<string, Promise<string>>();
 
@@ -1242,6 +1302,8 @@ export class ProdServer {
         pattern: string;
         /* Computes the page HTML at request time. */
         render: (urlPath: string) => Promise<string>;
+        /* F-11 v4: out-of-order streaming - chunks flow as they render. */
+        stream?: (urlPath: string) => AsyncIterable<string>;
       }>;
     } = {}
   ) {
@@ -1268,19 +1330,27 @@ export class ProdServer {
         .split("*")
         .map((part) => part.replace(/[.+^${}()|[\]\\?]/g, "\\$&"))
         .join("[\\s\\S]*");
-      return { re: new RegExp(`^${source}(.*)?$`), pattern: route.pattern, render: route.render };
+      return { re: new RegExp(`^${source}(.*)?$`), pattern: route.pattern, render: route.render, stream: route.stream };
     });
   }
 
   /** The SSR rule matching a request URL path, or null. */
-  private ssrRuleFor(urlPath: string): { pattern: string; render: (urlPath: string) => Promise<string> } | null {
+  private ssrRuleFor(urlPath: string): {
+    pattern: string;
+    render: (urlPath: string) => Promise<string>;
+    stream?: (urlPath: string) => AsyncIterable<string>;
+  } | null {
     const bare = (urlPath.replace(/^\/+/, "")).replace(/\/+$/, "");
-    let best: { pattern: string; render: (urlPath: string) => Promise<string> } | null = null;
+    let best: {
+      pattern: string;
+      render: (urlPath: string) => Promise<string>;
+      stream?: (urlPath: string) => AsyncIterable<string>;
+    } | null = null;
     let bestLen = -1;
     for (const rule of this.ssrRules) {
       if (rule.re.test(bare) && rule.pattern.length > bestLen) {
         bestLen = rule.pattern.length;
-        best = { pattern: rule.pattern, render: rule.render };
+        best = { pattern: rule.pattern, render: rule.render, stream: rule.stream };
       }
     }
     return best;
@@ -1296,8 +1366,52 @@ export class ProdServer {
     req: http.IncomingMessage,
     res: http.ServerResponse,
     urlPath: string,
-    render: (urlPath: string) => Promise<string>
+    render: (urlPath: string) => Promise<string>,
+    stream?: (urlPath: string) => AsyncIterable<string>
   ): Promise<void> {
+    // F-11 v4: out-of-order streaming. The shell leaves as soon as it is
+    // rendered; fragments flow as they finish. These responses are per
+    // connection (chunks cannot be replayed to a second subscriber without
+    // buffering the whole body), carry no etag (the body is never known up
+    // front) and fail by destroying the connection mid-stream.
+    if (stream) {
+      const headers = {
+        "Content-Type": "text/html; charset=utf-8",
+        "Cache-Control": "public, max-age=0",
+        "X-Content-Type-Options": "nosniff",
+      };
+      if (req.method === "HEAD") {
+        res.writeHead(200, headers);
+        res.end();
+        return;
+      }
+      let headSent = false;
+      try {
+        for await (const chunk of stream(urlPath)) {
+          if (res.destroyed) return;
+          if (!headSent) {
+            res.writeHead(200, headers);
+            res.flushHeaders();
+            headSent = true;
+          }
+          await new Promise<void>((resolve) => {
+            res.write(chunk, () => resolve());
+          });
+          // Yield so many concurrent streams interleave fairly.
+          await new Promise<void>((resolve) => setImmediate(resolve));
+        }
+        if (!headSent) res.writeHead(200, headers);
+        res.end();
+      } catch {
+        if (headSent) res.destroy();
+        else {
+          res.writeHead(500, { "Content-Type": "text/plain; charset=utf-8" });
+          res.end("SSR render failed");
+        }
+      }
+      return;
+    }
+
     let beingRendered = this.ssrRunning.get(urlPath);
     if (!beingRendered) {
       beingRendered = render(urlPath).finally(() => {
@@ -1463,7 +1577,7 @@ export class ProdServer {
         const requestUrlPath = (req.url ?? "/").split(/[?#]/)[0];
         const ssrRule = this.ssrRuleFor(requestUrlPath);
         if (ssrRule) {
-          void this.serveSsr(req, res, requestUrlPath, ssrRule.render);
+          void this.serveSsr(req, res, requestUrlPath, ssrRule.render, ssrRule.stream);
           return;
         }
         if (rel === null || !fs.existsSync(rel) || !fs.statSync(rel).isFile()) {
@@ -1611,10 +1725,38 @@ export interface NovaSceneSpec {
   [key: string]: unknown;
 }
 
+/** F-55 v3: one object track of a declarative scene timeline. */
+export interface NovaSceneTrack {
+  /** The `id` of the object node(s) the track drives. */
+  object: string;
+  /** Which transform the track writes. */
+  channel: "pos" | "rot" | "scale";
+  /** pos/scale are absolute vectors; rot is radians (authored as degrees). */
+  mode: "point" | "unit" | "radian";
+  /** Sorted keyframes, `t` in seconds. */
+  keys: Array<{ t: number; v: number[] }>;
+}
+
+/** F-55 v3: a timed keyframe sequence over the scene's object transforms. */
+export interface NovaSceneTimeline {
+  name: string;
+  /** Seconds; clamped to [0.05, 3600]. */
+  duration: number;
+  /** `restart` replays from 0, `pingpong` bounces, `none` holds the final pose. */
+  loop: "restart" | "pingpong" | "none";
+  /** Easing applied inside every key segment (authored `linear` default). */
+  easing: string;
+  /** Start playing as soon as the viewer wakes. */
+  autostart: boolean;
+  tracks: NovaSceneTrack[];
+}
+
 /** A compiled `scene3d` element: the graph JSON the scene viewer mounts on. */
 export interface NovaSceneGraph {
   background?: string;
   nodes: NovaSceneSpec[];
+  /** F-55 v3: timelines declared as `timeline` children of the scene3d. */
+  timelines?: NovaSceneTimeline[];
 }
 
 /** Parses a vector attribute: "[x, y, z]", "x, y, z" or "x y z". */
@@ -1633,6 +1775,53 @@ export function sceneVector(value: unknown): number[] | undefined {
 function sceneNumber(value: unknown, fallback: number): number {
   const n = Number(value);
   return Number.isFinite(n) ? n : fallback;
+}
+
+/** The easings a scene timeline can use inside its key segments. */
+export const TIMELINE_EASINGS = ["linear", "easeIn", "easeOut", "easeInOut"] as const;
+
+/**
+ * F-55 v3: one `track(object:..., channel:..., keys:...)` child of a
+ * `timeline` element. Key groups are `t=x,y,z` joined by `;` (degrees for rot;
+ * rot; a single numbers key means [v,v,v] for scale, and yaw for rot).
+ */
+export function parseSceneTrack(
+  attrs: Record<string, unknown>,
+  channel: "pos" | "rot" | "scale",
+  timelineName: string
+): NovaSceneTrack | undefined {
+  if (typeof attrs.object !== "string" || !attrs.object.trim()) return undefined;
+  if (typeof attrs.keys !== "string" || !attrs.keys.trim()) return undefined;
+  const object = attrs.object.trim();
+  const mode = channel === "rot" ? "radian" : "point";
+  const keys: Array<{ t: number; v: number[] }> = [];
+  for (const group of attrs.keys.split(";")) {
+    const seg = group.trim();
+    if (!seg) continue;
+    const eq = seg.indexOf("=");
+    if (eq <= 0) continue;
+    const t = Number(seg.slice(0, eq).trim());
+    const vecText = seg.slice(eq + 1).trim();
+    const numbers = vecText
+      .split(/[,\s]+/)
+      .filter((p) => p.length > 0)
+      .map(Number);
+    let v: number[];
+    if (channel === "scale" && numbers.length === 1 && Number.isFinite(numbers[0])) {
+      v = [numbers[0], numbers[0], numbers[0]];
+    } else if (channel === "rot" && numbers.length === 1 && Number.isFinite(numbers[0])) {
+      v = [0, (numbers[0] * Math.PI) / 180, 0];
+    } else if (numbers.length >= 3 && numbers.slice(0, 3).every(Number.isFinite)) {
+      v = numbers.slice(0, 3);
+      if (channel === "rot") v = v.map((deg) => (deg * Math.PI) / 180);
+    } else {
+      continue;
+    }
+    if (Number.isFinite(t) && t >= 0) keys.push({ t, v });
+  }
+  keys.sort((x, y) => x.t - y.t);
+  if (keys.length === 0) return undefined;
+  return { object, channel, mode, keys } satisfies NovaSceneTrack;
 }
 
 /**
@@ -1675,9 +1864,39 @@ export function sceneGraphFromNode(
       graph.nodes.push(light);
       continue;
     }
+    if (child.tag === "timeline") {
+      // F-55 v3: a timed sequence of transform keyframes over the scene's
+      // objects. Tracks are authored as `keys: "0=0,0,0,0; 1=0,1,0,0"` groups
+      // (`t=wx,wy,wz`, degrees for rot), one element per object/channel.
+      graph.timelines = graph.timelines ?? [];
+      const name = typeof a.name === "string" && a.name.trim() ? a.name.trim() : `tl-${graph.timelines.length + 1}`;
+      const rawEasing = String(a.easing ?? "linear");
+      const timeline: NovaSceneTimeline = {
+        name,
+        duration: Math.min(3600, Math.max(0.05, sceneNumber(a.duration, 3))),
+        loop: a.loop === "pingpong" || a.loop === "none" ? (a.loop as NovaSceneTimeline["loop"]) : "restart",
+        easing: (TIMELINE_EASINGS as readonly string[]).includes(rawEasing) ? rawEasing : "linear",
+        autostart: a.autostart !== undefined ? String(a.autostart).trim().toLowerCase() === "true" : false,
+        tracks: [],
+      };
+      for (const trackNode of child.children ?? []) {
+        if (typeof trackNode === "string") continue;
+        const ta = trackNode.attributes as Record<string, unknown>;
+        if (trackNode.tag === "track") {
+          const channel = String(ta.channel ?? "pos").trim().toLowerCase();
+          if (channel !== "pos" && channel !== "rot" && channel !== "scale") continue;
+          const track = parseSceneTrack(
+            ta,
+            channel,
+            name
+          );
+          if (track) timeline.tracks.push(track);
+        }
+      }
+      graph.timelines!.push(timeline);      continue;
+    }
     if (child.tag === "object") {
-      const obj: NovaSceneSpec = { kind: "object" };
-      if (typeof a.model === "string" && a.model.trim()) {
+      const obj: NovaSceneSpec = { kind: "object" };      if (typeof a.model === "string" && a.model.trim()) {
         obj.model = a.model.trim();
       } else {
         const shape = String(a.shape ?? "box").trim().toLowerCase();
@@ -2098,6 +2317,7 @@ export default function mount(api: {
   props: {
     background?: string;
     nodes: Array<Record<string, any>>;
+    timelines?: Array<Record<string, any>>;
   };
 }): void {
   var root: HTMLElement = api.root;
@@ -2152,6 +2372,9 @@ export default function mount(api: {
 
   var objects = nodes.filter(function (n: Record<string, any>) { return n.kind === "object"; });
   var loader = new GLTFLoader();
+  // F-55 v3: the authored pose of every id'd object, so a timeline stop can
+  // hand the transforms back exactly as the source declares them.
+  var basePoses: Record<string, { pos: THREE.Vector3; rot: THREE.Euler; scale: THREE.Vector3 }> = {};
   var spinning: Array<{ obj: THREE.Object3D; speed: number }> = [];
   // F-55 v2: built-in looped motions. Every animator carries the base pose
   // it bobs, pulses or orbits around, and the timeline is seconds.
@@ -2195,6 +2418,7 @@ export default function mount(api: {
       if (Array.isArray(object.rot)) mesh.rotation.set(object.rot[0] || 0, object.rot[1] || 0, object.rot[2] || 0);
       if (Array.isArray(object.scale)) mesh.scale.set(object.scale[0] == null ? 1 : object.scale[0], object.scale[1] == null ? 1 : object.scale[1], object.scale[2] == null ? 1 : object.scale[2]);
       if (object.id) mesh.name = String(object.id);
+      if (mesh.name && !basePoses[mesh.name]) basePoses[mesh.name] = { pos: mesh.position.clone(), rot: mesh.rotation.clone(), scale: mesh.scale.clone() };
       scene.add(mesh);
       var speed = object.speed == null ? 1 : Number(object.speed);
       if (Number(object.spin)) spinning.push({ obj: mesh, speed: Number(object.spin) });
@@ -2228,6 +2452,101 @@ export default function mount(api: {
       }
     })(objects[j]);
   }
+
+  // F-55 v3: declarative timelines. A run holds resolved tracks; playback is
+  // started by the autostart flag or a "nova:scene-timeline" event that the
+  // playTimeline/pauseTimeline/stopTimeline action strings dispatch.
+  var timelineRuns: Array<Record<string, any>> = [];
+  var propTimelines = Array.isArray(props.timelines) ? (props.timelines as Array<Record<string, any>>) : [];
+  for (var t = 0; t < propTimelines.length; t++) {
+    (function (tl: Record<string, any>, index: number) {
+      var tracks: Array<Record<string, any>> = [];
+      var defs = Array.isArray(tl.tracks) ? (tl.tracks as Array<Record<string, any>>) : [];
+      for (var k = 0; k < defs.length; k++) {
+        var def = defs[k];
+        if (!def || typeof def.object !== "string" || !def.object.trim()) continue;
+        if (!Array.isArray(def.keys) || def.keys.length === 0) continue;
+        var keys = def.keys
+          .map(function (key: { t?: unknown; v?: unknown[] }) {
+            var v = Array.isArray(key.v) ? (key.v as unknown[]) : [];
+            return { t: Number(key.t) || 0, x: Number(v[0]) || 0, y: Number(v[1]) || 0, z: Number(v[2]) || 0 };
+          })
+          .sort(function (a: { t: number }, b: { t: number }) { return a.t - b.t; });
+        if (keys.length === 0) continue;
+        tracks.push({ object: def.object.trim(), channel: ["pos", "rot", "scale"].includes(String(def.channel)) ? String(def.channel) : "pos", keys: keys });
+      }
+      if (tracks.length === 0) return;
+      timelineRuns.push({
+        name: typeof tl.name === "string" && tl.name.trim() ? tl.name.trim() : "timeline-" + (index + 1),
+        duration: Math.max(0.05, Number(tl.duration) || 3),
+        loop: ["restart", "pingpong", "none"].includes(String(tl.loop)) ? String(tl.loop) : "restart",
+        easing: String(tl.easing || "linear"),
+        autostart: String(tl.autostart) === "true",
+        playing: false,
+        startAt: 0,
+        dir: 1,
+        tracks: tracks
+      });
+    })(propTimelines[t], t);
+  }
+  function timelineEased(t: number, easing: string): number {
+    var clamped = Math.max(0, Math.min(1, t));
+    if (easing === "easeIn") return clamped * clamped;
+    if (easing === "easeOut") return 1 - (1 - clamped) * (1 - clamped);
+    if (easing === "easeInOut") return clamped < 0.5 ? 2 * clamped * clamped : 1 - 2 * (1 - clamped) * (1 - clamped);
+    return clamped;
+  }
+  function timelineSampleVector(
+    keys: Array<{ t: number; x: number; y: number; z: number }>,
+    sec: number,
+    easing: string
+  ): [number, number, number] | null {
+    if (keys.length === 0) return null;
+    var first = keys[0];
+    if (sec <= first.t) return [first.x, first.y, first.z];
+    var last = keys[keys.length - 1];
+    for (var i = 0; i < keys.length - 1; i++) {
+      var a = keys[i];
+      var b = keys[i + 1];
+      if (sec >= a.t && sec <= b.t) {
+        var span = b.t - a.t;
+        var r = timelineEased(span <= 0 ? 1 : (sec - a.t) / span, easing);
+        return [a.x + (b.x - a.x) * r, a.y + (b.y - a.y) * r, a.z + (b.z - a.z) * r];
+      }
+    }
+    return [last.x, last.y, last.z];
+  }
+  function controlTimeline(name: string, cmd: string): void {
+    for (var i = 0; i < timelineRuns.length; i++) {
+      var run = timelineRuns[i];
+      if (run.name !== name) continue;
+      if (cmd === "play") {
+        run.playing = true;
+        if (run.startAt === 0) run.startAt = Date.now() / 1000;
+      } else if (cmd === "pause") {
+        run.playing = false;
+      } else if (cmd === "stop") {
+        run.playing = false;
+        run.dir = 1;
+        run.startAt = 0;
+        for (var k = 0; k < run.tracks.length; k++) {
+          var tgt = scene.getObjectByName(run.tracks[k].object);
+          var base = tgt && basePoses[run.tracks[k].object] ? basePoses[run.tracks[k].object] : null;
+          if (tgt && base) {
+            tgt.position.copy(base.pos);
+            tgt.rotation.copy(base.rot);
+            tgt.scale.copy(base.scale);
+          }
+        }
+      }
+    }
+  }
+  window.addEventListener("nova:scene-timeline", function (ev: Event) {
+    var detail = (ev as CustomEvent).detail;
+    if (detail && typeof detail.name === "string") {
+      controlTimeline(detail.name, String(detail.cmd || "play"));
+    }
+  });
 
   function pick(event: PointerEvent): THREE.Object3D | null {
     var rect = root.getBoundingClientRect();
@@ -2291,24 +2610,77 @@ export default function mount(api: {
   var raf = 0;
   var render = function (): void {
     var now = Date.now() / 1000;
-    for (var s = 0; s < spinning.length; s++) spinning[s].obj.rotation.y += spinning[s].speed;
+    // F-55 v3: timelines drive the covered channels this frame; anything the
+    // timeline did not cover keeps its usual behavior.
+    var timelineCovered: Record<string, boolean> = {};
+    for (var tr = 0; tr < timelineRuns.length; tr++) {
+      var run = timelineRuns[tr];
+      if (!run.playing) continue;
+      var forward = run.dir >= 0;
+      var elapsed = forward ? now - run.startAt : run.duration - (now - run.startAt);
+      if (elapsed >= run.duration) {
+        if (run.loop === "restart") {
+          run.startAt += run.duration;
+          elapsed -= run.duration;
+        } else if (run.loop === "pingpong") {
+          run.dir = forward ? -1 : 1;
+          run.startAt = now;
+          elapsed = 0;
+        } else {
+          run.playing = false;
+          run.dir = 1;
+          run.startAt = 0;
+          window.dispatchEvent(new CustomEvent("nova:scene-timeline-end", { detail: { name: run.name } }));
+          continue;
+        }
+      }
+      if (elapsed < 0) {
+        if (run.loop === "pingpong" && !forward) {
+          run.dir = 1;
+          run.startAt = now;
+        }
+        elapsed = 0;
+      }
+      for (var tk = 0; tk < run.tracks.length; tk++) {
+        var track = run.tracks[tk];
+        var sample = timelineSampleVector(track.keys, elapsed, run.easing);
+        if (!sample) continue;
+        var tgt = scene.getObjectByName(track.object);
+        if (!tgt) continue;
+        timelineCovered[track.object + ":" + track.channel] = true;
+        if (track.channel === "rot") tgt.rotation.set(sample[0], sample[1], sample[2]);
+        else if (track.channel === "scale") tgt.scale.set(sample[0], sample[1], sample[2]);
+        else tgt.position.set(sample[0], sample[1], sample[2]);
+      }
+    }
+    for (var s = 0; s < spinning.length; s++) {
+      if (timelineCovered[spinning[s].obj.name + ":rot"]) continue;
+      spinning[s].obj.rotation.y += spinning[s].speed;
+    }
     for (var a = 0; a < animators.length; a++) {
       var an = animators[a];
-      var phase = now * an.speed * Math.PI * 2;
-      if (an.anim === "bob") an.obj.position.y = an.baseY + Math.sin(phase) * 0.25;
-      else if (an.anim === "pulse") {
-        var p = 1 + Math.sin(phase) * 0.15;
-        an.obj.scale.set(p, p, p);
+      if (an.anim === "bob") {
+        if (!timelineCovered[an.obj.name + ":pos"]) an.obj.position.y = an.baseY + Math.sin(now * an.speed * Math.PI * 2) * 0.25;
+      } else if (an.anim === "pulse") {
+        if (!timelineCovered[an.obj.name + ":scale"]) {
+          var p = 1 + Math.sin(now * an.speed * Math.PI * 2) * 0.15;
+          an.obj.scale.set(p, p, p);
+        }
       } else if (an.anim === "orbit") {
-        var angle = phase;
-        an.obj.position.x = an.basePos.x + Math.cos(angle) * 1.2;
-        an.obj.position.z = an.basePos.z + Math.sin(angle) * 1.2;
-        an.obj.position.y = an.basePos.y;
+        if (!timelineCovered[an.obj.name + ":pos"]) {
+          var angle = now * an.speed * Math.PI * 2;
+          an.obj.position.x = an.basePos.x + Math.cos(angle) * 1.2;
+          an.obj.position.z = an.basePos.z + Math.sin(angle) * 1.2;
+          an.obj.position.y = an.basePos.y;
+        }
       }
     }
     renderer.render(scene, camera);
     raf = requestAnimationFrame(render);
   };
+  for (var ar = 0; ar < timelineRuns.length; ar++) {
+    if (timelineRuns[ar].autostart) controlTimeline(timelineRuns[ar].name, "play");
+  }
   render();
 }
 `;
@@ -2394,9 +2766,13 @@ export async function bundlePageIslands(
  * it. This is the compile-side half of streaming SSR: the server calls it per
  * request (single-flight coalescing is the caller's decision) and streams the
  * result. Without `scenes`/`three` islands the rewrite is a no-op.
+ *
+ * F-11 v4: with `urlPath` the *route* page is rendered, not the default entry
+ * (exact route match against the manifest, trailing slash tolerant).
  */
-export async function renderSsrPage(projectDir: string): Promise<string> {
-  const result = await ProjectPipeline.runAsync(projectDir, { enableStudioBridge: false });
+export async function renderSsrPage(projectDir: string, urlPath?: string): Promise<string> {
+  const entryFile = await ssrEntryFileFor(projectDir, urlPath);
+  const result = await ProjectPipeline.runAsync(projectDir, { enableStudioBridge: false, entryFile });
   if (!result.success || typeof result.html !== "string") {
     const firstError = result.diagnostics.find((d) => d.severity === "error");
     throw new Error(
@@ -2404,6 +2780,130 @@ export async function renderSsrPage(projectDir: string): Promise<string> {
     );
   }
   return bundlePageIslands(projectDir, result.html, new Bundler({ maxConcurrentJobs: 2 }));
+}
+
+/** Resolves a request URL to the route's source file, if the manifest maps it. */
+async function ssrEntryFileFor(projectDir: string, urlPath?: string): Promise<string | undefined> {
+  if (!urlPath || urlPath === "/") return undefined;
+  try {
+    const raw = JSON.parse(fs.readFileSync(path.join(projectDir, "nova.project.json"), "utf-8"));
+    const routes = raw?.routes;
+    if (!routes || typeof routes !== "object" || Array.isArray(routes)) return undefined;
+    const trimmed = urlPath.replace(/\/+$/, "");
+    for (const candidate of [urlPath, trimmed, `${trimmed}/`]) {
+      const file = (routes as Record<string, unknown>)[candidate];
+      if (typeof file === "string" && file.length > 0) return file;
+    }
+  } catch {
+    // No manifest or unreadable: the default entry page is the page.
+  }
+  return undefined;
+}
+
+/**
+ * F-11 v4: the client half of streamed fragments. Each arriving chunk turns
+ * into a live `<template data-nova-route>` the client router already knows
+ * how to swap in - so a route delivered by the stream navigates without a
+ * second fetch.
+ */
+const SSR_STREAM_SHIM =
+  `<script>(function(){window.__nova_stream_fragment=function(route,info,html){` +
+  `try{var routes=window.__nova_routes||(window.__nova_routes={});if(info)routes[route]=info;` +
+  `var tpl=document.createElement('template');tpl.setAttribute('data-nova-route',route);` +
+  `tpl.innerHTML=html;(document.body||document.documentElement).appendChild(tpl);}catch(e){}};})();</script>`;
+
+/** A producer/consumer queue: the pipeline pushes chunks, the response consumes. */
+class SsrChunkQueue {
+  private chunks: string[] = [];
+  private resolvers: Array<() => void> = [];
+  private failed: Error | null = null;
+  private closed = false;
+
+  push(chunk: string): void {
+    this.chunks.push(chunk);
+    this.release();
+  }
+
+  fail(error: Error): void {
+    this.failed = error;
+    this.release();
+  }
+
+  close(): void {
+    this.closed = true;
+    this.release();
+  }
+
+  private release(): void {
+    for (const resolve of this.resolvers.splice(0)) resolve();
+  }
+
+  async *iterate(): AsyncGenerator<string> {
+    for (;;) {
+      const chunk = this.chunks.shift();
+      if (chunk !== undefined) {
+        yield chunk;
+        continue;
+      }
+      if (this.failed) throw this.failed;
+      if (this.closed) return;
+      await new Promise<void>((resolve) => this.resolvers.push(resolve));
+    }
+  }
+}
+
+/**
+ * F-11 v4: **out-of-order streaming SSR.** The entry page (the shell, with
+ * the route registry but no inline templates) is bundled and emitted first;
+ * every route then renders concurrently and is emitted as a
+ * `__nova_stream_fragment(...)` script chunk the moment it finishes -
+ * completion order, not route order. The visitor's browser can paint the
+ * shell and hydrate early routes while the rest is still rendering.
+ *
+ * Failure semantics: an error before the first chunk rejects the iterator;
+ * an error after chunks have flowed throws mid-iteration and the server must
+ * destroy the response (headers are already sent).
+ */
+export async function* streamSsrResponse(projectDir: string, urlPath?: string): AsyncGenerator<string> {
+  const queue = new SsrChunkQueue();
+  const entryFile = await ssrEntryFileFor(projectDir, urlPath);
+  const bundler = new Bundler({ maxConcurrentJobs: 2 });
+
+  void (async () => {
+    try {
+      const result = await ProjectPipeline.runAsync(projectDir, {
+        enableStudioBridge: false,
+        entryFile,
+        streamRoutes: {
+          onShell: async (shell: string) => {
+            queue.push(await bundlePageIslands(projectDir, shell + SSR_STREAM_SHIM, bundler));
+          },
+          onFragment: async (
+            route: string,
+            html: string,
+            info: { loads: Record<string, string>; state: Record<string, unknown> }
+          ) => {
+            const bundled = await bundlePageIslands(projectDir, html, bundler);
+            queue.push(
+              `<script>__nova_stream_fragment(${safeJsonForScript(route)}, ${safeJsonForScript(info)}, ${safeJsonForScript(bundled)});</script>\n`
+            );
+          },
+        },
+      });
+      if (!result.success) {
+        const firstError = result.diagnostics.find((d) => d.severity === "error");
+        throw new Error(
+          firstError ? `SSR compile failed: ${firstError.code} - ${firstError.message}` : "SSR compile failed"
+        );
+      }
+    } catch (err) {
+      queue.fail(err instanceof Error ? err : new Error(String(err)));
+      return;
+    }
+    queue.close();
+  })();
+
+  yield* queue.iterate();
 }
 
 // Short-lived cache for interactive Studio API listings. The pipeline itself always rescans to
@@ -3331,6 +3831,24 @@ export class WebCompiler {
         let parentDragActive = null;
         let activeDropTargetId = null;
         let activeDropPos = null;
+        // GAP-SEC-04 Phase B: a preview in its own window/origin cannot use
+        // window.parent; it talks to the Studio through the server relay.
+        const standalone = window === window.parent;
+        let relayEvents = null;
+
+        function postToStudio(message) {
+          if (standalone) {
+            fetch("/__nova_preview/send", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ role: "preview", message: message }),
+            }).catch(function () {});
+            return;
+          }
+          try {
+            window.parent.postMessage(message, "*");
+          } catch (err) {}
+        }
 
         const overlay = document.createElement("div");
         overlay.id = "__nova_select_overlay";
@@ -3437,7 +3955,9 @@ export class WebCompiler {
           // plain click on the page (this runs in the capture phase, so it
           // would otherwise kill the click before the element's own listeners
           // and actions ever run).
-          if (window === window.parent) return;
+          // In the Studio's separate preview window (its own origin) the relay
+          // replaces the parent window; selection is reported through it.
+          if (standalone && !relayEvents) return;
           // A form is interactive surface, not something to select. Let clicks
           // inside it reach inputs and the submit button so previews work.
           if (e.target && e.target.closest && e.target.closest("[data-nova-submit]")) return;
@@ -3458,7 +3978,7 @@ export class WebCompiler {
               e.preventDefault();
               e.stopPropagation();
               updateOverlay(id);
-              window.parent.postMessage({ type: "nova:select", id }, "*");
+              postToStudio({ type: "nova:select", id: id });
               return;
             }
             curr = curr.parentElement;
@@ -3493,7 +4013,7 @@ export class WebCompiler {
           el.setAttribute("style", editingRestoreStyles);
           if (text === editingOriginalText) return;
           try {
-            window.parent.postMessage({ type: "nova:text_change", id: id, key: el.tagName === "BUTTON" || el.tagName === "LABEL" ? "label" : "content", text: text, original: editingOriginalText }, "*");
+            postToStudio({ type: "nova:text_change", id: id, key: el.tagName === "BUTTON" || el.tagName === "LABEL" ? "label" : "content", text: text, original: editingOriginalText });
           } catch (err) {}
         }
 
@@ -3561,16 +4081,14 @@ export class WebCompiler {
             currentTime = target.el.currentTime || 0;
             duration = isFinite(target.el.duration) ? target.el.duration : 0;
           }
-          try {
-            window.parent.postMessage({
-              type: "nova:contextmenu",
-              id: target.id,
-              x: e.clientX,
-              y: e.clientY,
-              currentTime: currentTime,
-              duration: duration,
-            }, "*");
-          } catch (err) {}
+          postToStudio({
+            type: "nova:contextmenu",
+            id: target.id,
+            x: e.clientX,
+            y: e.clientY,
+            currentTime: currentTime,
+            duration: duration,
+          });
         }, true);
 
         // Canvas drag-and-drop support
@@ -3597,7 +4115,7 @@ export class WebCompiler {
             e.dataTransfer.setData("text/plain", target.id);
             e.dataTransfer.effectAllowed = "move";
             try {
-              window.parent.postMessage({ type: "nova:canvas_drag_start", nodeId: target.id }, "*");
+              postToStudio({ type: "nova:canvas_drag_start", nodeId: target.id });
             } catch {}
           }
         });
@@ -3606,7 +4124,7 @@ export class WebCompiler {
           localDraggedId = null;
           dropIndicator.style.display = "none";
           try {
-            window.parent.postMessage({ type: "nova:canvas_drag_end" }, "*");
+            postToStudio({ type: "nova:canvas_drag_end" });
           } catch {}
         });
 
@@ -3664,35 +4182,81 @@ export class WebCompiler {
             dragPayload = { type: "node_move", nodeId: localDraggedId };
           }
           if (dragPayload) {
-            try {
-              window.parent.postMessage({
-                type: "nova:canvas_drop",
-                drag: dragPayload,
-                targetId: activeDropTargetId,
-                position: activeDropPos
-              }, "*");
-            } catch {}
+            postToStudio({
+              type: "nova:canvas_drop",
+              drag: dragPayload,
+              targetId: activeDropTargetId,
+              position: activeDropPos
+            });
           }
           localDraggedId = null;
           activeDropTargetId = null;
           activeDropPos = null;
         });
 
+        function handleCommand(data) {
+          if (!data) return;
+          if (data.type === "nova:highlight") {
+            updateOverlay(data.id);
+          } else if (data.type === "nova:parent_drag_start") {
+            parentDragActive = data.drag;
+          } else if (data.type === "nova:parent_drag_end") {
+            parentDragActive = null;
+            dropIndicator.style.display = "none";
+          } else if (data.type === "nova:reload") {
+            window.location.reload();
+          } else if (data.type === "nova:navigate") {
+            if (typeof data.route === "string" && data.route && data.route.indexOf("://") < 0) {
+              window.location.href = data.route;
+            }
+          } else if (data.type === "nova:overflow_query") {
+            let overX = false;
+            let overY = false;
+            try {
+              overX = document.documentElement.scrollWidth > document.documentElement.clientWidth + 1;
+              overY = document.documentElement.scrollHeight > document.documentElement.clientHeight + 1;
+            } catch (err) {}
+            postToStudio({ type: "nova:overflow_result", reqId: data.reqId, overX: overX, overY: overY });
+          } else if (data.type === "nova:motion_scrub") {
+            let styleEl = document.getElementById("__nova_motion_scrub");
+            if (!styleEl) {
+              styleEl = document.createElement("style");
+              styleEl.id = "__nova_motion_scrub";
+              document.head.appendChild(styleEl);
+            }
+            styleEl.textContent = String(data.css || "");
+            if (window.__novaMotionScrubTimer) clearTimeout(window.__novaMotionScrubTimer);
+            window.__novaMotionScrubTimer = setTimeout(function () {
+              if (styleEl && styleEl.parentNode) styleEl.parentNode.removeChild(styleEl);
+            }, 2500);
+          } else if (data.type === "nova:motion_scrub_clear") {
+            const current = document.getElementById("__nova_motion_scrub");
+            if (current && current.parentNode) current.parentNode.removeChild(current);
+          }
+        }
+
         window.addEventListener("message", (e) => {
           if (e.origin !== window.location.origin) return;
           // GAP-SEC-04: the preview only listens to its parent (the Studio),
           // not to anything else that shares the origin.
           if (window.parent && e.source !== window.parent) return;
-          if (!e.data) return;
-          if (e.data.type === "nova:highlight") {
-            updateOverlay(e.data.id);
-          } else if (e.data.type === "nova:parent_drag_start") {
-            parentDragActive = e.data.drag;
-          } else if (e.data.type === "nova:parent_drag_end") {
-            parentDragActive = null;
-            dropIndicator.style.display = "none";
-          }
+          handleCommand(e.data);
         });
+
+        if (standalone) {
+          try {
+            relayEvents = new EventSource("/__nova_preview/events?role=preview");
+            relayEvents.onmessage = function (event) {
+              let data = null;
+              try {
+                data = JSON.parse(event.data);
+              } catch (err) {
+                return;
+              }
+              handleCommand(data);
+            };
+          } catch (err) {}
+        }
 
         window.addEventListener("resize", () => {
           if (selectedId) updateOverlay(selectedId);
@@ -3703,7 +4267,7 @@ export class WebCompiler {
 
         // Notify parent studio that bridge is loaded and ready
         try {
-          window.parent.postMessage({ type: "nova:bridge_ready", selectedId }, "*");
+          postToStudio({ type: "nova:bridge_ready", selectedId: selectedId });
         } catch {}
       })();
     </script>`
@@ -5464,6 +6028,13 @@ export class WebCompiler {
           if (setThemeMatch) return window.setNovaTheme(setThemeMatch[1]);
           if (/^toggleTheme\\(\\s*\\)$/.test(trimmed)) return window.toggleNovaTheme();
 
+          // Scene timelines (F-55 v3): playTimeline('name'), pauseTimeline,
+          // stopTimeline - the scene viewer island listens for the event.
+          const timelineMatch = trimmed.match(/^(playTimeline|pauseTimeline|stopTimeline)\\(\\s*["']([^"']+)["']\\s*\\)$/);
+          if (timelineMatch) {
+            window.dispatchEvent(new CustomEvent('nova:scene-timeline', { detail: { name: timelineMatch[2], cmd: timelineMatch[1].replace('Timeline', '').toLowerCase() } }));
+            return true;
+          }
           // Navigation: navigate('/route') or navigate("path")
           const navMatch = trimmed.match(/^navigate\\(\\s*["']([^"']+)["']\\s*\\)$/);
           if (navMatch) {
@@ -7419,6 +7990,20 @@ export interface PipelineOptions {
    * is skipped - so a one-page edit recompiles one route, not every route.
    */
   previousRouteFragments?: Record<string, { key: string; html: string; reused?: boolean }>;
+  /**
+   * F-11 v4: out-of-order streaming. When set, the entry page is handed to
+   * `onShell` before any route renders, and each route fragment is pushed to
+   * `onFragment` as its render finishes (completion order). Split-route files
+   * are not written in this mode - the caller owns delivery.
+   */
+  streamRoutes?: {
+    onShell(html: string): void | Promise<void>;
+    onFragment(
+      route: string,
+      html: string,
+      info: { loads: Record<string, string>; state: Record<string, unknown> }
+    ): void | Promise<void>;
+  };
 }
 
 /**
@@ -8162,6 +8747,21 @@ export class ProjectPipeline {
       }
     }
 
+    // EXT-01: declarative plugin components join the graph before validation,
+    // so pages can use them exactly like a `.nv` component and every route
+    // render (split export, SSR, dev preview) sees them.
+    const pluginComponents = discoverPluginComponents(
+      projectDir,
+      Object.keys(manifest.packages ?? {}),
+      revision
+    );
+    diagnostics.push(...pluginComponents.diagnostics);
+    for (const contribution of pluginComponents.components) {
+      const registry = createComponentRegistry();
+      const registered = registry.register(contribution.spec);
+      diagnostics.push(...registered.diagnostics);
+      if (registered.success) diagnostics.push(...registry.registerInto(graph));
+    }
     const graphValidation = graph.validateGraph(entryComponentName, revision, options.cancellationToken);
     diagnostics.push(...graphValidation.diagnostics);
 
@@ -8357,10 +8957,14 @@ export class ProjectPipeline {
     projectDir: string,
     routeAbs: string,
     enableStudioBridge: boolean,
-    excludeAbs: Set<string> = new Set()
+    excludeAbs: Set<string> = new Set(),
+    pluginFingerprint = ""
   ): string {
     const hash = crypto.createHash("sha256");
     hash.update(`flags:${enableStudioBridge ? "bridge" : "plain"}`);
+    // A plugin's declarative components are shared inputs of every route, so
+    // editing its manifest must invalidate the cached fragments.
+    hash.update(`plugins:${pluginFingerprint}`);
     const routeRel = path.relative(projectDir, routeAbs).replace(/\\/g, "/");
     let routeHash = "unreadable";
     try {
@@ -8630,6 +9234,21 @@ export class ProjectPipeline {
       }
     }
 
+    // EXT-01: declarative plugin components join the graph before validation,
+    // so pages can use them exactly like a `.nv` component and every route
+    // render (split export, SSR, dev preview) sees them.
+    const pluginComponents = discoverPluginComponents(
+      projectDir,
+      Object.keys(manifest.packages ?? {}),
+      revision
+    );
+    diagnostics.push(...pluginComponents.diagnostics);
+    for (const contribution of pluginComponents.components) {
+      const registry = createComponentRegistry();
+      const registered = registry.register(contribution.spec);
+      diagnostics.push(...registered.diagnostics);
+      if (registered.success) diagnostics.push(...registry.registerInto(graph));
+    }
     const graphValidation = graph.validateGraph(entryComponentName, revision, options.cancellationToken);
     diagnostics.push(...graphValidation.diagnostics);
 
@@ -8755,6 +9374,7 @@ export class ProjectPipeline {
     // runtime can switch the route **without a reload** - the query cache
     // (and with it the fetched data) survives the navigation. A split build
     // (F-07) writes each route as its own file instead.
+    let shellEmitted = false;
     let htmlWithRoutes = html;
     const routeFragments: Record<string, string> = {};
     const renderInputs: Record<string, { key: string; html: string; reused: boolean }> = {};
@@ -8771,6 +9391,22 @@ export class ProjectPipeline {
       for (const file of Object.values(manifest.routes)) {
         if (typeof file === "string" && file.length > 0) siblingRoutes.add(path.resolve(projectDir, file));
       }
+      const pluginFingerprint = discoverPluginComponents(
+        projectDir,
+        Object.keys(manifest.packages ?? {}),
+        revision
+      ).fingerprint;
+      // F-11 v4 (out-of-order streaming): the synchronous half of every route
+      // - resolution, state, cache key - runs before any fragment renders,
+      // so the shell can leave the build first.
+      const plans: Array<{
+        route: string;
+        root: ElementNode;
+        state: Record<string, unknown>;
+        loads: Record<string, string>;
+        key: string;
+        reusable: boolean;
+      }> = [];
       for (const [route, file] of Object.entries(manifest.routes)) {
         if (typeof file !== "string" || file.length === 0) continue;
         const componentName = path.basename(file).replace(/\.nv$/i, "");
@@ -8783,46 +9419,94 @@ export class ProjectPipeline {
         // route file's content, all other parsed sources (shared components)
         // and the HTML-shaping flags. An unchanged key reuses the previous
         // fragment without a render.
-        const routeKey = ProjectPipeline.routeFragmentInputKey(projectDir, routeAbs, options.enableStudioBridge === true, siblingRoutes);
+        const routeKey = ProjectPipeline.routeFragmentInputKey(
+          projectDir,
+          routeAbs,
+          options.enableStudioBridge === true,
+          siblingRoutes,
+          pluginFingerprint
+        );
         const previous = options.previousRouteFragments?.[route];
         const reusable =
           previous !== undefined &&
           previous.key === routeKey &&
           typeof previous.html === "string" &&
           previous.html.length > 0;
-        const routeHtml = reusable
-          ? previous!.html
-          : await compiler.renderNodeAsync(
-              routeRoot,
-              (name: string) => graph.getComponent(name)?.root,
-              0,
-              options.cancellationToken,
-              { visited: 0 },
-              options.enableStudioBridge === true,
-              built.state as Record<string, string | number | boolean>,
-              undefined
-            );
-        renderInputs[route] = { key: routeKey, html: routeHtml, reused: reusable };
-        const info: {
-          src?: string;
-          loads: Record<string, string>;
-          state: Record<string, unknown>;
-        } = { loads: built.loads, state: built.state };
-        if (options.splitRoutes === true) {
-          const fragmentPath = routeFragmentPath(route, routeHtml, usedSlugs);
-          routeFragments[fragmentPath] = routeHtml;
-          info.src = fragmentPath;
-        } else {
-          templates.push(`<template data-nova-route="${escapeHtml(route)}">${routeHtml}</template>`);
+        routeInfos[route] = { loads: built.loads, state: built.state };
+        plans.push({ route, root: routeRoot, state: built.state, loads: built.loads, key: routeKey, reusable });
+      }
+
+      const renderFragment = async (plan: (typeof plans)[number]): Promise<string> => {
+        if (plan.reusable) {
+          const cached = options.previousRouteFragments?.[plan.route]?.html ?? "";
+          renderInputs[plan.route] = { key: plan.key, html: cached, reused: true };
+          return cached;
         }
-        routeInfos[route] = info;
+        const routeHtml = await compiler.renderNodeAsync(
+          plan.root,
+          (name: string) => graph.getComponent(name)?.root,
+          0,
+          options.cancellationToken,
+          { visited: 0 },
+          options.enableStudioBridge === true,
+          plan.state as Record<string, string | number | boolean>,
+          undefined
+        );
+        renderInputs[plan.route] = { key: plan.key, html: routeHtml, reused: false };
+        return routeHtml;
+      };
+
+      const stream = options.streamRoutes;
+      if (stream) {
+        // The shell carries the route registry but no inline templates; each
+        // fragment is then pushed as its render finishes - completion order,
+        // not route order. The caller (streamSsrResponse) serialises the
+        // shell with the page's island bundles before the fragments flow.
+        const script =
+          Object.keys(routeInfos).length > 0
+            ? `<script>window.__nova_routes=${safeJsonForScript(routeInfos)};</script>`
+            : "";
+        const shell = script
+          ? html.includes("</body>")
+            ? html.replace("</body>", `${script}\n</body>`)
+            : html + script
+          : html;
+        await stream.onShell(shell);
+        shellEmitted = true;
+        await Promise.all(
+          plans.map(async (plan) => {
+            const routeHtml = await renderFragment(plan);
+            await stream.onFragment(plan.route, routeHtml, { loads: plan.loads, state: plan.state });
+          })
+        );
+        // The shell was handed to the caller's hook; the returned html keeps
+        // the un-routed page so non-streaming callers stay unaffected.
+        htmlWithRoutes = html;
+      } else {
+        for (const plan of plans) {
+          const routeHtml = await renderFragment(plan);
+          if (options.splitRoutes === true) {
+            const fragmentPath = routeFragmentPath(plan.route, routeHtml, usedSlugs);
+            routeFragments[fragmentPath] = routeHtml;
+            routeInfos[plan.route] = { src: fragmentPath, loads: plan.loads, state: plan.state };
+          } else {
+            templates.push(`<template data-nova-route="${escapeHtml(plan.route)}">${routeHtml}</template>`);
+          }
+        }
+        if (Object.keys(routeInfos).length > 0) {
+          const script = `<script>window.__nova_routes=${safeJsonForScript(routeInfos)};</script>`;
+          htmlWithRoutes = html.includes("</body>")
+            ? html.replace("</body>", `${templates.join("")}\n${script}\n</body>`)
+            : html + templates.join("") + script;
+        }
       }
-      if (Object.keys(routeInfos).length > 0) {
-        const script = `<script>window.__nova_routes=${safeJsonForScript(routeInfos)};</script>`;
-        htmlWithRoutes = html.includes("</body>")
-          ? html.replace("</body>", `${templates.join("")}\n${script}\n</body>`)
-          : html + templates.join("") + script;
-      }
+    }
+
+    // F-11 v4: a project without routes still gets its shell handed to the
+    // streaming hook, so streamSsrResponse emits exactly one chunk.
+    if (options.streamRoutes && !shellEmitted) {
+      await options.streamRoutes.onShell(htmlWithRoutes);
+      htmlWithRoutes = html;
     }
 
     return {
@@ -9157,6 +9841,10 @@ export class ProjectPipeline {
     if (!fs.existsSync(targetOut)) {
       fs.mkdirSync(targetOut, { recursive: true });
     }
+    // F-08: what the previous build managed, so files this one no longer
+    // emits (old hashed fragments/chunks) can be pruned afterwards.
+    const previousManifest = readBuildManifest(targetOut);
+    const emitted = new Set<string>(["index.html"]);
 
     let finalHtml = result.html;
     const buildWarnings: string[] = [];
@@ -9200,6 +9888,7 @@ export class ProjectPipeline {
             const hashedFileName = `${baseName}.${hash8}${ext}`;
             const targetAssetPath = path.join(assetsOut, hashedFileName);
             fs.writeFileSync(targetAssetPath, buf);
+            emitted.add(`assets/${hashedFileName}`);
             const newSrc = `assets/${hashedFileName}`;
             finalHtml = finalHtml.split(m[0]).join(` src="${newSrc}"`);
           }
@@ -9219,12 +9908,14 @@ export class ProjectPipeline {
         const hash8 = crypto.createHash("sha256").update(js).digest("hex").slice(0, 8);
         const chunkName = `nova.${hash8}.js`;
         fs.writeFileSync(path.join(targetOut, chunkName), js, "utf-8");
+        emitted.add(chunkName);
         finalHtml = extracted.html.split("\u0000NOVA_RUNTIME_CHUNK\u0000").join(chunkName);
       }
       for (const [rel, content] of Object.entries(fragments)) {
         const fragmentOut = path.join(targetOut, rel);
         fs.mkdirSync(path.dirname(fragmentOut), { recursive: true });
         fs.writeFileSync(fragmentOut, options.minify ? minifyHtml(content) : content, "utf-8");
+        emitted.add(rel);
       }
     }
 
@@ -9248,7 +9939,12 @@ export class ProjectPipeline {
       }
     }
 
-    // The manifest of everything the export emitted (F-08).
+    // F-08: drop what the previous build generated and this one did not,
+    // then manifest what the artifact now contains.
+    const pruned = pruneStaleBuildFiles(targetOut, previousManifest, emitted);
+    if (pruned.length > 0) {
+      buildWarnings.push(`Removed ${pruned.length} stale file(s) from '${outDir}' (previous build's hashed output).`);
+    }
     writeBuildManifest(targetOut);
 
     return {
@@ -9271,6 +9967,10 @@ export class ProjectPipeline {
     } = {}
   ): Promise<PipelineResult> {
     const targetOut = assertPathInside(projectDir, outDir, "Output directory");
+    // F-08: the previous build's manifest, captured before a replay or a
+    // rebuild writes anything, so stale hashed files can be pruned after.
+    const previousManifest = readBuildManifest(targetOut);
+    const emitted = new Set<string>(["index.html"]);
 
     // F-10: when the sources have not changed since the last export, the
     // cached artifact is replayed and nothing is recompiled. A cache hit is
@@ -9288,6 +9988,10 @@ export class ProjectPipeline {
           }
           const count = await replayIsrCache(projectDir, isrPayload, targetOut);
           if (count > 0) {
+            // A replay can land over a newer build's output; prune what the
+            // replayed artifact does not contain (F-08).
+            const pruned = pruneStaleBuildFiles(targetOut, previousManifest, isrPayload.files);
+            writeBuildManifest(targetOut);
             const warning = `ISR cache hit: ${count} file(s) reused without a rebuild.`;
             return {
               success: true,
@@ -9296,7 +10000,10 @@ export class ProjectPipeline {
               scannedFiles: [],
               totalTokens: 0,
               cached: true,
-              warnings: [warning],
+              warnings:
+                pruned.length > 0
+                  ? [warning, `Removed ${pruned.length} stale file(s) from '${outDir}'.`]
+                  : [warning],
             };
           }
         } catch {
@@ -9348,6 +10055,7 @@ export class ProjectPipeline {
             path.join(targetOut, "assets", "bundles", fileName),
             output.bytes
           );
+          emitted.add(`assets/bundles/${fileName}`);
           return { fileName, bytes: output.bytes };
         });
         // F-54: bundle the shipped model viewer the same way. Its entry is
@@ -9366,6 +10074,7 @@ export class ProjectPipeline {
             path.join(targetOut, "assets", "bundles", viewerFile),
             output.bytes
           );
+          emitted.add(`assets/bundles/${viewerFile}`);
           finalHtml = rewriteModelViewers(finalHtml, viewerFile);
         }
         // F-55: bundle the shipped scene viewer the same way.
@@ -9382,6 +10091,7 @@ export class ProjectPipeline {
             path.join(targetOut, "assets", "bundles", sceneViewerFile),
             output.bytes
           );
+          emitted.add(`assets/bundles/${sceneViewerFile}`);
           finalHtml = rewriteScenes(finalHtml, sceneViewerFile);
         }
       } catch (err) {
@@ -9437,6 +10147,7 @@ export class ProjectPipeline {
             outputDir: targetOut,
             subdir: "images",
           });
+          for (const variant of ladder.variants) emitted.add(variant.path);
           const picture = ladder.pictureHtml.replace(/\s*\n\s*/g, " ").replace(/\s+/g, " ").trim();
           const withPlaceholder = ladder.lqip
             ? picture.replace(
@@ -9479,6 +10190,7 @@ export class ProjectPipeline {
             const hashedFileName = `${baseName}.${hash8}${ext}`;
             const targetAssetPath = path.join(assetsOut, hashedFileName);
             await fs.promises.writeFile(targetAssetPath, buf);
+            emitted.add(`assets/${hashedFileName}`);
             const newSrc = `assets/${hashedFileName}`;
             finalHtml = finalHtml.split(m[0]).join(` src="${newSrc}"`);
           }
@@ -9498,12 +10210,14 @@ export class ProjectPipeline {
         const hash8 = crypto.createHash("sha256").update(js).digest("hex").slice(0, 8);
         const chunkName = `nova.${hash8}.js`;
         await fs.promises.writeFile(path.join(targetOut, chunkName), js, "utf-8");
+        emitted.add(chunkName);
         finalHtml = extracted.html.split("\u0000NOVA_RUNTIME_CHUNK\u0000").join(chunkName);
       }
       for (const [rel, content] of Object.entries(fragments)) {
         const fragmentOut = path.join(targetOut, rel);
         await fs.promises.mkdir(path.dirname(fragmentOut), { recursive: true });
         await fs.promises.writeFile(fragmentOut, options.minify ? minifyHtml(content) : content, "utf-8");
+        emitted.add(rel);
       }
     }
 
@@ -9526,7 +10240,12 @@ export class ProjectPipeline {
       }
     }
 
-    // The manifest of everything the export emitted (F-08).
+    // F-08: drop what the previous build generated and this one did not,
+    // then manifest what the artifact now contains.
+    const pruned = pruneStaleBuildFiles(targetOut, previousManifest, emitted);
+    if (pruned.length > 0) {
+      buildWarnings.push(`Removed ${pruned.length} stale file(s) from '${outDir}' (previous build's hashed output).`);
+    }
     writeBuildManifest(targetOut);
 
     // The fresh artifact becomes the ISR cache with the current source key,
@@ -11916,11 +12635,7 @@ export function renderStudioHtml(appName: string, entryFile: string): string {
         e.dataTransfer.setData('text/plain', elementType);
         e.dataTransfer.effectAllowed = 'copy';
       }
-      if (previewFrame && previewFrame.contentWindow) {
-        try {
-          previewFrame.contentWindow.postMessage({ type: 'nova:parent_drag_start', drag: activeDrag }, '*');
-        } catch {}
-      }
+      sendToPreview({ type: 'nova:parent_drag_start', drag: activeDrag });
     }
 
     function startNodeDrag(e, nodeId) {
@@ -11929,11 +12644,7 @@ export function renderStudioHtml(appName: string, entryFile: string): string {
         e.dataTransfer.setData('text/plain', nodeId);
         e.dataTransfer.effectAllowed = 'move';
       }
-      if (previewFrame && previewFrame.contentWindow) {
-        try {
-          previewFrame.contentWindow.postMessage({ type: 'nova:parent_drag_start', drag: activeDrag }, '*');
-        } catch {}
-      }
+      sendToPreview({ type: 'nova:parent_drag_start', drag: activeDrag });
     }
 
     function endDrag(e) {
@@ -11941,11 +12652,7 @@ export function renderStudioHtml(appName: string, entryFile: string): string {
       document.querySelectorAll('.tree-node').forEach(n => {
         n.classList.remove('dragging', 'drop-before', 'drop-after', 'drop-inside');
       });
-      if (previewFrame && previewFrame.contentWindow) {
-        try {
-          previewFrame.contentWindow.postMessage({ type: 'nova:parent_drag_end' }, '*');
-        } catch {}
-      }
+      sendToPreview({ type: 'nova:parent_drag_end' });
     }
 
     const treeContainer = document.getElementById('tree-container');
@@ -11961,6 +12668,61 @@ export function renderStudioHtml(appName: string, entryFile: string): string {
     const tabBtnTheme = document.getElementById('tab-btn-theme');
     const routePillsContainer = document.getElementById('route-pills-container');
     const previewFrame = document.getElementById('preview-frame');
+    // GAP-SEC-04 Phase B: with ?desktop=1 (the Tauri shell) the preview runs
+    // in its own window and origin; the Studio talks to it through the
+    // server relay instead of the embedded iframe.
+    const desktopPreview = /(?:\\?|&)desktop=1(?:&|$)/.test(window.location.search);
+    if (desktopPreview) {
+      previewFrame.style.display = 'none';
+      const note = document.createElement('div');
+      note.id = 'desktop-preview-note';
+      note.style.cssText = 'position:absolute;inset:0;display:flex;align-items:center;justify-content:center;color:#94a3b8;font-size:0.9rem;text-align:center;padding:2rem;pointer-events:none;';
+      note.textContent = 'The preview is open in its own window. Click elements there to edit them here.';
+      if (previewFrame.parentElement) previewFrame.parentElement.appendChild(note);
+    }
+    function sendToPreview(msg) {
+      if (desktopPreview) {
+        fetch('/__nova_preview/send', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ role: 'studio', message: msg })
+        }).catch(function () {});
+        return;
+      }
+      if (previewFrame && previewFrame.contentWindow) {
+        previewFrame.contentWindow.postMessage(msg, '*');
+      }
+    }
+    if (desktopPreview) {
+      try {
+        const relay = new EventSource('/__nova_preview/events?role=studio');
+        relay.onmessage = function (event) {
+          let msg;
+          try { msg = JSON.parse(event.data); } catch (err) { return; }
+          if (msg.type === 'nova:overflow_result') {
+            applyOverflowBadge(!!msg.overX, !!msg.overY);
+            return;
+          }
+          // Reuse the iframe message handler verbatim: relay messages are
+          // dispatched as if they came from the embedded preview.
+          try {
+            window.dispatchEvent(new MessageEvent('message', {
+              data: msg,
+              origin: window.location.origin,
+              source: previewFrame.contentWindow
+            }));
+          } catch (err) {}
+        };
+      } catch (err) {}
+    }
+
+    function reloadPreview() {
+      if (desktopPreview) {
+        sendToPreview({ type: 'nova:reload' });
+        return;
+      }
+      if (previewFrame) previewFrame.src = previewFrame.src;
+    }
 
     // Blur-up placeholders in the preview (LQIP): every local image of the
     // preview asks the server for a tiny placeholder and shows it, on top of
@@ -12301,7 +13063,7 @@ export function renderStudioHtml(appName: string, entryFile: string): string {
             }, 1500);
           }
           loadProject();
-          if (previewFrame) previewFrame.src = previewFrame.src;
+          reloadPreview();
         } else {
           showEditorDiagnostics(data.diagnostics || [{ message: data.error || 'Syntax error' }]);
           if (btn) btn.textContent = 'Fix Error';
@@ -12377,7 +13139,7 @@ export function renderStudioHtml(appName: string, entryFile: string): string {
           showEditorDiagnostics(data.diagnostics || []);
           hideSourceConflict();
           loadProject();
-          if (previewFrame) previewFrame.src = previewFrame.src;
+          reloadPreview();
         } else if (data.conflict) {
           showSourceConflict(data);
         } else {
@@ -12543,11 +13305,7 @@ export function renderStudioHtml(appName: string, entryFile: string): string {
         }
 
         // Query preview frame for its live state snapshot
-        if (previewFrame && previewFrame.contentWindow) {
-          try {
-            previewFrame.contentWindow.postMessage({ type: 'nova:get_state' }, '*');
-          } catch {}
-        }
+        sendToPreview({ type: 'nova:get_state' });
       } catch (err) {
         console.error('Failed to load project:', err);
       }
@@ -12738,9 +13496,7 @@ export function renderStudioHtml(appName: string, entryFile: string): string {
       selectedId = id;
       renderTree();
       renderInspector();
-      if (previewFrame && previewFrame.contentWindow) {
-        previewFrame.contentWindow.postMessage({ type: 'nova:highlight', id }, '*');
-      }
+      sendToPreview({ type: 'nova:highlight', id: id });
     }
 
     function renderInspector() {
@@ -13238,9 +13994,7 @@ export function renderStudioHtml(appName: string, entryFile: string): string {
               }
             }, 2000);
           }
-          if (previewFrame) {
-            previewFrame.src = previewFrame.src;
-          }
+          reloadPreview();
         }
       } catch (err) {
         console.error('Failed to save theme settings:', err);
@@ -13478,7 +14232,13 @@ export function renderStudioHtml(appName: string, entryFile: string): string {
 
     function scrubMotion(percent) {
       const anim = motionDoc.animations[selectedAnimIndex];
-      if (!anim || !previewFrame || !previewFrame.contentWindow) return;
+      if (!anim || !previewFrame) return;
+      const duration = typeof anim.duration === 'number' ? anim.duration : (parseFloat(anim.duration) || 0.3) * 1000;
+      const css = motionPreviewCss() + ' [data-nova-id] { animation: ' + motionKeyframesName(anim.name) + ' ' + duration + 'ms ' + (anim.easing || 'ease') + ' both; animation-delay: -' + (percent / 100 * duration) + 'ms; animation-play-state: paused; }';
+      if (desktopPreview) {
+        sendToPreview({ type: 'nova:motion_scrub', css: css });
+        return;
+      }
       const doc = previewFrame.contentDocument;
       if (!doc) return;
       let styleEl = doc.getElementById('__nova_motion_scrub');
@@ -13487,8 +14247,7 @@ export function renderStudioHtml(appName: string, entryFile: string): string {
         styleEl.id = '__nova_motion_scrub';
         doc.head.appendChild(styleEl);
       }
-      const duration = typeof anim.duration === 'number' ? anim.duration : (parseFloat(anim.duration) || 0.3) * 1000;
-      styleEl.textContent = motionPreviewCss() + ' [data-nova-id] { animation: ' + motionKeyframesName(anim.name) + ' ' + duration + 'ms ' + (anim.easing || 'ease') + ' both; animation-delay: -' + (percent / 100 * duration) + 'ms; animation-play-state: paused; }';
+      styleEl.textContent = css;
       if (motionPreviewTimer) clearTimeout(motionPreviewTimer);
       motionPreviewTimer = setTimeout(function () {
         if (styleEl && styleEl.parentNode) styleEl.parentNode.removeChild(styleEl);
@@ -13601,14 +14360,10 @@ export function renderStudioHtml(appName: string, entryFile: string): string {
       for (const k in targetSnapshot) {
         liveState[k] = targetSnapshot[k];
       }
-      if (previewFrame && previewFrame.contentWindow) {
-        try {
-          previewFrame.contentWindow.postMessage({
-            type: 'nova:time_travel',
-            state: targetSnapshot
-          }, '*');
-        } catch {}
-      }
+      sendToPreview({
+        type: 'nova:time_travel',
+        state: targetSnapshot
+      });
       if (activeInspectorTab === 'timeline') {
         renderTimelineInspector();
       } else if (activeInspectorTab === 'state') {
@@ -13716,7 +14471,9 @@ export function renderStudioHtml(appName: string, entryFile: string): string {
       document.querySelectorAll('.route-pill').forEach(pill => {
         pill.classList.toggle('active', pill.getAttribute('data-route') === route);
       });
-      if (previewFrame) {
+      if (desktopPreview) {
+        sendToPreview({ type: 'nova:navigate', route: route });
+      } else if (previewFrame) {
         previewFrame.src = route;
       }
       if (projectRoutes && projectRoutes[route]) {
@@ -13769,13 +14526,7 @@ export function renderStudioHtml(appName: string, entryFile: string): string {
       if (activeInspectorTab === 'state') {
         renderStateInspector();
       }
-      if (previewFrame && previewFrame.contentWindow) {
-        try {
-          previewFrame.contentWindow.postMessage({ type: 'nova:set_state', key, value: val }, '*');
-        } catch (err) {
-          console.error('Failed to dispatch nova:set_state to canvas:', err);
-        }
-      }
+      sendToPreview({ type: 'nova:set_state', key: key, value: val });
     }
 
     function renderSelect(id, current, options, onchange) {
@@ -15166,7 +15917,7 @@ export function renderStudioHtml(appName: string, entryFile: string): string {
             currentThemeTokens = data.themeTokens || tokens;
             if (Array.isArray(data.fonts)) currentFonts = data.fonts;
             saveBtn.textContent = 'Saved';
-            if (previewFrame) previewFrame.src = previewFrame.src;
+            reloadPreview();
             setTimeout(function () { saveBtn.textContent = 'Save to project'; }, 1200);
           } else {
             saveBtn.textContent = 'Save to project';
@@ -15419,7 +16170,7 @@ export function renderStudioHtml(appName: string, entryFile: string): string {
 
       // SSE listener for live asset updates (AST-01 watch mode)
       if (!window.__novaAssetsEventSource) {
-        const es = new EventSource('/__nova_api/assets/watch');
+        const es = new EventSource('/__nova_api/assets/watch' + (window.__NOVA_CAPABILITY__ ? '?capability=' + encodeURIComponent(window.__NOVA_CAPABILITY__) : ''));
         es.onmessage = function (ev) {
           try {
             const msg = JSON.parse(ev.data);
@@ -15594,10 +16345,24 @@ export function renderStudioHtml(appName: string, entryFile: string): string {
       updateCanvasSimulator();
     }
 
-    function detectPreviewOverflow() {
-      const frame = document.getElementById('preview-frame');
+    function applyOverflowBadge(overX, overY) {
       const badge = document.getElementById('overflow-badge');
-      if (!frame || !badge) return;
+      if (!badge) return;
+      if (overX || overY) {
+        badge.style.display = 'inline-flex';
+        badge.textContent = 'Overflow ' + (overX ? 'X' : '') + (overY ? 'Y' : '');
+      } else {
+        badge.style.display = 'none';
+      }
+    }
+
+    function detectPreviewOverflow() {
+      if (desktopPreview) {
+        sendToPreview({ type: 'nova:overflow_query' });
+        return;
+      }
+      const frame = document.getElementById('preview-frame');
+      if (!frame) return;
       let overX = false;
       let overY = false;
       try {
@@ -15609,12 +16374,7 @@ export function renderStudioHtml(appName: string, entryFile: string): string {
       } catch (e) {
         return;
       }
-      if (overX || overY) {
-        badge.style.display = 'inline-flex';
-        badge.textContent = 'Overflow ' + (overX ? 'X' : '') + (overY ? 'Y' : '');
-      } else {
-        badge.style.display = 'none';
-      }
+      applyOverflowBadge(overX, overY);
     }
 
     function onCustomDimensionInput() {
@@ -15766,6 +16526,10 @@ export function renderStudioHtml(appName: string, entryFile: string): string {
     btnUndo.onclick = triggerUndo;
     btnRedo.onclick = triggerRedo;
     btnRefresh.onclick = () => {
+      if (desktopPreview) {
+        sendToPreview({ type: 'nova:reload' });
+        return;
+      }
       previewFrame.src = previewFrame.src;
     };
 
@@ -15874,14 +16638,12 @@ export function renderStudioHtml(appName: string, entryFile: string): string {
           applyOp({ type: 'set_attribute', targetId: e.data.id, key: key, value: e.data.text.slice(0, 4000) }).catch(function () {});
         }
       } else if (e.data.type === 'nova:bridge_ready') {
-        if (selectedId && previewFrame && previewFrame.contentWindow) {
-          previewFrame.contentWindow.postMessage({ type: 'nova:highlight', id: selectedId }, '*');
+        if (selectedId) {
+          sendToPreview({ type: 'nova:highlight', id: selectedId });
         } else if (e.data.selectedId) {
           selectNode(e.data.selectedId);
         }
-        if (previewFrame && previewFrame.contentWindow) {
-          previewFrame.contentWindow.postMessage({ type: 'nova:get_state' }, '*');
-        }
+        sendToPreview({ type: 'nova:get_state' });
       } else if (e.data.type === 'nova:state_mutation') {
         if (typeof e.data.key === 'string' && e.data.key !== '__proto__' && e.data.key !== 'constructor' && e.data.key !== 'prototype') {
           liveState[e.data.key] = e.data.value;
@@ -15945,7 +16707,9 @@ export function renderStudioHtml(appName: string, entryFile: string): string {
       } else if (e.data.type === 'nova:contextmenu') {
         if (typeof e.data.id === 'string' && e.data.id) {
           selectNode(e.data.id);
-          const rect = previewFrame && previewFrame.getBoundingClientRect
+          const rect = desktopPreview
+            ? { left: 0, top: 0 }
+            : previewFrame && previewFrame.getBoundingClientRect
             ? previewFrame.getBoundingClientRect()
             : { left: 0, top: 0 };
           showMediaMenu(e.data.id, rect.left + (Number(e.data.x) || 0), rect.top + (Number(e.data.y) || 0), e.data);
@@ -15955,8 +16719,8 @@ export function renderStudioHtml(appName: string, entryFile: string): string {
 
     if (previewFrame) {
       previewFrame.addEventListener('load', () => {
-        if (selectedId && previewFrame.contentWindow) {
-          previewFrame.contentWindow.postMessage({ type: 'nova:highlight', id: selectedId }, '*');
+        if (selectedId && !desktopPreview) {
+          sendToPreview({ type: 'nova:highlight', id: selectedId });
         }
       });
     }
@@ -16583,6 +17347,10 @@ export class DevServer {
   private readonly capabilityTokens = new Map<string, { issuedAt: number; expiresAt: number }>();
   /** F-31: opt-in — until `enableCapabilityGating`, the Studio API stays open (tests rely on it). */
   private capabilityGating = false;
+  /** GAP-SEC-04 Phase B: require the token on reads as well, not only mutations. */
+  private capabilityGateReads = false;
+  /** GAP-SEC-04 Phase B: the Studio <-> separate-preview relay (SSE + POST). */
+  private readonly previewRelay = new Map<"studio" | "preview", Set<http.ServerResponse>>();
   private capabilityDenied = 0;
   /** F-67 v1: the bounded replay sessions of this server run. */
   private readonly replaySessions: ReplaySession[] = [];
@@ -16637,11 +17405,12 @@ export class DevServer {
   private static readonly CAPABILITY_TTL_MS = 12 * 60 * 60 * 1000;
 
   /** Opt in: generate the Studio's capability token. */
-  public enableCapabilityGating(): void {
+  public enableCapabilityGating(options: { gateReads?: boolean } = {}): void {
     if (this.capabilityTokens.size === 0) {
       this.issueCapabilityToken();
     }
     this.capabilityGating = true;
+    if (options.gateReads === true) this.capabilityGateReads = true;
   }
 
   /**
@@ -16743,7 +17512,14 @@ export class DevServer {
     if (!this.capabilityGating) return null;
     this.pruneCapabilityTokens();
     const header = req.headers["x-nova-capability"];
-    const token = typeof header === "string" ? header : Array.isArray(header) ? header[0] : undefined;
+    let token = typeof header === "string" ? header : Array.isArray(header) ? header[0] : undefined;
+    if (!token && req.method === "GET") {
+      // EventSource cannot set headers; the Studio passes the token in the
+      // query string for its read-only watch stream.
+      try {
+        token = new URL(req.url ?? "/", "http://127.0.0.1").searchParams.get("capability") ?? undefined;
+      } catch {}
+    }
     if (token) {
       const meta = this.capabilityTokens.get(token);
       if (meta) {
@@ -16769,6 +17545,97 @@ export class DevServer {
     });
     res.end(JSON.stringify({ success: false, error: denial.error }));
     return true;
+  }
+
+  /**
+   * GAP-SEC-04 Phase B / F-76: a tiny relay between the Studio and the
+   * preview when they run in separate windows. The preview gets its own
+   * origin (the sidecar's proxy), so BroadcastChannel and direct DOM access
+   * do not cross; the relay only carries canvas messages, never project data.
+   * It is deliberately outside `/__nova_api/`, so the preview never needs -
+   * and never gets - a capability token.
+   */
+  private async handlePreviewRelay(
+    req: http.IncomingMessage,
+    res: http.ServerResponse,
+    urlPath: string
+  ): Promise<boolean> {
+    if (urlPath === "/__nova_preview/events") {
+      if (req.method !== "GET") {
+        res.writeHead(405, { Allow: "GET" });
+        res.end();
+        return true;
+      }
+      const role = new URL(req.url ?? "/", "http://127.0.0.1").searchParams.get("role");
+      if (role !== "studio" && role !== "preview") {
+        res.writeHead(400, { "Content-Type": "text/plain; charset=utf-8" });
+        res.end("role must be 'studio' or 'preview'");
+        return true;
+      }
+      res.writeHead(200, {
+        "Content-Type": "text/event-stream",
+        "Cache-Control": "no-cache",
+        Connection: "keep-alive",
+      });
+      res.write(": connected\n\n");
+      let clients = this.previewRelay.get(role);
+      if (!clients) {
+        clients = new Set();
+        this.previewRelay.set(role, clients);
+      }
+      clients.add(res);
+      req.on("close", () => {
+        clients?.delete(res);
+      });
+      return true;
+    }
+
+    if (urlPath === "/__nova_preview/send") {
+      if (req.method !== "POST") {
+        res.writeHead(405, { Allow: "POST" });
+        res.end();
+        return true;
+      }
+      const length = Number(req.headers["content-length"] ?? 0);
+      if (Number.isFinite(length) && length > 64 * 1024) {
+        res.writeHead(413, { "Content-Type": "text/plain; charset=utf-8" });
+        res.end("message too large");
+        return true;
+      }
+      let body: unknown;
+      try {
+        body = await readJsonBody(req);
+      } catch {
+        res.writeHead(400, { "Content-Type": "text/plain; charset=utf-8" });
+        res.end("invalid JSON");
+        return true;
+      }
+      const envelope = body as { role?: unknown; message?: unknown } | null;
+      const role = envelope?.role;
+      const message = envelope?.message as { type?: unknown } | undefined;
+      if (
+        (role !== "studio" && role !== "preview") ||
+        !message ||
+        typeof message !== "object" ||
+        typeof message.type !== "string"
+      ) {
+        res.writeHead(400, { "Content-Type": "text/plain; charset=utf-8" });
+        res.end("expected { role, message: { type } }");
+        return true;
+      }
+      const target = role === "studio" ? "preview" : "studio";
+      const payload = `data: ${JSON.stringify(message)}\n\n`;
+      for (const client of this.previewRelay.get(target) ?? []) {
+        try {
+          client.write(payload);
+        } catch {}
+      }
+      res.writeHead(204);
+      res.end();
+      return true;
+    }
+
+    return false;
   }
 
   /** The analytics snapshot (F-35) for the observability endpoints. */
@@ -17312,6 +18179,25 @@ export class DevServer {
                 "so the server only accepts API calls that come from the Studio.",
             })
           );
+          return;
+        }
+
+        // GAP-SEC-04 Phase B: the canvas relay for a separate preview window.
+        if (parsedUrl === "/__nova_preview/events" || parsedUrl === "/__nova_preview/send") {
+          if (await this.handlePreviewRelay(req, res, parsedUrl))           return;
+        }
+
+        // GAP-SEC-04 Phase B: with the separate preview the preview runs on a
+        // different origin, so a capability token is required for *reads* too
+        // (defense in depth if an origin boundary is ever weakened).
+        if (
+          isApiRoute &&
+          this.capabilityGating &&
+          this.capabilityGateReads &&
+          !recorderIngestion &&
+          req.method !== "OPTIONS" &&
+          this.maybeRespondCapability(req, res)
+        ) {
           return;
         }
 

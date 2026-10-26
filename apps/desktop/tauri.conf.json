@@ -17,6 +17,7 @@
     "active": true,
     "targets": ["msi", "nsis"],
     "icon": ["icons/icon.ico"],
+    "resources": ["runtime/**/*"],
     "windows": {
       "nsis": {
         "installMode": "currentUser"

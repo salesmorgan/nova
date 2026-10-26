@@ -1,0 +1,177 @@
+/**
+ * The sidecar's body, separated from the process entry so the packaged build
+ * can bundle it (GAP-PKG-01 Phase 2).
+ *
+ * The contract with the shell:
+ * - one line of JSON on stdout when the server is ready:
+ *   `{"type":"ready","port":3000,"studio":"http://127.0.0.1:3000/__nova_studio"}`
+ * - optionally one line about an available update (F-76):
+ *   `{"type":"update","available":true,"version":"0.2.0",...}`
+ * - one line of JSON on stdout when the server stops: `{"type":"stopped"}`
+ * - the process exits when the server stops (the shell watches it).
+ */
+
+import * as http from "node:http";
+import * as path from "node:path";
+
+export function parseSidecarArgs(argv) {
+  const options = { projectDir: process.cwd(), port: 0, applyUpdate: false };
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === "--port") {
+      const value = Number(argv[++i]);
+      if (Number.isInteger(value) && value >= 0 && value <= 65535) options.port = value;
+    } else if (arg === "--apply-update") {
+      options.applyUpdate = true;
+    } else if (!arg.startsWith("--")) {
+      options.projectDir = path.resolve(arg);
+    }
+  }
+  return options;
+}
+
+/**
+ * The preview's own origin (GAP-SEC-04 Phase B).
+ *
+ * The Studio is served by the DevServer on 127.0.0.1:PORT. The separate
+ * preview window must not share that origin, or its page could read the
+ * Studio's DOM/token. This proxy listens on a second loopback port and
+ * forwards only the previewable surface (pages, assets, HMR and the canvas
+ * relay); the Studio shell and the project API are never proxied. The browser
+ * then enforces the origin boundary for real, and the Studio API additionally
+ * requires its capability token on every call.
+ */
+function startPreviewProxy(targetPort) {
+  const blocked = (urlPath) =>
+    urlPath.startsWith("/__nova_api/") || urlPath === "/__nova_studio" || urlPath === "/studio";
+  const server = http.createServer((req, res) => {
+    const urlPath = (req.url ?? "/").split("?")[0];
+    // The consented recorders (F-67 replay, F-35 analytics) ingest from the
+    // previewed page itself; they are the only API calls the preview needs.
+    const recorder =
+      req.method === "POST" &&
+      (urlPath === "/__nova_api/replay" || urlPath === "/__nova_api/analytics");
+    if (blocked(urlPath) && !recorder) {
+      res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
+      res.end("not found");
+      return;
+    }
+    const headers = { ...req.headers, host: `127.0.0.1:${targetPort}` };
+    // The DevServer rejects untrusted Origins; the proxy is the trusted
+    // boundary and the preview's own origin is not the server's.
+    delete headers.origin;
+    const upstream = http.request(
+      { host: "127.0.0.1", port: targetPort, path: req.url, method: req.method, headers },
+      (upstreamRes) => {
+        res.writeHead(upstreamRes.statusCode ?? 502, upstreamRes.headers);
+        upstreamRes.pipe(res);
+      }
+    );
+    upstream.on("error", () => {
+      if (!res.headersSent) {
+        res.writeHead(502, { "Content-Type": "text/plain; charset=utf-8" });
+      }
+      res.end("preview proxy could not reach the server");
+    });
+    req.pipe(upstream);
+  });
+  return new Promise((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", () => {
+      const address = server.address();
+      const port = typeof address === "object" && address ? address.port : 0;
+      resolve({
+        port,
+        close: () => new Promise((done) => server.close(() => done())),
+      });
+    });
+  });
+}
+
+function emit(payload) {
+  process.stdout.write(`${JSON.stringify(payload)}\n`);
+}
+
+/**
+ * Starts the DevServer, reports the port, optionally checks the signed update
+ * manifest, and stops on SIGINT/SIGTERM.
+ *
+ * @param {new () => { start(dir: string, port: number): Promise<number>, stop(): Promise<void> }} DevServer
+ * @param {{
+ *   argv?: string[],
+ *   updateCheck?: (options: object) => Promise<{available: boolean, version: string, platform: string, notes?: string}>,
+ *   updateApply?: (options: object) => Promise<unknown>,
+ * }} [hooks]
+ */
+export async function runSidecar(DevServer, hooks = {}) {
+  const options = parseSidecarArgs(hooks.argv ?? process.argv.slice(2));
+  const server = new DevServer();
+
+  let port;
+  try {
+    port = await server.start(options.projectDir, options.port);
+  } catch (err) {
+    emit({ type: "error", message: err instanceof Error ? err.message : String(err) });
+    process.exit(1);
+  }
+
+  // GAP-SEC-04 Phase B: the preview gets its own origin, and the Studio API
+  // requires its capability token for reads as well as writes.
+  server.enableCapabilityGating({ gateReads: true });
+  const previewProxy = await startPreviewProxy(port);
+
+  emit({
+    type: "ready",
+    port,
+    studio: `http://127.0.0.1:${port}/__nova_studio`,
+    preview: `http://127.0.0.1:${previewProxy.port}/`,
+  });
+
+  // F-76: auto-update. The check runs in the background; a failure never
+  // stops the editor (an offline machine is not a broken install).
+  const manifestUrl = process.env.NOVA_UPDATE_MANIFEST;
+  const publicKey = process.env.NOVA_UPDATE_PUBLIC_KEY;
+  if (manifestUrl && publicKey && hooks.updateCheck) {
+    void (async () => {
+      try {
+        const check = await hooks.updateCheck({
+          manifestUrl,
+          publicKey,
+          currentVersion: process.env.NOVA_VERSION ?? "0.0.0",
+          allowUnsigned: process.env.NOVA_UPDATE_ALLOW_UNSIGNED === "1",
+        });
+        if (check.available) {
+          emit({ type: "update", available: true, version: check.version, platform: check.platform, notes: check.notes });
+          if (process.env.NOVA_AUTO_UPDATE === "1" && hooks.updateApply) {
+            await hooks.updateApply({
+              manifestUrl,
+              publicKey,
+              currentVersion: process.env.NOVA_VERSION ?? "0.0.0",
+              apply: true,
+              allowUnsigned: process.env.NOVA_UPDATE_ALLOW_UNSIGNED === "1",
+            });
+          }
+        }
+      } catch (err) {
+        emit({ type: "update", available: false, error: err instanceof Error ? err.message : String(err) });
+      }
+    })();
+  }
+
+  const shutdown = async () => {
+    try {
+      await previewProxy.close();
+    } catch {}
+    try {
+      await server.stop();
+    } catch {
+      // The shell is going away anyway.
+    }
+    emit({ type: "stopped" });
+    process.exit(0);
+  };
+
+  process.on("SIGINT", () => void shutdown());
+  process.on("SIGTERM", () => void shutdown());
+  return { port, previewPort: previewProxy.port, server };
+}

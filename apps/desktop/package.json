@@ -6,7 +6,14 @@
   "scripts": {
     "shell:dev": "tauri dev",
     "shell:build": "tauri build",
-    "sidecar": "node sidecar/nova-sidecar.mjs"
+    "sidecar": "node sidecar/nova-sidecar.mjs",
+    "runtime:build": "node scripts/package-runtime.mjs",
+    "installer:build": "node scripts/build-installer.mjs",
+    "installer:build:unsigned": "node scripts/build-installer.mjs --unsigned",
+    "update:sign": "node scripts/sign-update-manifest.mjs",
+    "cert:dev": "powershell -ExecutionPolicy Bypass -File scripts/dev-certificate.ps1",
+    "update:key": "node scripts/dev-update-key.mjs",
+    "update:host": "node scripts/serve-update-manifest.mjs"
   },
   "devDependencies": {
     "@tauri-apps/cli": "^2.0.0"

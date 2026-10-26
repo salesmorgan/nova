@@ -1,0 +1,47 @@
+# Changelog
+
+All notable changes to Nova are documented here. Format based on
+[Keep a Changelog](https://keepachangelog.com/); this project has not
+versioned releases yet, so everything lands under Unreleased.
+
+## [Unreleased]
+
+### Added
+- **Out-of-order streaming SSR (F-11 v4).** SSR rules may carry a
+  `stream` render alongside the string `render`; the ProdServer answers those
+  routes progressively - the page shell (route registry + client stream shim,
+  no inline templates) leaves first, and each route fragment flows as its own
+  script chunk the moment its render finishes, in completion order. These
+  responses have no `content-length` and no etag cache; a mid-stream failure
+  destroys the connection while a pre-shell failure is a 500. `nova dev --ssr`
+  exposes this by default (selectable per pattern), and the string-render
+  path (etag / If-None-Match / 304 / concurrent single-flight) is unchanged.
+- **Plugin page contributions (GAP-EXT-01).** A plugin's manifest may declare
+  `contributes.components`; usable components are discovered, registered on
+  the project graph (deduplicated, stamped into route-fragment and ISR cache
+  keys) and render like any custom component. Malformed manifests, mismatched
+  `apiVersion` (supports v1) and invalid specs surface as warnings with
+  diagnostics instead of blocking the build.
+- **Preview-origin isolation (GAP-SEC-04 Phase B) for the desktop shell.**
+  The preview webview loads through a sidecar proxy on a second loopback
+  port; `/__nova_api/*` and the Studio surfaces are blocked there (only the
+  page-side recorder POSTs pass) while the Studio keeps full access on the
+  DevServer origin. The cross-origin DOM bridge now travels over a server
+  relay (`POST /__nova_preview/send` + `EventSource
+  /__nova_preview/events?role=...`), so selection, drag, highlight, scroll
+  and navigate commands work when the preview runs in its own Tauri window.
+- **Local cert / update-signing tooling** for the desktop shell:
+  `pnpm cert:dev` (self-signed code-signing certificate + PFX export),
+  `pnpm update:key` (Ed25519 signing key under `apps/desktop/.secrets/`),
+  and `pnpm update:host` (build + sign `latest.json` and serve installers
+  for a true end-to-end `nova update` check with a fake current version).
+- **Perf budget harness** (`pnpm bench:perf`): asserts the desktop sidecar's
+  idle memory/CPU and the save-to-diagnostics latency budget from
+  `docs/PERFORMANCE_BUDGET.md` (observed this cycle: ~46.5 MB idle RSS,
+  0.0% idle CPU, 7.2 ms p95 save-to-diagnostics).
+
+### Unchanged on purpose
+- The embedded preview iframe path (Studio inside the browser and the
+  Playwright suite) still uses `postMessage`; the relay is desktop-only.
+  Integer-bearing Studio endpoints keep their origin gating; motion, media,
+  assets and analytics endpoints behave as before.

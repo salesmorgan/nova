@@ -28,7 +28,7 @@ function tmpProject(): string {
 }
 
 /** Start the sidecar and wait for its ready line. */
-function startSidecar(dir: string): Promise<{ port: number; studio: string; proc: ChildProcess }> {
+function startSidecar(dir: string): Promise<{ port: number; studio: string; preview: string; proc: ChildProcess }> {
   return new Promise((resolve, reject) => {
     const proc = spawn(process.execPath, [SIDECAR, dir], { stdio: ["ignore", "pipe", "pipe"] });
     child = proc;
@@ -42,7 +42,7 @@ function startSidecar(dir: string): Promise<{ port: number; studio: string; proc
       const line = buffer.slice(0, newline);
       try {
         const ready = JSON.parse(line);
-        resolve({ port: ready.port, studio: ready.studio, proc });
+        resolve({ port: ready.port, studio: ready.studio, preview: ready.preview, proc });
       } catch (err) {
         reject(new Error(`the sidecar reported something unexpected: ${line}`));
       }
@@ -88,6 +88,71 @@ describe("PKG-01: the desktop sidecar", () => {
     expect(res.status).toBe(200);
     const html = await res.text();
     expect(html).toContain("hi");
+  }, 40000);
+
+  it.skipIf(!sidecarAvailable)("runs the preview on its own origin that cannot reach the Studio API (GAP-SEC-04 Phase B)", async () => {
+    projectDir = tmpProject();
+    const { port, preview } = await startSidecar(projectDir);
+
+    expect(preview).toMatch(/^http:\/\/127\.0\.0\.1:\d+\/$/);
+    const previewPort = Number(new URL(preview).port);
+    expect(previewPort).not.toBe(port);
+
+    // The preview surface is served on the proxy origin.
+    const page = await fetch(preview);
+    expect(page.status).toBe(200);
+    expect(await page.text()).toContain("hi");
+
+    // The Studio shell and the project API are not proxied: the preview origin
+    // cannot even attempt them, whatever a page there would do.
+    const studio = await fetch(`${preview}__nova_studio`);
+    expect(studio.status).toBe(404);
+    const api = await fetch(`${preview}__nova_api/project`);
+    expect(api.status).toBe(404);
+
+    // The DevServer itself now requires the capability token for reads too.
+    const untokened = await fetch(`http://127.0.0.1:${port}/__nova_api/project`);
+    expect(untokened.status).toBe(401);
+
+    // The Studio page still carries its token.
+    const studioRes = await fetch(`http://127.0.0.1:${port}/__nova_studio`);
+    expect(studioRes.status).toBe(200);
+    expect(await studioRes.text()).toContain("__NOVA_CAPABILITY__");
+  }, 40000);
+
+  it.skipIf(!sidecarAvailable)("relays canvas messages between the Studio and the separate preview", async () => {
+    projectDir = tmpProject();
+    const { port, preview } = await startSidecar(projectDir);
+
+    // The preview subscribes through its own origin (the proxy forwards).
+    const events = await fetch(`${preview}__nova_preview/events?role=preview`);
+    expect(events.status).toBe(200);
+    const reader = events.body!.getReader();
+    const first = await reader.read();
+    expect(Buffer.from(first.value!).toString()).toContain(": connected");
+
+    const received = new Promise<string>((resolve) => {
+      void (async () => {
+        for (;;) {
+          const chunk = await reader.read();
+          if (chunk.done) return;
+          const text = Buffer.from(chunk.value!).toString();
+          if (text.startsWith("data:")) resolve(text.trim());
+        }
+      })();
+    });
+
+    // The Studio sends through the DevServer origin.
+    const send = await fetch(`http://127.0.0.1:${port}/__nova_preview/send`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ role: "studio", message: { type: "nova:highlight", id: "e1" } }),
+    });
+    expect(send.status).toBe(204);
+
+    const message = await received;
+    expect(JSON.parse(message.slice(5))).toEqual({ type: "nova:highlight", id: "e1" });
+    await reader.cancel();
   }, 40000);
 
   it.skipIf(!sidecarAvailable)("stops when it is asked to", async () => {

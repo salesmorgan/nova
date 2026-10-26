@@ -30,6 +30,7 @@ import {
   processMediaToAsset,
   removeBackgroundToAsset,
   renderSsrPage,
+  streamSsrResponse,
 } from "@nova/web-engine";
 import type { PipelineResult, ApplyFixResult, RemoveBackgroundResult } from "@nova/web-engine";
 import {
@@ -633,6 +634,8 @@ export interface CommandResult {
    * incremental export (undefined everywhere else).
    */
   routeFragmentInputs?: Record<string, { key: string; html: string; reused: boolean }>;
+  /** F-08/F-10: non-fatal export warnings (stale files pruned, cache reused). */
+  warnings?: string[];
 }
 
 /**
@@ -942,7 +945,13 @@ export async function exportProjectResultAsync(
     const flagStr = flags.length > 0 ? ` (${flags.join(", ")})` : "";
 
     console.log(`\n  Export complete! Production build emitted to '${outDir}/index.html'${flagStr}\n`);
-    return { exitCode: 0, ok: true, routeFragmentInputs: result.routeFragmentInputs };
+    return {
+      exitCode: 0,
+      ok: true,
+      cached: result.cached,
+      routeFragmentInputs: result.routeFragmentInputs,
+      warnings: result.warnings,
+    };
   } catch (err) {
     console.error(`Export failed: ${String(err)}`);
     // The export failed for a platform reason (BUILD-5003).
@@ -999,14 +1008,16 @@ export async function serveProject(
       return 1;
     }
   }
-  // F-11 v3: SSR renders are computed per request; the ProdServer itself
+  // F-11 v3/v4: SSR renders are computed per request; the ProdServer itself
   // coalesces concurrent requests for the same path, so the hook stays
-  // stateless here.
+  // stateless here. v4: every rule also carries a streaming render - the
+  // shell is emitted first and route fragments flow in completion order.
   const ssrRoutes = (options.ssrRoutes ?? [])
     .filter((pattern) => typeof pattern === "string" && pattern.length > 0)
     .map((pattern) => ({
       pattern,
-      render: async () => renderSsrPage(projectDir),
+      render: (urlPath: string) => renderSsrPage(projectDir, urlPath),
+      stream: (urlPath: string) => streamSsrResponse(projectDir, urlPath),
     }));
   const server = new ProdServer(path.join(projectDir, outDir), {
     revalidate: options.revalidate ?? 0,
@@ -3812,3 +3823,4 @@ export * from "./permissions.js";
 export * from "./fonts.js";
 export * from "./a11y.js";
 export * from "./plugins.js";
+export * from "./update.js";

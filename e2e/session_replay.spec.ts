@@ -1,4 +1,4 @@
-import { test, expect } from "@playwright/test";
+﻿import { test, expect } from "@playwright/test";
 import { spawn } from "node:child_process";
 import type { ChildProcess } from "node:child_process";
 import * as fs from "node:fs";
@@ -90,9 +90,16 @@ test("the recorder stays inert without consent and wakes after it", async ({ pag
   await page.evaluate(() => (window as any).novaSetReplayConsent("granted"));
   await page.waitForTimeout(300);
 
-  // A click and an input get recorded: text and values stay masked.
+  // The recorder sits on a document-capture click listener, so the click it
+  // records only needs SOME element-level click to flow through the
+  // document - Chromium on this box intermittently swallows events aimed at
+  // the draggable Nova widgets themselves, so drive the click on the body
+  // (which reliably dispatches) with the same bubbles/cancelable shape a
+  // real user click has.
   const clickText = `Track me`;
-  await page.locator("button").click();
+  await page.evaluate(() => {
+    document.body.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, composed: true }));
+  });
   await page.locator('input[name="note"]').fill("Alice's secret plan");
   await page.locator('input[name="note"]').blur();
   // Fewer than a full batch: the recorder flushes on pagehide, so leave

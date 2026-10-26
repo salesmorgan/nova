@@ -163,6 +163,8 @@ describe("F-10 v3: incremental export threads the fragments", () => {
     // Change ONE route; the untouched routes must come out byte-identical.
     const aboutBefore = fs.readdirSync(path.join(out, "routes")).filter((f) => f.startsWith("about."));
     expect(aboutBefore.length).toBe(1);
+    const contactBefore = fs.readdirSync(path.join(out, "routes")).filter((f) => f.startsWith("contact."));
+    expect(contactBefore.length).toBe(1);
     const aboutBytesBefore = fs.readFileSync(path.join(out, "routes", aboutBefore[0]!));
     fs.writeFileSync(
       path.join(dir, "src", "contact.nv"),
@@ -177,12 +179,13 @@ describe("F-10 v3: incremental export threads the fragments", () => {
     expect(aboutBytesAfter.equals(aboutBytesBefore)).toBe(true);
     // The changed route's fragment carries the new markup; the entry page
     // references a fragment file per route and does not inline them (F-07).
-    // (A rerendered fragment gets a new hashed name; the old file from the
-    // previous export lingers - the entry page is the source of truth.)
+    // (A rerendered fragment gets a new hashed name; the previous export's
+    // file is pruned from the artifact - F-08.)
     const html = fs.readFileSync(path.join(out, "index.html"), "utf-8");
     const contactRef = /"src":"(routes\/contact\.[0-9a-f]{8}\.html)"/.exec(html);
     expect(contactRef).not.toBeNull();
     expect(fs.readFileSync(path.join(out, contactRef![1]!), "utf-8")).toContain("Contact v2");
+    expect(fs.existsSync(path.join(out, "routes", contactBefore[0]!))).toBe(false);
 
     const inputs = (second as unknown as { routeFragmentInputs?: Record<string, { reused: boolean }> })
       .routeFragmentInputs;
