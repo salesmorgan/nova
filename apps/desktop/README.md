@@ -25,7 +25,7 @@ Rust (Tauri) window around it:
 | path | what it is |
 |---|---|
 | `src/main.rs` | the shell: resolves the runtime, starts the sidecar, opens the Studio and the preview, stops the sidecar on exit |
-| `sidecar/sidecar-core.mjs` | the sidecar logic: starts the DevServer, reports the port, runs the background update check |
+| `sidecar/sidecar-core.mjs` | the sidecar logic: verifies the engine identity, starts the DevServer, reports the port, runs the background update check |
 | `sidecar/nova-sidecar.mjs` | the development entry point (loads the built workspace packages) |
 | `scripts/package-runtime.mjs` | assembles `runtime/`: the bundled Node, one sidecar bundle, the esbuild/sharp payloads, the media worker |
 | `scripts/build-installer.mjs` | builds the MSI/NSIS installers, verifies the signature, emits a signed `latest.json` |
@@ -76,7 +76,12 @@ pnpm installer:build                # a distribution build (requires a certifica
 The installer is **self-contained**: `runtime/node/node.exe` is the Node the
 sidecar runs on, `runtime/app/nova-sidecar.cjs` is one esbuild bundle of the
 sidecar, and `runtime/app/node_modules` holds the native payloads the bundle
-needs (esbuild, optionally sharp). `tauri.conf.json` ships `runtime/**/*` as a
+needs (esbuild, optionally sharp). The shell strips `NODE_OPTIONS`/`NODE_PATH`
+from the engine's environment (nothing external may bootstrap into it), and
+the sidecar verifies at boot - via the hashes in `runtime.json` - that it is
+running the exact engine and sidecar bundle the packager wrote; a mismatch
+fails closed with a "reinstall Nova" error. `package-runtime.mjs` additionally
+refuses to vendor an engine older than `NOVA_NODE_MIN_MAJOR` (default: 20). `tauri.conf.json` ships `runtime/**/*` as a
 bundle resource, and `main.rs` prefers it over the development `node`.
 
 Signing (fail-closed unless `--unsigned`):

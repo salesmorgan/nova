@@ -483,10 +483,12 @@ export function doctorProject(projectDir: string, options: { json?: boolean } = 
   const nodeOk = Number.isFinite(major) && major >= MIN_NODE_MAJOR;
   checks.push({
     id: "node-version",
-    label: "Node.js runtime",
+    label: "Nova engine",
     status: nodeOk ? "ok" : "fail",
     detail: `${process.version} (requires >= v${MIN_NODE_MAJOR})`,
-    ...(nodeOk ? {} : { hint: `Upgrade Node.js to v${MIN_NODE_MAJOR} or newer.` }),
+    ...(nodeOk
+      ? {}
+      : { hint: `Update the Nova engine (its JavaScript core) to major version ${MIN_NODE_MAJOR} or newer.` }),
   });
 
   let cwdOk = true;

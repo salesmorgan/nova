@@ -137,9 +137,19 @@ async function main() {
     copyDir(workerSrc, path.join(outDir, "worker-code"));
   }
 
-  // 4. The bundled Node.
+  // 4. The bundled Node - pinned, not system.
   let nodeInfo = null;
   if (options.withNode) {
+    // The engine floor: the installer vendors a Node that the bundle was
+    // built against; an older engine is refused (NOVA_NODE_MIN_MAJOR).
+    const minMajor = Number(process.env.NOVA_NODE_MIN_MAJOR ?? 20);
+    const major = Number(process.version.slice(1).split(".")[0]);
+    if (Number.isInteger(minMajor) && major < minMajor) {
+      process.stderr.write(
+        `package-runtime: the chosen engine is Node ${process.version} but the pin requires >= ${minMajor} (NOVA_NODE_MIN_MAJOR)\n`
+      );
+      process.exit(1);
+    }
     const source = process.env.NOVA_NODE_BINARY || process.execPath;
     const name = process.platform === "win32" ? "node.exe" : "node";
     const target = path.join(outDir, "node", name);

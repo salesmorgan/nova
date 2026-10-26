@@ -72,6 +72,20 @@ fn node_executable() -> String {
 
 /// Start the sidecar and wait for the line that reports the ports.
 fn start_sidecar(app: &AppHandle) -> Result<(Child, String, String), String> {
+    // Fail closed on a damaged install: if this is an installed app (the
+    // runtime manifest is present) but the vendored engine or sidecar is
+    // gone, the sidecar must NOT silently fall back to whatever `node` is on
+    // the system's PATH (GAP-PKG-01, the "Nova's engine only" boundary).
+    if let Ok(resource) = app.path().resource_dir() {
+        let root = resource.join("runtime");
+        if root.join("runtime.json").is_file() && packaged_runtime(app).is_none() {
+            return Err(
+                "the vendored runtime is damaged: runtime.json is present but the \
+                 engine or sidecar bundle is missing. Reinstall Nova."
+                    .to_string(),
+            );
+        }
+    }
     let (node, script) = match packaged_runtime(app) {
         Some((node, script)) => (node.to_string_lossy().to_string(), script.to_string_lossy().to_string()),
         None => (
@@ -84,6 +98,11 @@ fn start_sidecar(app: &AppHandle) -> Result<(Child, String, String), String> {
         .arg(script)
         .arg(project_dir())
         .env("NOVA_VERSION", env!("CARGO_PKG_VERSION"))
+        // Nova's engine runs alone: the environment must not redirect it. A
+        // system NODE_OPTIONS/NODE_PATH would execute arbitrary bootstrap code
+        // inside the vendored runtime, so the packaged layout strips both.
+        .env_remove("NODE_OPTIONS")
+        .env_remove("NODE_PATH")
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
         .spawn()

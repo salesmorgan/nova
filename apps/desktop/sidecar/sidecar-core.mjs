@@ -11,8 +11,79 @@
  * - the process exits when the server stops (the shell watches it).
  */
 
+import * as crypto from "node:crypto";
+import * as fs from "node:fs";
 import * as http from "node:http";
 import * as path from "node:path";
+
+/**
+ * The engine identity check (the pragmatic A1/techstack boundary).
+ *
+ * Inside the packaged layout (`runtime.json` next to the `app/` bundle) the
+ * sidecar verifies that it is running **Nova's vendored engine** - the exact
+ * Node binary and the exact sidecar bundle whose hashes the packager wrote -
+ * before doing anything else. A mismatch fails closed: a swapped engine is
+ * not this install's sidecar. In development (no `runtime.json`) the check
+ * is skipped and the identity is only reported.
+ *
+ * @param {(message: string) => void} [emitError]
+ * @param {{ scriptPath?: string, version?: string, exit?: (code: number) => void }} [ctx]
+ *   injection points for the tests (defaults: the running process).
+ * @returns {{ kind: string, node: string, verified: boolean, runtimePath?: string }}
+ */
+export function verifyEngineIdentity(emitError, ctx = {}) {
+  const version = ctx.version ?? process.version;
+  const exit = ctx.exit ?? ((code) => process.exit(code));
+  const identity = {
+    kind: "nova-runtime",
+    node: version,
+    verified: false,
+  };
+  try {
+    const scriptPath = path.resolve(ctx.scriptPath ?? process.argv[1] ?? "");
+    const runtimeFile = path.resolve(path.dirname(scriptPath), "..", "runtime.json");
+    if (!fs.existsSync(runtimeFile)) return identity;
+    const runtime = JSON.parse(fs.readFileSync(runtimeFile, "utf-8"));
+    identity.runtimePath = runtimeFile;
+    identity.kind = "nova-runtime-bundled";
+    const problems = [];
+    const hash = (file) => fs.existsSync(file)
+      ? crypto.createHash("sha256").update(fs.readFileSync(file)).digest("hex")
+      : null;
+    if (runtime.sidecar?.sha256 && hash(scriptPath) !== runtime.sidecar.sha256) {
+      problems.push("the sidecar bundle does not match runtime.json");
+    }
+    if (runtime.node?.sha256) {
+      const nodePath = path.resolve(
+        path.dirname(scriptPath),
+        "..",
+        "node",
+        process.platform === "win32" ? "node.exe" : "node"
+      );
+      if (hash(nodePath) !== runtime.node.sha256) {
+        problems.push("the vendored engine binary does not match runtime.json");
+      }
+    }
+    if (runtime.node?.version && runtime.node.version !== version) {
+      problems.push(
+        `the engine is ${version}, but this install shipped ${runtime.node.version}`
+      );
+    }
+    if (problems.length > 0) {
+      emitError?.(
+        `The vendored runtime failed verification: ${problems.join("; ")}. ` +
+          "Reinstall Nova - the installation is damaged or was modified."
+      );
+      exit(1);
+      // Not reached when exit terminates the process (the real one does).
+      return identity;
+    }
+    identity.verified = true;
+  } catch {
+    identity.verified = false;
+  }
+  return identity;
+}
 
 export function parseSidecarArgs(argv) {
   const options = { projectDir: process.cwd(), port: 0, applyUpdate: false };
@@ -109,6 +180,8 @@ function emit(payload) {
  * }} [hooks]
  */
 export async function runSidecar(DevServer, hooks = {}) {
+  // First, before anything starts: prove this is Nova's vendored engine.
+  const engine = verifyEngineIdentity(hooks.emitError ?? ((message) => emit({ type: "error", message })));
   const options = parseSidecarArgs(hooks.argv ?? process.argv.slice(2));
   const server = new DevServer();
 
@@ -130,6 +203,7 @@ export async function runSidecar(DevServer, hooks = {}) {
     port,
     studio: `http://127.0.0.1:${port}/__nova_studio`,
     preview: `http://127.0.0.1:${previewProxy.port}/`,
+    engine,
   });
 
   // F-76: auto-update. The check runs in the background; a failure never
