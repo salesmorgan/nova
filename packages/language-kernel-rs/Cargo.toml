@@ -1,0 +1,20 @@
+[package]
+name = "nova-language-kernel"
+version = "0.1.0"
+edition = "2021"
+description = "Nova's native language kernel: the .nv tokenizer and parser, ported 1:1 from @nova/language (the Rust extraction, step 1)"
+license = "MIT"
+
+[lib]
+# `crate-type = ["cdylib", "rlib"]` is prepared for the napi-rs bridge
+# (.cdylib -> the native .node addon); unit tests run against the `rlib`.
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+# Deliberately empty: the kernel carries no runtime dependencies, exactly
+# like the TypeScript tokenizer/parser it must byte-match.
+
+[dev-dependencies]
+
+[profile.release]
+lto = true
