@@ -568,12 +568,12 @@ Rule the engine tests lock in: same byte layout, same lock behaviour, same
 
 ---
 
-# PART II â€” THE FULL FEATURE MAP AND DEEP DIVES
+# PART II — THE FULL FEATURE MAP AND DEEP DIVES
 
-Everything below documents **how each feature actually works** â€” inputs, outputs,
+Everything below documents **how each feature actually works** — inputs, outputs,
 internal mechanics, guarantees, failure modes, and examples. It ends with a complete
-feature tree (Â§14), the diagnostics catalogue (Â§18), the performance-budget ledger
-(Â§19) and a glossary (Â§20).
+feature tree (§14), the diagnostics catalogue (§18), the performance-budget ledger
+(§19) and a glossary (§20).
 
 ---
 
@@ -583,70 +583,70 @@ The whole platform in one diagram. Every leaf has a section of this guide.
 
 ```
 NOVA PLATFORM
-â”œâ”€â”€ 1 Â· Language (`.nv`)                      Â§11
-â”‚   â”œâ”€â”€ Lexing & parsing (TS engine â€” default)
-â”‚   â”‚   â”œâ”€â”€ Tokenizer (Unicode parity, astral-safe)
-â”‚   â”‚   â”œâ”€â”€ Parser (error-recovering, diagnostics)
-â”‚   â”‚   â”œâ”€â”€ Serializer (canonical round-trip)
-â”‚   â”‚   â””â”€â”€ Element catalog (NOVA_ELEMENT_CATALOG)
-â”‚   â”œâ”€â”€ Rust kernel (opt-in)
-â”‚   â”‚   â”œâ”€â”€ lib.rs       â€” byte-parity lexer/parser
-â”‚   â”‚   â”œâ”€â”€ load_node.rs â€” NAPI wire (JSON + zero-copy)
-â”‚   â”‚   â”œâ”€â”€ index.js     â€” loader (addon â†’ nova.node / CLI fallback)
-â”‚   â”‚   â””â”€â”€ NOVA_LANGUAGE_KERNEL=1 flag (validated, silent fallback)
-â”‚   â”œâ”€â”€ Sugar (page block, positional args)
-â”‚   â”œâ”€â”€ Micro-reactivity (state, props, {binds})
-â”‚   â”œâ”€â”€ Declarative actions (onClick/onSubmit grammar)
-â”‚   â”œâ”€â”€ Forms (model, validate, optimistic, offline queue)
-â”‚   â”œâ”€â”€ Table controller (sort / order / filter / page / pageSize)
-â”‚   â”œâ”€â”€ Virtual loops (virtual / overscan)
-â”‚   â”œâ”€â”€ Data (load URLs, contract gate, realtime invalidation)
-â”‚   â”œâ”€â”€ Theming (light/dark/system Â· presets Â· tokens)
-â”‚   â””â”€â”€ Motion (animation: â†’ data-nv-anim â†’ motion doc)
-â”œâ”€â”€ 2 Â· Compiler & output (`@nova/core` + `@nova/bundler`)     Â§12
-â”‚   â”œâ”€â”€ HTML/CSS compile (sanitised, catalog-mapped tags)
-â”‚   â”œâ”€â”€ Runtime encoding (data-nova-* / nova.boot)
-â”‚   â”œâ”€â”€ SSR streaming / Isle-view SSR / ISR revalidate
-â”‚   â”œâ”€â”€ Route split (--split â†’ routes/<name>.<hash>.html)
-â”‚   â”œâ”€â”€ Minify / asset optimisation / incremental export
-â”‚   â”œâ”€â”€ nova.manifest.json (SHA-256 ledger) & diffing
-â”‚   â””â”€â”€ Per-branch exports & previews
-â”œâ”€â”€ 3 Â· Media (`@nova/media`, `nova â€¦ media`)                  Â§13
-â”‚   â”œâ”€â”€ Images â€” ladder (AVIF/WebP/JPEG/PNG, retina)
-â”‚   â”œâ”€â”€ Video â€” HLS / MPEG-DASH, sprite sheets
-â”‚   â”œâ”€â”€ Audio â€” mp3/ogg/m4a, trim, bitrate
-â”‚   â”œâ”€â”€ 3D â€” hash-addressed model store (+ external optimize)
-â”‚   â””â”€â”€ Cutouts â€” built-in chroma / rembg adapter
-â”œâ”€â”€ 4 Â· Developer experience
-â”‚   â”œâ”€â”€ CLI (nova <command>)                  Â§6
-â”‚   â”œâ”€â”€ LSP server (JSON-RPC stdio)           Â§15
-â”‚   â”œâ”€â”€ MCP server (AI agents, stdio)         Â§16
-â”‚   â”œâ”€â”€ dev server (--env, consent replay)    Â§17
-â”‚   â”œâ”€â”€ Formatter / linter / quick fixes      Â§12.6
-â”‚   â”œâ”€â”€ Fonts (catalog + self-host)           Â§12.7
-â”‚   â””â”€â”€ Packages & permissions                Â§16.3
-â”œâ”€â”€ 5 Â· Delivery (`nova deploy`)                              Â§12.5
-â”‚   â”œâ”€â”€ Six targets (vercel/netlify/cloudflare/github/s3/rsync)
-â”‚   â”œâ”€â”€ Environments (nova.deploy.toml vars)
-â”‚   â”œâ”€â”€ Signed release manifest + rollback
-â”‚   â””â”€â”€ Update channel (signed, per-platform installers)
-â”œâ”€â”€ 6 Â· Safety & trust                                        Â§16
-â”‚   â”œâ”€â”€ Dependency-aware secret scanner
-â”‚   â”œâ”€â”€ Dependency policy + audit (suppressions in nova.toml)
-â”‚   â”œâ”€â”€ No install-script execution (nova add)
-â”‚   â”œâ”€â”€ Sanitised output (no on*, unknown tags rejected)
-â”‚   â”œâ”€â”€ Parser rejects arbitrary JS everywhere
-â”‚   â””â”€â”€ Server invocation checks + diagnostics
-â”œâ”€â”€ 7 Â· Desktop engine                                        Â§8
-â”‚   â”œâ”€â”€ Vendored engine binary + bundle
-â”‚   â”œâ”€â”€ SHA-256 verified boot â†’ ready payload `engine`
-â”‚   â””â”€â”€ Fail-closed reinstall path (Tauri/Rust main)
-â””â”€â”€ 8 Â· Guardrails
-    â”œâ”€â”€ Vitest suites (~1526 check-level)     Â§9
-    â”œâ”€â”€ Playwright e2e (28+ scenarios)
-    â”œâ”€â”€ Rust cargo tests + clippy (21, 0 warns)
-    â”œâ”€â”€ Parity corpus (TS â†” Rust, 33 case file + fixtures)
-    â””â”€â”€ Perf budgets (language / sidecar / compile)  Â§19
+├── 1 · Language (`.nv`)                      §11
+│   ├── Lexing & parsing (TS engine — default)
+│   │   ├── Tokenizer (Unicode parity, astral-safe)
+│   │   ├── Parser (error-recovering, diagnostics)
+│   │   ├── Serializer (canonical round-trip)
+│   │   └── Element catalog (NOVA_ELEMENT_CATALOG)
+│   ├── Rust kernel (opt-in)
+│   │   ├── lib.rs       — byte-parity lexer/parser
+│   │   ├── load_node.rs — NAPI wire (JSON + zero-copy)
+│   │   ├── index.js     — loader (addon → nova.node / CLI fallback)
+│   │   └── NOVA_LANGUAGE_KERNEL=1 flag (validated, silent fallback)
+│   ├── Sugar (page block, positional args)
+│   ├── Micro-reactivity (state, props, {binds})
+│   ├── Declarative actions (onClick/onSubmit grammar)
+│   ├── Forms (model, validate, optimistic, offline queue)
+│   ├── Table controller (sort / order / filter / page / pageSize)
+│   ├── Virtual loops (virtual / overscan)
+│   ├── Data (load URLs, contract gate, realtime invalidation)
+│   ├── Theming (light/dark/system · presets · tokens)
+│   └── Motion (animation: → data-nv-anim → motion doc)
+├── 2 · Compiler & output (`@nova/core` + `@nova/bundler`)     §12
+│   ├── HTML/CSS compile (sanitised, catalog-mapped tags)
+│   ├── Runtime encoding (data-nova-* / nova.boot)
+│   ├── SSR streaming / Isle-view SSR / ISR revalidate
+│   ├── Route split (--split → routes/<name>.<hash>.html)
+│   ├── Minify / asset optimisation / incremental export
+│   ├── nova.manifest.json (SHA-256 ledger) & diffing
+│   └── Per-branch exports & previews
+├── 3 · Media (`@nova/media`, `nova … media`)                  §13
+│   ├── Images — ladder (AVIF/WebP/JPEG/PNG, retina)
+│   ├── Video — HLS / MPEG-DASH, sprite sheets
+│   ├── Audio — mp3/ogg/m4a, trim, bitrate
+│   ├── 3D — hash-addressed model store (+ external optimize)
+│   └── Cutouts — built-in chroma / rembg adapter
+├── 4 · Developer experience
+│   ├── CLI (nova <command>)                  §6
+│   ├── LSP server (JSON-RPC stdio)           §15
+│   ├── MCP server (AI agents, stdio)         §16
+│   ├── dev server (--env, consent replay)    §17
+│   ├── Formatter / linter / quick fixes      §12.6
+│   ├── Fonts (catalog + self-host)           §12.7
+│   └── Packages & permissions                §16.3
+├── 5 · Delivery (`nova deploy`)                              §12.5
+│   ├── Six targets (vercel/netlify/cloudflare/github/s3/rsync)
+│   ├── Environments (nova.deploy.toml vars)
+│   ├── Signed release manifest + rollback
+│   └── Update channel (signed, per-platform installers)
+├── 6 · Safety & trust                                        §16
+│   ├── Dependency-aware secret scanner
+│   ├── Dependency policy + audit (suppressions in nova.toml)
+│   ├── No install-script execution (nova add)
+│   ├── Sanitised output (no on*, unknown tags rejected)
+│   ├── Parser rejects arbitrary JS everywhere
+│   └── Server invocation checks + diagnostics
+├── 7 · Desktop engine                                        §8
+│   ├── Vendored engine binary + bundle
+│   ├── SHA-256 verified boot → ready payload `engine`
+│   └── Fail-closed reinstall path (Tauri/Rust main)
+└── 8 · Guardrails
+    ├── Vitest suites (~1526 check-level)     §9
+    ├── Playwright e2e (28+ scenarios)
+    ├── Rust cargo tests + clippy (21, 0 warns)
+    ├── Parity corpus (TS ↔ Rust, 33 case file + fixtures)
+    └── Perf budgets (language / sidecar / compile)  §19
 ```
 
 ---
@@ -658,37 +658,37 @@ NOVA PLATFORM
 **Input:** one `.nv` source file, plus the project manifest and contract.
 **Output:** sanitised HTML, CSS, and the runtime script fragment.
 
-1. **Lex** â€” `Tokenizer.tokenize()` scans UTF-16 code units. Token types
-   (KEYWORD â†’ EOF, indexes 0â€“14) and error kinds (`UNTERMINATED_STRING` (-1/0/1
+1. **Lex** — `Tokenizer.tokenize()` scans UTF-16 code units. Token types
+   (KEYWORD → EOF, indexes 0–14) and error kinds (`UNTERMINATED_STRING` (-1/0/1
    table indexes) are shared with the Rust kernel through the type tables so both
    engines carry the same contract. `quote` is carried on every STRING token with
    `start` at the opening quote, so the serializer can round-trip unmodified.
-2. **Parse** â€” `Parser` builds the component tree. It is *error-recovering*:
-   a mistake produces a diagnostic and the parse continues (Â§12.6 diagnostics
+2. **Parse** — `Parser` builds the component tree. It is *error-recovering*:
+   a mistake produces a diagnostic and the parse continues (§12.6 diagnostics
    model). Nesting violations turn into `NOVA-LANG-2003`, unterminated strings
    into `NOVA-LANG-1003`, illegal characters into `NOVA-LANG-1001`.
-3. **Catalog map** â€” every child tag must exist in `NOVA_ELEMENT_CATALOG`
-   (e.g. `view â†’ <div>`, `cell â†’ <td>`). Unknown tags never reach HTML; they are
+3. **Catalog map** — every child tag must exist in `NOVA_ELEMENT_CATALOG`
+   (e.g. `view → <div>`, `cell → <td>`). Unknown tags never reach HTML; they are
    rejected at parse time, which is what makes sanitisation structural rather
    than a filter.
-4. **Attribute encode** â€” attributes pass the HTML attribute grammar (inline
+4. **Attribute encode** — attributes pass the HTML attribute grammar (inline
    `on*` handlers are refused); underscore attributes become their hyphen form
-   (`aria_label â†’ aria-label`, `data_user_id â†’ data-user-id`). Reactive values
+   (`aria_label → aria-label`, `data_user_id → data-user-id`). Reactive values
    encode as `data-nova-bind`, `data-nova-tmpl`, `data-nova-model`,
    `data-nova-submit`, `data-nova-anim`, and the table-controller keys.
-5. **State/fronting** â€” `load()` state declarations collect into the route's
-   `loads` (state key â†’ URL); the initial state JSON is embedded so the page
+5. **State/fronting** — `load()` state declarations collect into the route's
+   `loads` (state key → URL); the initial state JSON is embedded so the page
    paints before network.
-6. **Runtime emission** â€” `@nova/web-engine`â€™s boot script is emitted inline
+6. **Runtime emission** — `@nova/web-engine`’s boot script is emitted inline
    (or as one cacheable `nova.<hash>.js` with `--split`), owning diffs, forms,
    loads, theme and routes at run time.
-7. **CSS** â€” styles compile from the component; class attributes pass through.
-8. **Manifest** â€” the bundler writes one entry per emitted file:
-   SHA-256, size, kind â†’ `nova.manifest.json`, the release ledger (Â§12.4).
+7. **CSS** — styles compile from the component; class attributes pass through.
+8. **Manifest** — the bundler writes one entry per emitted file:
+   SHA-256, size, kind → `nova.manifest.json`, the release ledger (§12.4).
 
 **Guarantees:** output markup contains no uncontrolled attribute value, no
 unknown tag, no inline script authored by the user. That is enforced by the
-tokenizer/serializer, not by string filtering â€” so the fuzz suites cannot escape
+tokenizer/serializer, not by string filtering — so the fuzz suites cannot escape
 it.
 
 ### 12.2 Micro-reactivity at run time (`@nova/web-engine`)
@@ -710,7 +710,7 @@ it.
 - **Virtual loops:** the fixed window is rendered by the server; at run time a
   scroll listener re-renders only the visible slice, keeping the scroll height
   via spacer rows (table) or spacer elements (list). Error-free degradation:
-  invalid `virtual` height â†’ ordinary loop.
+  invalid `virtual` height → ordinary loop.
 
 **Events you can listen for:** `nova:form-valid`, `nova:form-invalid`,
 `nova:optimistic-commit`, `nova:optimistic-rollback`, `nova:write-queued`,
@@ -721,7 +721,7 @@ it.
 
 - `state orders = load("/api/orders")` becomes a **declared query**. The URL may
   contain a `{cursor}` parameter for `loadMore`; the query cache keys by URL.
-- The manifestâ€™s contract (`nova.contract.json`, generated from OpenAPI) names
+- The manifest’s contract (`nova.contract.json`, generated from OpenAPI) names
   every endpoint the runtime is allowed to consume, with path parameters matched
   against the request path (relative and absolute URLs are the same endpoint).
 - **Checked answers:** every response is validated against the contract. Failure
@@ -729,9 +729,9 @@ it.
   diagnostic `NOVA-RUN-6003`. An uncovered query is a build-time failure
   (`NOVA-PROJ-3006`).
 - **Realtime:** `realtime.streams` opens `EventSource` per stream URL. An SSE
-  event may name invalidations (`{"invalidate":[â€¦]}`), re-fires queries and
+  event may name invalidations (`{"invalidate":[…]}`), re-fires queries and
   dispatches `nova:invalidated`. Server-sent *data* is only used for cache
-  invalidation â€” no untrusted data lands in state.
+  invalidation — no untrusted data lands in state.
 - **Optimistic writes:** `optimistic(key, value, "url")` applies the value,
   POSTs JSON `{ [key]: value }`; refusal (`!response.ok` or `{ok:false}`) rolls
   the state back, success commits. Optional `optimistic: "form-list"` appends
@@ -740,15 +740,15 @@ it.
 
 ### 12.4 Routing, split builds, SSR and ISR
 
-- **`nova build --split`** (also on `export` and `deploy`): every routeâ€™s markup
+- **`nova build --split`** (also on `export` and `deploy`): every route’s markup
   is written as `routes/<name>.<hash>.html`; the runtime is one cacheable
   `nova.<hash>.js`. `window.__nova_routes` carries per route its `loads`,
   initial `state`, and the fragment `src`.
 - **Client navigation:** a `link(href: "/team/4")` fetches the route fragment
-  (session-cached, prefetched on hover/focus), seeds the routeâ€™s state keys,
+  (session-cached, prefetched on hover/focus), seeds the route’s state keys,
   starts its loads through the query cache, applies the route runtime parts and
   dispatches `nova:navigated`. A failed fragment fetch falls back to full
-  navigation â€” behaviour is never broken by the optimisation.
+  navigation — behaviour is never broken by the optimisation.
 - **ISR (server preview):** `nova serve --outdir dist --revalidate 60` or
   `--revalidate '/posts/*=30'` gives ISR patterns; a route revalidates every N
   seconds, leaving other routes static.
@@ -777,10 +777,10 @@ it.
 
 The diagnostics model is *three audiences out of one source of truth*:
 
-1. **Human** â€” `nova diagnostics` prints text (`--format=text`).
-2. **Machine** â€” `--format=json` (structured, includes related locations) or
+1. **Human** — `nova diagnostics` prints text (`--format=text`).
+2. **Machine** — `--format=json` (structured, includes related locations) or
    `--format=sarif` (GitHub code-scanning style).
-3. **Editor / agent** â€” the LSP surfaces them live; the MCP tools return them as
+3. **Editor / agent** — the LSP surfaces them live; the MCP tools return them as
    tool results.
 
 Codes are declared once (`@nova/diagnostics`), each with severity, category,
@@ -802,16 +802,16 @@ diagnostic; `--max-fixes` caps the write count (default 100).
   duplicate detection (`--unused`, `--duplicates`); `remove` refuses while the
   asset is referenced unless `--force`.
 - **Packages:** `nova add three` installs into the project **without executor
-  privileges** â€” no install scripts run (the policy decision that makes the
+  privileges** — no install scripts run (the policy decision that makes the
   supply chain boring). `nova packages list`, `remove`, and `permissions`
-  inspect the projectâ€™s declared package set; `nova add three --scaffold
+  inspect the project’s declared package set; `nova add three --scaffold
   model-viewer` additionally writes `src/islands/model-viewer.ts` importing the
   package.
 
 ### 12.8 Formatting and linting details
 
 - `nova fmt` normalises the whole grammar to canonical form: `page { }` sugar
-  becomes `component Page { render { â€¦ } }`, positional args become named
+  becomes `component Page { render { … } }`, positional args become named
   attributes, quotes are normalised, nested attribute lists get consistent
   spacing. `--check` is a dry run (exit 1 when something would change).
 - `nova lint` layers three rule families: parse diagnostics, structural rules
@@ -823,20 +823,20 @@ diagnostic; `--max-fixes` caps the write count (default 100).
 ## 13. How the media pipelines work
 
 Each subcommand is a *pure conversion*: input file in, hashed outputs under
-`assets/â€¦`, an index entry, and (usually) ready-to-paste markup â€” with no
+`assets/…`, an index entry, and (usually) ready-to-paste markup — with no
 external service dependency for the core paths.
 
-### 13.1 `media ladder <image>` â€” responsive images
+### 13.1 `media ladder <image>` — responsive images
 
 - Generates multiple width variants (`--widths 320,640,1200`), formats
   (`--formats avif,webp,jpeg,png`), quality (`--quality 70`), retina (`--retina`
-  adds 2Ã— variants), stored hash-addressed under `assets/images/` (`--subdir`
+  adds 2× variants), stored hash-addressed under `assets/images/` (`--subdir`
   to nest).
 - Prints `<picture>` markup with `<source>` per format and width, `sizes`
   guidance from the requested widths. The browser only downloads the variant it
   needs; the ladder never re-encodes at run time.
 
-### 13.2 `media hls|dash <video>` â€” adaptive streaming
+### 13.2 `media hls|dash <video>` — adaptive streaming
 
 - Generates renditions (`--widths 640,1280`), segments
   (`--segment-seconds 6` default) and one manifest (`.m3u8` HLS, `.mpd` DASH)
@@ -844,7 +844,7 @@ external service dependency for the core paths.
 - Reference from `video` elements (`video(src: "assets/video/name/master.m3u8")`),
   letting native `<video>` adapt to bandwidth; no player library is required.
 
-### 13.3 `media sprite <video>` â€” hover previews
+### 13.3 `media sprite <video>` — hover previews
 
 - Samples frames (`--fps 1`, default 1 fps) into a grid sprite
   (`--frame-width 160 --frame-height 90 --columns 6 --rows 5`), stored under
@@ -852,16 +852,16 @@ external service dependency for the core paths.
   starting video playback. This is the cheapest good-looking "hover to preview"
   interaction on a page with N clip rows.
 
-### 13.4 `media audio` â€” audio conversions
+### 13.4 `media audio` — audio conversions
 
 - Converts to `mp3` (default), `ogg`, or `m4a` (`--preset`), setting `--bitrate`
   (default 128k, up to 320k) and trims with `--start <s>` / `--duration <s>`.
 - Suitable for podcast pages; the output is stored under `assets/audio/`.
 
-### 13.5 `media model` / `model-optimize` â€” 3D islands
+### 13.5 `media model` / `model-optimize` — 3D islands
 
 - `media model <glb|gltf|ktx2>` stores the file in a hash-addressed
-  `assets/models` store â€” the basis for `three.js` islands
+  `assets/models` store — the basis for `three.js` islands
   (`nova add three --scaffold model-viewer`).
 - `model-optimize <glb>` runs **gltf-transform** externally (never bundled):
   Draco geometry compression (`--no-draco` to skip), optional texture transcode
@@ -871,10 +871,10 @@ external service dependency for the core paths.
 - **Why hashed storage:** the same bytes produce the same path, so deploys
   reuse already-uploaded assets and cache invalidation is exact.
 
-### 13.6 `media cutout <image>` â€” background removal
+### 13.6 `media cutout <image>` — background removal
 
 - `--adapter builtin-chroma` is **built in, no network**: it fills the
-  background when it is an even/flat-ish colour (the honest scope â€” a studio
+  background when it is an even/flat-ish colour (the honest scope — a studio
   green screen or a plain product table), producing a cutout under
   `assets/cutouts`. The original is kept, so the operation is restorable.
 - `--adapter rembg` shells out to a pip-installed segmentation runtime
@@ -883,15 +883,15 @@ external service dependency for the core paths.
 
 ---
 
-## 14. Feature tree (detailed) â€” every capability and its trigger
+## 14. Feature tree (detailed) — every capability and its trigger
 
 | # | Feature | Trigger / syntax | Under the hood | Where it lands |
 | --- | --- | --- | --- | --- |
-| 1 | Component | `component Name(props) { â€¦ }` | Parser â†’ HTML/CSS | `.nv` file |
-| 2 | Page shorthand | `page { â€¦ }` | same AST as Page component | serializer normalises |
+| 1 | Component | `component Name(props) { … }` | Parser → HTML/CSS | `.nv` file |
+| 2 | Page shorthand | `page { … }` | same AST as Page component | serializer normalises |
 | 3 | Positional args | `text "Hi"` / `button "Save"` | maps to `content`/`label` | canonical form |
 | 4 | State | `state n = 1` | `__nova_state` + diffs | runtime |
-| 5 | Props with defaults | `component Card(title: "â€¦")` | parent passes or default | parse â†’ runtime |
+| 5 | Props with defaults | `component Card(title: "…")` | parent passes or default | parse → runtime |
 | 6 | Template interpolation | `"Count: {n}"` | `data-nova-tmpl` reevaluated | runtime DOM text |
 | 7 | Two-way binding | `input(type:"email", model:"email")` (alias `bind`) | `data-nova-model` writes to state | forms |
 | 8 | Typed model writes | number/checkbox types | number/bool conversion on write | forms |
@@ -899,19 +899,19 @@ external service dependency for the core paths.
 | 10 | Themes | `setTheme('dark')` / `toggleTheme()` | data-nova-theme + `localStorage["nova:theme"]` | whole page |
 | 11 | Theme presets/tokens | manifest `themePreset`/`themeTokens` | both palettes emitted, class swap | CSS |
 | 12 | Motion | `animation: "fadeIn"` | `data-nv-anim` + motion doc | CSS |
-| 13 | Forms | `form(onSubmit: â€¦, validate: "errors")` | novalidate; Nova validates | forms |
+| 13 | Forms | `form(onSubmit: …, validate: "errors")` | novalidate; Nova validates | forms |
 | 14 | Native validation | `required min max minlength maxlength pattern` | aria-invalid + focus on fail | forms |
-| 15 | Optimistic writes | `optimistic(k, v, "url")` or `optimistic: "stateKey"` | apply â†’ POST â†’ commit/rollback | queries |
-| 16 | Offline queue | network failure on write | `nova:write-queued` â†’ replay | queries |
+| 15 | Optimistic writes | `optimistic(k, v, "url")` or `optimistic: "stateKey"` | apply → POST → commit/rollback | queries |
+| 16 | Offline queue | network failure on write | `nova:write-queued` → replay | queries |
 | 17 | Data loads | `state l = load("/api/orders")` | query cache, route `loads` | runtime |
 | 18 | Contract gate | manifest `contract` file | OpenAPI-backed checks (path params) | build + run |
-| 19 | Realtime | manifest `realtime.streams` | EventSource â†’ invalidate â†’ refetch | queries |
-| 20 | Table controller | `table(sort: â€¦, order: â€¦, filter: â€¦, page: â€¦, pageSize: â€¦)` | guarded state keys, tbody compile | tables |
+| 19 | Realtime | manifest `realtime.streams` | EventSource → invalidate → refetch | queries |
+| 20 | Table controller | `table(sort: …, order: …, filter: …, page: …, pageSize: …)` | guarded state keys, tbody compile | tables |
 | 21 | Virtual loops | `for (x in xs, virtual: "40", overscan: "5")` | spacer rows/elements, slice render | lists/tables |
-| 22 | ARIA | `aria_label`, `role`, `data_*` | underscoreâ†’hyphen + WAI-ARIA 1.2 validate | output |
+| 22 | ARIA | `aria_label`, `role`, `data_*` | underscore→hyphen + WAI-ARIA 1.2 validate | output |
 | 23 | A11y audit | `nova a11y` / `nova check` | 2005/2006 warnings | diagnostics |
 | 24 | Split routes | `build/export/deploy --split` | `routes/<name>.<hash>.html`, `nova.<hash>.js` | delivery |
-| 25 | Client navigation | `link(href: â€¦)` | fragment fetch, prefetch, fallback | runtime |
+| 25 | Client navigation | `link(href: …)` | fragment fetch, prefetch, fallback | runtime |
 | 26 | ISR | `nova serve --revalidate 60` (route patterns) | stale-while-revalidate | server |
 | 27 | SSR single route | `nova serve --ssr '/posts/*'` | per-request compute | server |
 | 28 | Branch preview | `export --branch` + `preview --branch` | branch-scoped export dir | delivery |
@@ -938,10 +938,10 @@ external service dependency for the core paths.
 | 49 | Dev preview | `nova dev [--env]` | lightweight server | local |
 | 50 | Consent replay | `nova dev --replay` | session replay recording into `/__nova_api/replay` | dev |
 | 51 | Doctor | `nova doctor [--json]` | env, manifest, permissions, cache, diagnostics | ops |
-| 52 | Update channel | `nova update --manifest --public-key â€¦ [--apply]` | signed manifest per platform | desktop |
+| 52 | Update channel | `nova update --manifest --public-key … [--apply]` | signed manifest per platform | desktop |
 | 53 | Self-serve engine | vendored binary verification | SHA-256 boot gate | desktop |
 | 54 | Rust kernel (opt-in) | `NOVA_LANGUAGE_KERNEL=1` | NAPI addon, zero-copy tokenize | language |
-| 55 | Parity corpus | tests/parity + fixtures | identical tokens/diagnostics TSâ†”Rust | language |
+| 55 | Parity corpus | tests/parity + fixtures | identical tokens/diagnostics TS↔Rust | language |
 | 56 | Perf budgets | bench/perf-budget.mjs | hard limits per slice | repo |
 
 ---
@@ -951,7 +951,7 @@ external service dependency for the core paths.
 ### 15.1 LSP integration
 
 The same `@nova/language` engine powers the language server (`nova lsp`, JSON-RPC
-stdio) so that **what the compiler accepts is what IntelliSense offers** â€” there
+stdio) so that **what the compiler accepts is what IntelliSense offers** — there
 is no separate "language model" to drift. Editor features: diagnostics (aligned
 with `nova check`), formatting via the canonical serializer, token ranges and
 AST-backed hover/completions for the built-in element/attribute surface, and
@@ -963,19 +963,19 @@ quick fixes wired to the same fix pipeline.
 check/format/init-style scaffolding, explain, security scan, heuristics for
 deployments. The server runs over stdio on the project directory
 (`--project <dir>`). Because it calls the *same* commands, agents can never
-exercise a code path the CLI doesn't have â€” which keeps the trust model honest.
+exercise a code path the CLI doesn't have — which keeps the trust model honest.
 
 ### 15.3 Dev server and consent-gated replay
 
 `nova dev` is a lightweight preview server (`--env <name>` selects the
 environment for variable resolution). `--replay` adds a recording layer: with
 the user's consent, interactions are recorded into the preview's observability
-API (`GET /__nova_api/replay`) so a failure can be replayed deterministically â€”
+API (`GET /__nova_api/replay`) so a failure can be replayed deterministically —
 consent is part of the API, not a silent switch.
 
 ### 15.4 Doctor
 
-`nova doctor [--json]` is the *one-shot environment check* â€” it inspects
+`nova doctor [--json]` is the *one-shot environment check* — it inspects
 toolchain stages (Node floor, package versions), manifest validity, project
 permissions, cache state and diagnostics sanity, and is the command the desktop
 app uses internally after upgrade/reinstall.
@@ -987,14 +987,14 @@ app uses internally after upgrade/reinstall.
 1. **Supply chain:** `nova add` installs packages **without running any install
    script**, ever. The CLI then inspects capability/file footprints in
    `packages permissions`. Auditable suppressions require a documented reason
-   and an expiry (`expires`) â€” and expire.
+   and an expiry (`expires`) — and expire.
 2. **Secrets scanning:** patterns over the working tree (`nova security
    secrets`), designed for pre-`deploy` runs and CI (`--strict`).
 3. **Dependency risk:** lockfile analysis plus `--audit` (the package manager's
    advisory feedback); `--require-audit` makes CI fail if the audit could not
    run (a network outage is not an approval).
 4. **Output sanitisation (structural):** unknown tags never compile, inline
-   `on*` is rejected at parse, HTML attribute grammar enforced â€” the fuzz suites
+   `on*` is rejected at parse, HTML attribute grammar enforced — the fuzz suites
    that run against the parser cannot produce an escape hatch.
 5. **Untrusted runtime data:** server-sent realtime events only *name*
    invalidations; contract checks guard every read response; actions cannot
@@ -1014,11 +1014,11 @@ app uses internally after upgrade/reinstall.
   process, which strips all host redirection (`NODE_OPTIONS`, `NODE_PATH`),
   reads `runtime.json` (sha256 + version of the engine binary and the
   sidecar bundle) and **verifies** them before starting the CLI layer.
-- **Ready payload:** once verified, the sidecar reports its identity â€” the
+- **Ready payload:** once verified, the sidecar reports its identity — the
   same payload includes `mode` (bin/addon), the diagnostics count and the
   language/tool versions the UI consumes.
 - **Fail-closed:** any mismatch (tampered cache, wrong version, missing files)
-  is a hard error that surfaces as "reinstall Nova" â€” the app never picks a
+  is a hard error that surfaces as "reinstall Nova" — the app never picks a
   system fallback, never runs unverified code, and the smoke tests assert this
   behaviour on all failure paths.
 - **Rust side:** `apps/desktop/src/main.rs` (Tauri) handles the installer
@@ -1029,7 +1029,7 @@ app uses internally after upgrade/reinstall.
 
 ## 18. Full diagnostics catalogue (what each code means and when you'll see it)
 
-Language (prefixed `NOVA-LANG-â€¦`):
+Language (prefixed `NOVA-LANG-…`):
 
 | Code | Meaning | Typical trigger | Typical fix |
 | --- | --- | --- | --- |
@@ -1043,7 +1043,7 @@ Language (prefixed `NOVA-LANG-â€¦`):
 | 2005 | Invalid ARIA | unknown attr/role value | use the validated names |
 | 2006 | Missing accessible name | `button`/`link`/`image` without one | add label/alt |
 
-Project/runtime (prefixed `NOVA-PROJ-â€¦` / `NOVA-RUN-â€¦`):
+Project/runtime (prefixed `NOVA-PROJ-…` / `NOVA-RUN-…`):
 
 | Code | Meaning | When it fires |
 | --- | --- | --- |
@@ -1051,14 +1051,14 @@ Project/runtime (prefixed `NOVA-PROJ-â€¦` / `NOVA-RUN-â€¦`):
 | RUN-6003 | contract violation (answer shape mismatch) | runtime read |
 | RUN-6004 | offline write queued (no rollback) | runtime write |
 
-Security/dependency (prefixed `NOVA-DEP-â€¦` / `NOVA-SEC-â€¦`):
+Security/dependency (prefixed `NOVA-DEP-…` / `NOVA-SEC-…`):
 
 - Dependency findings (policy rules; suppressible in `nova.toml` with reason +
   expiry), secrets findings (working-tree patterns), dependency-audit failures
   (`--require-audit`).
 
 The catalogue itself lives in `@nova/diagnostics`; severity, categories, docs
-and quick-fix bindings live next to every code â€” which is exactly what the LSP
+and quick-fix bindings live next to every code — which is exactly what the LSP
 and the MCP tools read from.
 
 ---
@@ -1068,22 +1068,22 @@ and the MCP tools read from.
 Recorded in `docs/PERFORMANCE_BUDGET.md` from `bench/perf-budget.mjs`; the numbers
 here are the current recorded snapshots, not aspirations.
 
-- **Language slice, editor sizes (2.5 KB .nv):** TS engine â‰ˆ **0.016 ms**,
-  Rust kernel JSON-wire â‰ˆ 0.201 ms, Rust zero-copy â‰ˆ **0.082 ms**. The TS path
+- **Language slice, editor sizes (2.5 KB .nv):** TS engine ≈ **0.016 ms**,
+  Rust kernel JSON-wire ≈ 0.201 ms, Rust zero-copy ≈ **0.082 ms**. The TS path
   still wins at editor scale.
-- **Large file (40 KB):** TS â‰ˆ **0.324 ms**, Rust JSON â‰ˆ 3.56 ms, Rust zero-copy
-  â‰ˆ **1.476 ms**; with only the addon *call* isolated (no JS decode work), the
-  lex itself is â‰ˆ **0.41 ms** (~1.6Ã— TS). Remaining gap = ~70 ns/token JS-side
+- **Large file (40 KB):** TS ≈ **0.324 ms**, Rust JSON ≈ 3.56 ms, Rust zero-copy
+  ≈ **1.476 ms**; with only the addon *call* isolated (no JS decode work), the
+  lex itself is ≈ **0.41 ms** (~1.6× TS). Remaining gap = ~70 ns/token JS-side
   token decoding, only removable by a buffer-consuming TS parser (on hold by
   decision).
-- **Core RAM:** the Windows 10Ã— snapshot run leaves ~**66 MB headroom inside a
+- **Core RAM:** the Windows 10× snapshot run leaves ~**66 MB headroom inside a
   100 MB core budget** in the recorded measurement.
-- **Semantics of the flag:** `NOVA_LANGUAGE_KERNEL=1` â€” the language path
+- **Semantics of the flag:** `NOVA_LANGUAGE_KERNEL=1` — the language path
   validates the kernel's token type/error tables at runtime; any mismatch or
   failure silently reverts to TS. Default remains TS until the buffer parser
   lands and the ledger says the flip is a net win.
 
-**Why the budgets exist:** they make performance a *testable property* â€” the
+**Why the budgets exist:** they make performance a *testable property* — the
 benchmarks fail CI when a regression makes the platform slower than the
 published floor (compile, boot, sidecar, language, each with its fixed limits).
 
@@ -1097,11 +1097,11 @@ published floor (compile, boot, sidecar, language, each with its fixed limits).
 | Component | one way to declare one tree of views/state per file |
 | Kernel | the Rust implementations of the language-side algorithms |
 | Zero-copy wire | flat index buffers instead of JSON between addon and JS |
-| Manifest | `nova.project.json` â€” project settings, contract, realtime, theme, permissions |
-| DAO | declarative action (`onClick`/`onSubmit`) â€” Nova's safe-action grammar |
+| Manifest | `nova.project.json` — project settings, contract, realtime, theme, permissions |
+| DAO | declarative action (`onClick`/`onSubmit`) — Nova's safe-action grammar |
 | Contract | `nova.contract.json` (OpenAPI-generated) checked against runtime reads |
 | Offline queue | writes that fire `nova:write-queued` and replay when back online |
-| Virtual loop | `for` with `virtual` height â†’ run-time slice rendering with spacers |
+| Virtual loop | `for` with `virtual` height → run-time slice rendering with spacers |
 | Branch preview | per-branch export dir served by ` nova preview` |
 | Release ledger | `nova.manifest.json`, hash+size+kind per emitted file |
 | Suppression | accepted security finding with documented reason and expiry |
@@ -1112,7 +1112,7 @@ published floor (compile, boot, sidecar, language, each with its fixed limits).
 
 ---
 
-# PART III â€” THE COMPLETE CLI REFERENCE
+# PART III — THE COMPLETE CLI REFERENCE
 
 Everything the `nova` binary knows, command by command: syntax, every option,
 what each command emits, exit codes, and the data files the CLI reads and
@@ -1122,7 +1122,7 @@ writes. (Source of truth: `nova --help` / `nova <command> --help`, v0.1.0.)
 
 ## 21. CLI basics
 
-- **Binary:** `@nova/cli`, exposed as `nova` (`packages/cli/dist/bin.js` â†’
+- **Binary:** `@nova/cli`, exposed as `nova` (`packages/cli/dist/bin.js` →
   `index.js`). Invoke as `nova <command> [arguments]`, or locally with
   `node packages/cli/dist/bin.js --help`.
 - **Command style:** space-separated subcommands with long-option flags
@@ -1137,11 +1137,11 @@ writes. (Source of truth: `nova --help` / `nova <command> --help`, v0.1.0.)
 | `3` | internal failure (crashed tool, missing runtime piece) |
 
 - **Global data files the CLI owns:**
-  - `nova.project.json` â€” the project manifest (theme/contract/realtime/settings).
-  - `nova.toml` â€” policy & suppressions (`[[suppressions]]`, reason + expiry).
-  - `nova.deploy.toml` â€” environments + vars per deploy environment.
-  - `nova.manifest.json` â€” *emitted build ledger* (every file + SHA-256 + size + kind).
-  - `nova.contract.json` â€” the API contract generated from OpenAPI.
+  - `nova.project.json` — the project manifest (theme/contract/realtime/settings).
+  - `nova.toml` — policy & suppressions (`[[suppressions]]`, reason + expiry).
+  - `nova.deploy.toml` — environments + vars per deploy environment.
+  - `nova.manifest.json` — *emitted build ledger* (every file + SHA-256 + size + kind).
+  - `nova.contract.json` — the API contract generated from OpenAPI.
   - `dist/` (default export/output dir), `assets/` (media store, hash-addressed).
 
 ---
@@ -1154,11 +1154,11 @@ writes. (Source of truth: `nova --help` / `nova <command> --help`, v0.1.0.)
 
 - Scaffolds a new project directory: manifest, sources, indexes telemetry off by
   default, writes lockfile.
-- `--template classic|blank|landing|blog` â€” starter `.nv` + assets per template;
+- `--template classic|blank|landing|blog` — starter `.nv` + assets per template;
   `blank` is the minimal empty component, `landing`/`blog` add sections, fonts
   and prebuilt routes typical of that shape.
 
-**`nova check`** â€” parse current-directory project, run diagnostics + a11y style.
+**`nova check`** — parse current-directory project, run diagnostics + a11y style.
 
 | Option | Effect |
 | --- | --- |
@@ -1169,11 +1169,11 @@ writes. (Source of truth: `nova --help` / `nova <command> --help`, v0.1.0.)
 
 Emit: diagnostics list (text) with codes, line/col, fixes where offered.
 
-**`nova doctor [--json]`** â€” environment check: Node version + toolchain stages,
+**`nova doctor [--json]`** — environment check: Node version + toolchain stages,
 manifest validity, project permissions, cache state, diagnostics count, engine
 identity. The desktop app shells into this after upgrade/reinstall.
 
-**`nova diagnostics`** â€” print diagnostics.
+**`nova diagnostics`** — print diagnostics.
 
 | Option | Effect |
 | --- | --- |
@@ -1183,18 +1183,18 @@ identity. The desktop app shells into this after upgrade/reinstall.
 | `--verbose` | include messages, related locations, fixes |
 | `--strict, --ci` / `--max-warnings <n>` | policy gating like `check` |
 
-**`nova explain <code>`** â€” docs for one diagnostic code; `nova explain --list`
+**`nova explain <code>`** — docs for one diagnostic code; `nova explain --list`
 prints the whole catalogue with severities and categories.
 
 ### 22.2 Contract, packages, fonts
 
 
 
-**`nova contract generate <openapi.json>`** â€” read the backend's OpenAPI document
+**`nova contract generate <openapi.json>`** — read the backend's OpenAPI document
 and write `nova.contract.json` into the project (path parameters, routes
 allowed, response shapes Nova checks at run time).
 
-**`nova contract check`** â€” validate the manifest's declared contract; flag
+**`nova contract check`** — validate the manifest's declared contract; flag
 loaded-at-build `load()` or `contractViolation` mismatches from the current
 sources/manifest.
 
@@ -1206,19 +1206,19 @@ sources/manifest.
 | `--scaffold [name]` | also write `src/islands/<name>.ts` importing the package |
 
 *Never runs the package's install scripts.* If a package needs a script (a
-native binary build like `sharp`), it won't run through Nova â€” the user either
+native binary build like `sharp`), it won't run through Nova — the user either
 accepts and installs it by hand, or suppresses the finding with a documented
 reason + expiry.
 
-**`nova packages`** â€” `list` (default), `remove <pkg>`, `permissions` (what the
+**`nova packages`** — `list` (default), `remove <pkg>`, `permissions` (what the
 installed set is allowed to touch).
 
-**`nova fonts list | add <family> [--weight 400]`** â€” self-host font families:
+**`nova fonts list | add <family> [--weight 400]`** — self-host font families:
 ### 22.3 Code quality
 
 **`nova lint`** — layered rules: parse diagnostics, structural rules (nesting violations, leaf content) and a11y warnings (2005/2006), surfaced at editor and CI level.
-**`nova fmt [--check]`** â€” canonicalises grammar: `page { }` sugar â†’
-`component Page { render }`, positional args â†’ named attributes, quote
+**`nova fmt [--check]`** — canonicalises grammar: `page { }` sugar →
+`component Page { render }`, positional args → named attributes, quote
 normalisation, spacing of attribute lists, indent width. `--check` exits 1 when
 a change would be needed without writing.
 
@@ -1232,12 +1232,12 @@ a change would be needed without writing.
 | `--json` | emit the fix plan/result as JSON |
 | `--max-fixes <n>` | cap applied writes (default 100) |
 
-**`nova a11y [--json] [--strict]`** â€” accessibility audit (ARIA validation,
+**`nova a11y [--json] [--strict]`** — accessibility audit (ARIA validation,
 missing accessible names, image alt checks); `--strict` fails on problems.
 
 ### 22.4 Build, export, serve, preview
 
-**`nova build`** â€” compile current components to HTML/CSS + inline runtime.
+**`nova build`** — compile current components to HTML/CSS + inline runtime.
 
 | Option | Effect |
 | --- | --- |
@@ -1245,14 +1245,14 @@ missing accessible names, image alt checks); `--strict` fails on problems.
 | `--optimize-assets` | generate responsive variants per `media ladder` rules |
 | `--split` | emit `routes/<name>.<hash>.html` + cacheable `nova.<hash>.js` |
 
-**`nova export`** â€” production single-page build (same build options) plus:
+**`nova export`** — production single-page build (same build options) plus:
 
 | Option | Effect |
 | --- | --- |
 | `--incremental` | reuse unchanged hashed assets from the previous export |
 | `--branch <name>` | write a per-branch export instead (F-63 preview targets) |
 
-**`nova serve [port]`** â€” serve a finished static export.
+**`nova serve [port]`** — serve a finished static export.
 
 | Option | Effect |
 | --- | --- |
@@ -1270,13 +1270,13 @@ missing accessible names, image alt checks); `--strict` fails on problems.
 | `--port <n>` | static preview port (default auto-assign) |
 | `--keep` | skip re-export when the branch already has a preview |
 
-**`nova dev [--env <name>] [--replay]`** â€” lightweight local preview server.
+**`nova dev [--env <name>] [--replay]`** — lightweight local preview server.
 `--env` selects the environment for variable resolution; `--replay` records
 consent-gated session replays surfaced at `GET /__nova_api/replay`.
 
 ### 22.5 Deploy
 
-**`nova deploy`** â€” publish the project.
+**`nova deploy`** — publish the project.
 
 | Option | Effect |
 | --- | --- |
@@ -1292,7 +1292,7 @@ consent-gated session replays surfaced at `GET /__nova_api/replay`.
 checked against what landed on the target before the release activates; content
 addressing means unchanged files are reused on `rollback`.
 
-**Environments** â€” `nova.deploy.toml`:
+**Environments** — `nova.deploy.toml`:
 
 ```toml
 [environments.production.vars]
@@ -1312,7 +1312,7 @@ API_URL = "https://api.example.com"
 | `--json` | emit the result as JSON |
 | `--strict, --ci` / `--max-warnings <n>` | policy gating |
 
-**Suppressions** live in `nova.toml` â€” they are deliberate, documented, and
+**Suppressions** live in `nova.toml` — they are deliberate, documented, and
 expire:
 
 ```toml
@@ -1322,37 +1322,37 @@ reason = "sharp needs its install script to fetch the prebuilt binaries"
 expires = "2026-12-31"
 ```
 
-### 22.7 Media (`nova media <pipeline>` â€” pipeline-first form)
+### 22.7 Media (`nova media <pipeline>` — pipeline-first form)
 
-**`media ladder <image>`** â€” responsive image ladder.
+**`media ladder <image>`** — responsive image ladder.
 
 | Option | Effect |
 | --- | --- |
 | `--widths <list>` | widths in CSS px (comma separated) |
 | `--formats <list>` | `avif`, `webp`, `jpeg`, `png` |
-| `--quality <n>` | encoder quality 1â€“100 |
-| `--retina` | also emit 2Ã— variants |
+| `--quality <n>` | encoder quality 1–100 |
+| `--retina` | also emit 2× variants |
 | `--name <name>` | base file name of the generated set |
 | `--subdir <dir>` | under `assets/` (default `images`) |
 | `--json` | emit result as JSON |
 
-**`media hls <video>` / `media dash <video>`** â€” adaptive streaming packages:
+**`media hls <video>` / `media dash <video>`** — adaptive streaming packages:
 renditions (`--widths`), segment length (`--segment-seconds`, default 6), output
 directory name (`--name`, under `assets/video/`, `--subdir`), `--json`.
 
-**`media sprite <video>`** â€” hover-preview sprite sheet: `--frame-width 160`,
+**`media sprite <video>`** — hover-preview sprite sheet: `--frame-width 160`,
 `--frame-height 90`, `--columns 6`, `--rows 5`, `--fps 1` sampling frame-rate,
 name/subdir/json as above.
 
-**`media audio <source>`** â€” audio conversion: `--preset mp3|ogg|m4a`,
+**`media audio <source>`** — audio conversion: `--preset mp3|ogg|m4a`,
 `--bitrate 128k` (default) up to 320k, trim with `--start <s>` and
 `--duration <s>`, stored under `assets/audio/`.
 
-**`media model <file>`** â€” store a 3D model (GLB, glTF JSON, KTX 2.0) in the
+**`media model <file>`** — store a 3D model (GLB, glTF JSON, KTX 2.0) in the
 hash-addressed `assets/models` store (F-56); pairs with
 `nova add three --scaffold model-viewer` for islands (F-54).
 
-**`media model-optimize <glb>`** â€” external-optimize stored model:
+**`media model-optimize <glb>`** — external-optimize stored model:
 
 | Option | Effect |
 | --- | --- |
@@ -1361,7 +1361,7 @@ hash-addressed `assets/models` store (F-56); pairs with
 | `--tool <cmd>` | use another tool executable (never bundled) |
 | `--tool-arg <a>` | extra argument passed through (repeatable) |
 
-**`media cutout <image>`** â€” background removal (MED-03), stored under
+**`media cutout <image>`** — background removal (MED-03), stored under
 `assets/cutouts`, original kept (restorable):
 
 | Option | Effect |
@@ -1372,7 +1372,7 @@ hash-addressed `assets/models` store (F-56); pairs with
 
 ### 22.8 Assets
 
-**`nova assets`** â€” manage the project asset index.
+**`nova assets`** — manage the project asset index.
 
 | Args / options | Effect |
 | --- | --- |
@@ -1386,18 +1386,18 @@ hash-addressed `assets/models` store (F-56); pairs with
 
 ### 22.9 Tooling servers, updates, doctor
 
-**`nova lsp`** â€” start the language server (JSON-RPC over stdio), for editors.
+**`nova lsp`** — start the language server (JSON-RPC over stdio), for editors.
 Header it serves: diagnostics, formatting (canonical serializer), hover,
 completions, code actions wired to the same quick-fix pipeline.
 
-**`nova mcp [--stdio] [--project <dir>]`** â€” MCP server for AI agents.
+**`nova mcp [--stdio] [--project <dir>]`** — MCP server for AI agents.
 
 | Option | Effect |
 | --- | --- |
 | `--stdio` | serve the MCP protocol on stdio (the default) |
 | `--project <dir>` | the project the tools operate on (default cwd) |
 
-**`nova update`** â€” check the signed update manifest and (with `--apply`)
+**`nova update`** — check the signed update manifest and (with `--apply`)
 download and launch this platform's installer (F-76).
 
 | Option | Effect |
@@ -1410,10 +1410,10 @@ download and launch this platform's installer (F-76).
 | `--allow-unsigned` | explicitly accept an unsigned manifest (audit trail) |
 | `--json` | emit the result as JSON |
 
-**`nova plugins list`** â€” list plugins, what each declares, and what has been
+**`nova plugins list`** — list plugins, what each declares, and what has been
 approved (the permission surface keeps everything explicit).
 
-**`nova version` / `nova help`** â€” print the version / this command table.
+**`nova version` / `nova help`** — print the version / this command table.
 
 ---
 
@@ -1457,14 +1457,14 @@ nova preview --branch feature-hero            # serve + share the preview URL
 nova deploy --prod                            # land it when reviewed
 ```
 
-Each command's policy exit codes (0/1/2/3) chain cleanly in CI â€” e.g.
+Each command's policy exit codes (0/1/2/3) chain cleanly in CI — e.g.
 `nova check --ci && nova security all --ci && nova build` fails before deploy on
 any policy-level issue.
 
 
 ---
 
-# PART IV â€” ANIMATIONS Â· MEDIA Â· DRAG-AND-DROP (THE IN-DEPTH BREAKDOWNS)
+# PART IV — ANIMATIONS · MEDIA · DRAG-AND-DROP (THE IN-DEPTH BREAKDOWNS)
 
 The features people touch daily, at full depth: every animation affordance, every
 image/video capability, and the complete drag-and-drop machinery of the visual
@@ -1472,7 +1472,7 @@ studio. Everything below is grounded in the shipped code and its tests.
 
 ---
 
-## 25. Animations & motion â€” how `animation:` actually works
+## 25. Animations & motion — how `animation:` actually works
 
 ### 25.1 The motion document (where animations come from)
 
@@ -1518,10 +1518,10 @@ view(class: "row", animation: "fadeIn, slideUp") { ... }      // a list
 ```
 
 `parseAnimationNames()` accepts comma/whitespace lists and deliberately drops
-CSS keywords and time tokens (`"fadeIn 0.3s ease"` â†’ `["fadeIn"]`), so durations
+CSS keywords and time tokens (`"fadeIn 0.3s ease"` → `["fadeIn"]`), so durations
 stay in the document where they belong. Names that are not declared in the
 motion document are filtered out of `data-nv-anim` and raise the
-`MOT_UNKNOWN_ANIMATION` warning â€” the build tells you the animation doesn't
+`MOT_UNKNOWN_ANIMATION` warning — the build tells you the animation doesn't
 exist instead of failing in production.
 
 ### 25.3 What gets compiled (and the five trigger kinds)
@@ -1530,7 +1530,7 @@ exist instead of failing in production.
 
 | Trigger | Compiled to | Fires |
 | --- | --- | --- |
-| `load` | `[data-nv-anim~="name"] { animation: â€¦ }` | when the element first renders |
+| `load` | `[data-nv-anim~="name"] { animation: … }` | when the element first renders |
 | `hover` | `:hover` | pointer enters |
 | `focus` | `:focus` **and** `:focus-visible` | tab focus, either selector |
 | `click` | `.nv-anim-play-<name>` class + runtime JS | click listener (`element.animate()`) |
@@ -1540,10 +1540,10 @@ Per definition the compiler writes:
 
 - `@keyframes nv-kf-<name>` with offsets normalised to `%` (`from`/`to` are
   accepted), per-keyframe `animation-timing-function` supported.
-- A sanitised `animation:` shorthand â€” `nv-kf-<name> duration easing delay
-  iterations direction fill` â€” so arbitrary author CSS can never slip in.
+- A sanitised `animation:` shorthand — `nv-kf-<name> duration easing delay
+  iterations direction fill` — so arbitrary author CSS can never slip in.
 - **Reduced motion guard:** every animation is wrapped with
-  `@media (prefers-reduced-motion: reduce) { â€¦ animation: none !important }`,
+  `@media (prefers-reduced-motion: reduce) { … animation: none !important }`,
   so users with the OS setting never get motion. This is automatic, not opt-in.
 
 ### 25.4 Timing and easing options (the full list)
@@ -1552,11 +1552,11 @@ Per definition the compiler writes:
 | --- | --- | --- |
 | `duration` | `400` (ms number) or `"400ms"` / `"0.4s"` | required-ish |
 | `delay` | number or CSS time string | `0` |
-| `easing` | any CSS easing (`ease`, `linear`, `ease-in-out`, `cubic-bezier(â€¦)`) | `ease` |
+| `easing` | any CSS easing (`ease`, `linear`, `ease-in-out`, `cubic-bezier(…)`) | `ease` |
 | `iterations` | number or `"infinite"` | `1` |
 | `direction` | `normal` / `reverse` / `alternate` / `alternate-reverse` | `normal` |
 | `fill` | `none` / `forwards` / `backwards` / `both` | `none` |
-| keyframe `easing` | per-keyframe override | â€” |
+| keyframe `easing` | per-keyframe override | — |
 
 Only `click`/`scroll` need the runtime: `compileMotionToWaapi()` +
 `compileMotionRuntime()` emit a small inline script driving clicks and the
@@ -1568,7 +1568,7 @@ emits JS only when required, so a load-only project ships zero motion JS.
 `COMPOSITOR_FRIENDLY_PROPERTIES` = `transform`, `opacity`, `filter`,
 `backdrop-filter`, `color`, `background-color`, `border-color`. A keyframe that
 touches *anything else* (layout-triggering properties like `width`, `top`,
-`margin`) emits the `PERF_EXPENSIVE_ANIMATION` (NOVA-PERF-9002) warning â€” you
+`margin`) emits the `PERF_EXPENSIVE_ANIMATION` (NOVA-PERF-9002) warning — you
 can still use it, but the build names the cost.
 
 **Covered by tests:** `tests/mot01_motion.test.ts` (triggers hover/focus, name
@@ -1589,27 +1589,27 @@ Defaults in `@nova/media`'s image worker (`DEFAULT_LADDER_CONFIG`):
 | formats | **avif, webp, jpeg, png** | all requested formats are encoded per width |
 | quality | **80** (avif/webp/jpeg) | overridden by `--quality <n>` |
 | fit | `inside` | aspect ratio preserved |
-| retina (`--retina`) | adds 2Ã— of each width | e.g. 640px design â†’ also a 1280w |
+| retina (`--retina`) | adds 2× of each width | e.g. 640px design → also a 1280w |
 
 Outputs, per generated set:
 
-- **Hash-addressed files** `assets/images/<name>-<width>w.<ext>` â€” identical
+- **Hash-addressed files** `assets/images/<name>-<width>w.<ext>` — identical
   bytes replay to the identical path, which is what makes deploys reuse
   previously uploaded variants and cache-invalidation exact.
-- **`srcset`** strings per format (`path 320w, path 640w, â€¦`).
+- **`srcset`** strings per format (`path 320w, path 640w, …`).
 - **A ready-to-paste `<picture>`**: `<source type="image/avif">` and
   `<source type="image/webp">` ahead of a `<img loading="lazy">` fallback that
-  carries intrinsic `width`/`height` â€” the anti-CLS contract.
+  carries intrinsic `width`/`height` — the anti-CLS contract.
 - Flags on the command: `--widths`, `--formats`, `--quality`, `--retina`,
   `--name`, `--subdir`, `--json` (machine-readable report).
 
-### 26.2 LQIP â€” the built-in image placeholder
+### 26.2 LQIP — the built-in image placeholder
 
 Every image can carry a **Low-Quality Image Placeholder**, generated
 automatically:
 
 - a ~20px-wide JPEG blur (quality 40) inlined as a `data:` URI, and
-- a 1Ã—1-sampled **dominant colour** as `#rrggbb`.
+- a 1×1-sampled **dominant colour** as `#rrggbb`.
 
 In builds the LQIP is emitted as the `<img>`'s `background-image` layered over
 `background-color:<dominant-color>`, so a slow connection shows an in-focus
@@ -1623,7 +1623,7 @@ a **"LQIP: on"** toggle that (re)generates placeholders on demand via
 - `list` shows the index with **unused** and **duplicate** detection (`--unused`,
   `--duplicates`, `--json`), so dead media can be pruned before a release.
 - `import` (`--name`, `--subdir`) copies files into the hash-addressed store.
-- `remove` **refuses while the asset is referenced** (`--force` overrides) â€”
+- `remove` **refuses while the asset is referenced** (`--force` overrides) —
   deleting a used hero image by accident is a CLI error, not a broken deploy.
 
 ### 26.4 In-language image behaviour
@@ -1636,23 +1636,23 @@ image(src: "assets/images/hero.avif", alt: "Product on a desk")
   explicit `alt: ""` marks a decorative image intentionally).
 - `<picture>` markup and lazy loading come from the ladder flow above; the
   compiler keeps `width`/`height` on the element to reserve layout space.
-- 3D models are a separate store (`assets/models`) â€” see Â§13.5.
+- 3D models are a separate store (`assets/models`) — see §13.5.
 
 ---
 
 ## 27. Video features (every capability, exactly)
 
-### 27.1 Adaptive streaming â€” HLS and MPEG-DASH
+### 27.1 Adaptive streaming — HLS and MPEG-DASH
 
 `nova media hls <video>` / `nova media dash <video>`:
 
-- **Rendition ladder (defaults):** 1920 Ã— @5000 kbps, 1280 Ã— @2800, 854 Ã— @1400,
-  640 Ã— @800 kbps. Renditions **wider than the probed source are dropped**
+- **Rendition ladder (defaults):** 1920 × @5000 kbps, 1280 × @2800, 854 × @1400,
+  640 × @800 kbps. Renditions **wider than the probed source are dropped**
   (never upscaled); bitrates interpolate quadratically with a floor of
-  150/300 kbps â€” small clips don't get absurdly high bitrate presets.
+  150/300 kbps — small clips don't get absurdly high bitrate presets.
 - **Segments:** 6 s default (`--segment-seconds <n>`).
 - **Outputs:** `assets/video/<name>/master.m3u8` (HLS) or `manifest.mpd` (DASH),
-  plus rendition folders â€” the streaming-side mirror of the image ladder's
+  plus rendition folders — the streaming-side mirror of the image ladder's
   content-addressing.
 - **Player markup is generated for you:**
 
@@ -1663,7 +1663,7 @@ image(src: "assets/images/hero.avif", alt: "Product on a desk")
   ```
 
   (DASH uses `application/dash+xml`). By design the generated element is
-  **no-autoplay** â€” user-initiated playback only, `controls` + `playsinline`
+  **no-autoplay** — user-initiated playback only, `controls` + `playsinline`
   always on.
 
 ### 27.2 Poster frames
@@ -1672,33 +1672,33 @@ image(src: "assets/images/hero.avif", alt: "Product on a desk")
 seconds (`--at`), default format `jpg`, stored as
 `assets/media/<stem>-frame-<t>s.<ext>`, then referenced as `poster:` so the
 player shows a real frame before the first byte of video loads. Extension is
-sanitised (`sanitizeExtension`) â€” the poster path cannot escape the media dir.
+sanitised (`sanitizeExtension`) — the poster path cannot escape the media dir.
 
-### 27.3 Hover-previews â€” the sprite sheet
+### 27.3 Hover-previews — the sprite sheet
 
 `nova media sprite <video>` samples ~1 fps of stills (both configurable) into a
-**grid image** (defaults: 160 Ã— 90 frames, 6 columns Ã— 5 rows) stored as PNG
+**grid image** (defaults: 160 × 90 frames, 6 columns × 5 rows) stored as PNG
 under `assets/video/`, plus a `.nova-sprite` CSS rule with the
 `background-position` math. Hover-preview islands scrub that sprite instead of
-playing the video â€” a row of N clips costs one `fetch()` of the sprite instead
+playing the video — a row of N clips costs one `fetch()` of the sprite instead
 of N media decodes. Defaults overridable via `--frame-width`, `--frame-height`,
 `--columns`, `--rows`, `--fps`, `--name`, `--json`.
 
 ### 27.4 Audio
 
-`nova media audio <source>` â€” convert to `mp3` (default), `ogg` or `m4a`,
+`nova media audio <source>` — convert to `mp3` (default), `ogg` or `m4a`,
 bitrate `--bitrate` (128k default up to 320k), trim with `--start` /
 `--duration`, stored under `assets/audio/`. Works from an audio file **or the
 audio track of a video**.
 
-### 27.5 Background removal â€” the two cutout adapters
+### 27.5 Background removal — the two cutout adapters
 
 `nova media cutout <image>` removes backgrounds and writes the result under
 `assets/cutouts` while **keeping the original** (restorable at any time).
 
 | Adapter | What it is | Scope / honesty |
 | --- | --- | --- |
-| `--adapter builtin-chroma` | fully built-in chroma fill; **zero installs, zero network** | works when the background is even/flat â€” studio shots, plain tables, green-screen product photos. Hard/real-world backgrounds are outside its contract. |
+| `--adapter builtin-chroma` | fully built-in chroma fill; **zero installs, zero network** | works when the background is even/flat — studio shots, plain tables, green-screen product photos. Hard/real-world backgrounds are outside its contract. |
 | `--adapter rembg` | shells out to a pip-installed segmentation runtime (`--model`, `--tool`, `--tool-arg` pass through) | handles busy backgrounds; the external model is user-owned (not bundled), which is what keeps Nova's install offline-safe. |
 
 The cutout is produced once and content-addressed like every other asset, so
@@ -1706,7 +1706,7 @@ re-running `cutout` on the same source is free.
 
 ---
 
-## 28. Drag-and-drop â€” the complete breakdown
+## 28. Drag-and-drop — the complete breakdown
 
 The visual studio's drag-and-drop ("visual synchronisation") is a **two-sided
 protocol** between the *preview canvas* (a live rendered page) and the *studio
@@ -1716,57 +1716,57 @@ never disagree.
 
 ### 28.1 Sides
 
-**Side 1 â€” the canvas (`initDraggableElements`, `@nova/web-engine` studio bridge):**
+**Side 1 — the canvas (`initDraggableElements`, `@nova/web-engine` studio bridge):**
 
-- Every element carrying `data-nova-id` is marked `draggable="true"` â€” **except**
+- Every element carrying `data-nova-id` is marked `draggable="true"` — **except**
   the root element and anything with `data-nova-action` / `data-nova-submit`:
   buttons with actions stay clickable first-class, not draggable.
 - `dragstart` stores the node id (also on `text/plain`), sets
   `effectAllowed = "move"`, and posts `nova:canvas_drag_start` to the studio.
 - `dragover` resolves the drop target with `findNovaTarget()` (walks up to the
   nearest `data-nova-id` ancestor) and decides the **drop position by geometry**:
-  - hovering a *container* (`data-nova-component`, `div/section/main` â€” or any
+  - hovering a *container* (`data-nova-component`, `div/section/main` — or any
     element Nova knows is a container) taller than 60 px with the pointer
-    between 25â€“75 % of its height â†’ **`inside`** (drop as a child);
-  - pointer in the top half of the element â†’ **`before`** (insert as a
+    between 25–75 % of its height → **`inside`** (drop as a child);
+  - pointer in the top half of the element → **`before`** (insert as a
     preceding sibling);
-  - bottom half â†’ **`after`**.
+  - bottom half → **`after`**.
 - **Governance/validation happens here:** dropping a node **onto itself or
-  inside its own subtree is rejected** (`closest('[data-nova-id="â€¦"]')` check) â€”
+  inside its own subtree is rejected** (`closest('[data-nova-id="…"]')` check) —
   the DOM cannot be wrapped inside its own child, and the studio cannot build a
   `.nv` file that says otherwise.
 - Visual feedback: `updateDropIndicator()` renders either a dashed cyan box
   (inside) or 2 px lines (before/after) via the transient
   `<div id="__nova_drop_indicator">` overlay.
 
-**Side 2 â€” the studio (palette + tree):**
+**Side 2 — the studio (palette + tree):**
 
-- **Palette insert** â€” ~20 built-in buttons (`+ Heading`, `+ Text`, `+ Button`,
-  â€¦) plus one per custom component in the project are `draggable` with
+- **Palette insert** — ~20 built-in buttons (`+ Heading`, `+ Text`, `+ Button`,
+  …) plus one per custom component in the project are `draggable` with
   `startPaletteDrag(event,'View')` etc., setting
   `activeDrag = { type: 'palette_insert', elementType }` with
   `effectAllowed = "copy"` (it creates; it doesn't move).
-- **Tree move** â€” every tree node is `draggable` (`startNodeDrag`, type
+- **Tree move** — every tree node is `draggable` (`startNodeDrag`, type
   `node_move`) except the document root; a CSS class visibly marks `.dragging`
   (why you're moving).
 - The tree computes the **same before/after/inside geometry** with the same
-  25â€“75 % ratio rule, showing `.drop-before` / `.drop-after` / `.drop-inside`
-  classes with the format `data-drop-pos` â€” identical semantics on both sides,
+  25–75 % ratio rule, showing `.drop-before` / `.drop-after` / `.drop-inside`
+  classes with the format `data-drop-pos` — identical semantics on both sides,
   because they're the same rule twice.
 
-### 28.2 The drop â†’ write-back pipeline (what actually happens when you let go)
+### 28.2 The drop → write-back pipeline (what actually happens when you let go)
 
 `handleDropAction(drag, targetId, position)`:
 
 1. **palette_insert:** `createElementNode(type)` builds a component node from
    the element prefab list (id, starter style, sensible auto-children for
    `list/table/row/if/for`; custom components instantiated with no children).
-2. **node_move:** guarded â€” moving a node onto itself, onto the root, or into
+2. **node_move:** guarded — moving a node onto itself, onto the root, or into
    its own subtree is rejected (the same guard as the canvas, enforced twice).
 3. The change is turned into a **document operation**:
    - `insert_child` (parentId + child + index; falls back to the root document
      when the target isn't a container), or
-   - `move_node` (target â†’ newParent + sibling index adjustment).
+   - `move_node` (target → newParent + sibling index adjustment).
 4. `applyOp` POSTs it to **`POST /__nova_api/operation`**. The server
    normalises the op to a `DocumentOperation`
    (`insert-node` / `move-node` / `set-property` / `set-style` / `remove-node`)
@@ -1774,11 +1774,11 @@ never disagree.
    (`activeDoc.applyOperation(op)`).
 5. On success the document is **re-serialised to canonical form**
    (`printNovaComponent`), and `persistProjectFile(entryFilePath, newSource)`
-   writes the file â€” **the same serializer as `nova fmt`** â€” then hot reload
+   writes the file — **the same serializer as `nova fmt`** — then hot reload
    and re-index kick in, and the studio refreshes the tree, inspector and code
    editor (`loadEditorSource()`).
-6. On failure the server returns **HTTP 400 with `SYNC_MISSING_MAP`** â€”
-   "the visual edit could not be mapped onto the current source" â€” and the
+6. On failure the server returns **HTTP 400 with `SYNC_MISSING_MAP`** —
+   "the visual edit could not be mapped onto the current source" — and the
    source is left untouched. A glitchy drag can *not* corrupt the file; the
    worst case is an error you can see.
 
@@ -1793,7 +1793,7 @@ model, and the text file is its serialisation.
   `sessionStorage["__nova_selected_id"]`.
 - **Double-click enters inline text editing** (temporary `contenteditable` in
   the canvas); on blur/change it posts `nova:text_change`, which flows through
-  the same `set-property` op â†’ serialise â†’ write-back pipeline as a drag.
+  the same `set-property` op → serialise → write-back pipeline as a drag.
 - Studio keyboard shortcuts orbit this: `Ctrl+S` save, `Ctrl+Z/Y` undo/redo,
   `Ctrl+\` cycles the view (code/preview modes), `Escape` dismisses overlays
   (media menu, dialogs). (Canvas drag itself is pointer-only today; keyboard-
@@ -1810,7 +1810,7 @@ model, and the text file is its serialisation.
   server applies `move-node` reorders.
 - **E2E (`e2e/drag-drop.spec.ts`):** a palette drag of `+ Heading` onto a tree
   node must (a) increase the model's `heading` count in `/__nova_api/project`
-  and (b) **land in `src/index.nv`** â€” the write-back is scripted end-to-end;
+  and (b) **land in `src/index.nv`** — the write-back is scripted end-to-end;
   and a tree reorder via raw `dragstart/dragover/drop` `DragEvent`s (center of
   the row = `inside`) must show the moved node as a child **in both the model
   and the `.nv` source**.
@@ -1819,23 +1819,23 @@ model, and the text file is its serialisation.
 
 ```
 palette drag (copy)          tree/canvas drag (move)
-        â”‚                            â”‚
+        │                            │
    activeDrag {type}          activeDrag {nodeId}
-        â””â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”¬â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”˜
-                     â–¼
-        drop target + position  (inside | before | after)   â† geometry + guards
-                     â–¼
-          handleDropAction â†’ document op
+        └────────────┬───────────────┘
+                     ▼
+        drop target + position  (inside | before | after)   ← geometry + guards
+                     ▼
+          handleDropAction → document op
         (insert_child / move_node)
-                     â–¼
+                     ▼
        POST /__nova_api/operation
-                     â–¼
+                     ▼
      applyOperation(in-memory document)
-                     â–¼
-    printNovaComponent (serializer) â†’ persist
-                     â–¼
-   written .nv (canonical) â†’ hot reload â†’ re-index
-                     â–¼
+                     ▼
+    printNovaComponent (serializer) → persist
+                     ▼
+   written .nv (canonical) → hot reload → re-index
+                     ▼
    tree + inspector + code editor refresh
 ```
 
@@ -1846,7 +1846,7 @@ canonical source.
 
 ---
 
-# PART V â€” WHERE YOU CAN EDIT THE CODE (EVERY AUTHORING SURFACE)
+# PART V — WHERE YOU CAN EDIT THE CODE (EVERY AUTHORING SURFACE)
 
 Same conclusion as everywhere else in Nova: **the `.nv` source file is the only
 truth, and every surface that edits it ends at the same serializer, the same
@@ -1854,30 +1854,30 @@ diagnostics, and the same file write.** Here are all the places you can edit,
 with exactly what each one is, what it offers, and what it does when you type.
 
 ```
-IF CODE IS EDITED BETWEENâ€¦
-â””â”€â”€ SURFACE 1 â€” Studio code editor (in-app, split/full)
-    Â· GET /__nova_api/source (3-way tracked by baseHash)
-    Â· POST /__nova_api/source (parses + validates BEFORE write)
-    Â· live analysis (POST /__nova_api/analyze, 300ms debounced)
-    Â· conflict detection (409 â†’ three-way merge UI)
-â””â”€â”€ SURFACE 2 â€” the Canvas (visual editing)
-    Â· drag-and-drop / inline text / inspector tabs
-    Â· every change â†’ POST /__nova_api/operation â†’ applyOperation
-    Â· final printNovaComponent â†’ .nv file write (undo + journal)
-â””â”€â”€ SURFACE 3 â€” editors/vscode (Nova Tools extension)
-    Â· .nv file association, TextMate highlighting, file/icon theme
-    Â· LSP: diagnostics on didChange, QuickFix, hover, completion, format
-â””â”€â”€ SURFACE 4 â€” CLI tools
-    Â· nova fmt (canonical serialization) Â· --check = dry-run
-    Â· nova fix --apply (quick-fix journal with risk classes)
-    Â· nova check --watch (feedback on every save)
-    Â· nova lsp (full language server in your own editors)
-â””â”€â”€ SURFACE 5 â€” nova mcp (AI agents)
-    Â· nova_apply_edit (atomic, journaled, expectedTextHash guard)
-    Â· nova_fix / nova_undo / nova_read_source / nova_search
-â””â”€â”€ SURFACE 6 â€” templates & scaffolds
-    Â· nova init --template classic|blank|landing|blog
-    Â· nova add <pkg> --scaffold <island>
+IF CODE IS EDITED BETWEEN…
+└── SURFACE 1 — Studio code editor (in-app, split/full)
+    · GET /__nova_api/source (3-way tracked by baseHash)
+    · POST /__nova_api/source (parses + validates BEFORE write)
+    · live analysis (POST /__nova_api/analyze, 300ms debounced)
+    · conflict detection (409 → three-way merge UI)
+└── SURFACE 2 — the Canvas (visual editing)
+    · drag-and-drop / inline text / inspector tabs
+    · every change → POST /__nova_api/operation → applyOperation
+    · final printNovaComponent → .nv file write (undo + journal)
+└── SURFACE 3 — editors/vscode (Nova Tools extension)
+    · .nv file association, TextMate highlighting, file/icon theme
+    · LSP: diagnostics on didChange, QuickFix, hover, completion, format
+└── SURFACE 4 — CLI tools
+    · nova fmt (canonical serialization) · --check = dry-run
+    · nova fix --apply (quick-fix journal with risk classes)
+    · nova check --watch (feedback on every save)
+    · nova lsp (full language server in your own editors)
+└── SURFACE 5 — nova mcp (AI agents)
+    · nova_apply_edit (atomic, journaled, expectedTextHash guard)
+    · nova_fix / nova_undo / nova_read_source / nova_search
+└── SURFACE 6 — templates & scaffolds
+    · nova init --template classic|blank|landing|blog
+    · nova add <pkg> --scaffold <island>
 ```
 
 ---
@@ -1886,13 +1886,13 @@ IF CODE IS EDITED BETWEENâ€¦
 
 ### 29.1 Where the editor lives
 
-The studio (`nova dev` â†’ studio page, or the desktop app) has three view modes,
-cycled with **`Ctrl+\\`** (Cmd+Backslash) â€” `canvas â†’ split â†’ code â†’ canvas`:
+The studio (`nova dev` → studio page, or the desktop app) has three view modes,
+cycled with **`Ctrl+\\`** (Cmd+Backslash) — `canvas → split → code → canvas`:
 
 | Mode | What you see |
 | --- | --- |
 | **Canvas** | the live preview + tree/inspector; no code |
-| **Split View** | canvas (capped at 50% width) **and** the code editor side-by-side â€” drag on the left, watch the source change on the right |
+| **Split View** | canvas (capped at 50% width) **and** the code editor side-by-side — drag on the left, watch the source change on the right |
 | **Code Editor** | full-screen code editing: syntax-highlighted source, line numbers, live diagnostics, per-component file switcher |
 
 In code mode, **`Ctrl+S`** saves (dirty indicator shows when unsaved), and
@@ -1902,11 +1902,11 @@ In code mode, **`Ctrl+S`** saves (dirty indicator shows when unsaved), and
 
 `GET /__nova_api/source?component=X` returns `{ source, hash, fileName,
 componentName, version }`. The returned **hash is stored as `editorBaseHash`**
-â€” a three-way merge marker used by every save. The editor re-loads disk truth:
+— a three-way merge marker used by every save. The editor re-loads disk truth:
 
 - when you first enter split/code view,
 - when you switch components in the file dropdown,
-- **after every visual operation** (drag-and-drop, inspector edits) â€” the code
+- **after every visual operation** (drag-and-drop, inspector edits) — the code
   pane re-fetches from disk instead of diff-patching its buffer, so tool-driven
   writes always land in the code view correctly,
 - after undo/redo.
@@ -1915,47 +1915,47 @@ componentName, version }`. The returned **hash is stored as `editorBaseHash`**
 
 `POST /__nova_api/source` with `{ source, component, baseHash }`:
 
-1. **Capability-gated** â€” mutating endpoints require an `x-nova-capability`
+1. **Capability-gated** — mutating endpoints require an `x-nova-capability`
    token; plain HTTP writes on the preview server can't touch sources.
 2. **Never blindly overwrites the entry file**; resolves `<Component>.nv` or
    `src/<Component>.nv`.
 3. **Three-way sync against baseHash** (the edit could race another writer):
-   - disk unchanged since you loaded â†’ just write;
-   - *you* didn't touch the editor but the disk changed â†’ **adopts the disk
+   - disk unchanged since you loaded → just write;
+   - *you* didn't touch the editor but the disk changed → **adopts the disk
      version** (`adopted: true`);
-   - *both* edited â†’ the save **returns HTTP 409** with `base / ours / theirs /
+   - *both* edited → the save **returns HTTP 409** with `base / ours / theirs /
      merge` payloads and the conflict UI opens: **mine / theirs / merged**
      three-way buttons, plus a manual revert.
-4. **Parses + validates the new source before writing** â€” a source that breaks
+4. **Parses + validates the new source before writing** — a source that breaks
    the grammar is rejected with blocking errors, not saved.
 5. On success: `persistProjectFile`, document reload, cache invalidation and
-   `notifyUpdate()` â†’ **hot reload of the preview**.
+   `notifyUpdate()` → **hot reload of the preview**.
 6. Live analysis: while you type, a 300 ms-debounced `POST
    /__nova_api/analyze` runs the parser and updates the "N Errors" badge, the
-   footer's first-error line and the editor gutter markers â€” no save required
+   footer's first-error line and the editor gutter markers — no save required
    to see diagnostics.
 
 ---
 
 ## 30. The canvas surfaces (visual editing that writes code)
 
-All of these share **one write pipeline** â€” `POST /__nova_api/operation` â†’
-`applyOperation` on the in-memory document â†’ `printNovaComponent` canonical
-serialisation â†’ `.nv` file write â†’ hot reload (Â§28.2) â€” and therefore always
+All of these share **one write pipeline** — `POST /__nova_api/operation` →
+`applyOperation` on the in-memory document → `printNovaComponent` canonical
+serialisation → `.nv` file write → hot reload (§28.2) — and therefore always
 keep the source canonical and diffable:
 
 | Surface | What it edits | Under the hood |
 | --- | --- | --- |
-| **Drag-and-drop** (palette â†’ canvas, tree reorder, canvas drag) | structure/layout | `insert_child` / `move_node` ops |
-| **Inspector â†’ Properties tab** | class, id, attributes, styles | `set-property` / `set-style` ops |
-| **Inspector â†’ State & Props tab** | state and prop declarations | `set-property` ops |
-| **Inspector â†’ Timeline tab** | keyframe/trigger edits for animations | motion document ops |
-| **Inspector â†’ Motion tab** | animation doc names/triggers | motion document ops |
-| **Inspector â†’ Theme & Tokens tab** | theme preset/token values | manifest/settings ops |
+| **Drag-and-drop** (palette → canvas, tree reorder, canvas drag) | structure/layout | `insert_child` / `move_node` ops |
+| **Inspector → Properties tab** | class, id, attributes, styles | `set-property` / `set-style` ops |
+| **Inspector → State & Props tab** | state and prop declarations | `set-property` ops |
+| **Inspector → Timeline tab** | keyframe/trigger edits for animations | motion document ops |
+| **Inspector → Motion tab** | animation doc names/triggers | motion document ops |
+| **Inspector → Theme & Tokens tab** | theme preset/token values | manifest/settings ops |
 | **Double-click inline text** (`nova:text_change`) | content strings | `set-property` on the text leaf |
 
 Every mutation is **journaled** (Ctrl+Z/Y undo/redo), and the code editor
-refreshes from disk after each one â€” so visual edits and hand edits never
+refreshes from disk after each one — so visual edits and hand edits never
 fork.
 
 ---
@@ -1988,7 +1988,7 @@ the single compiler; the LSP provably publishes the same diagnostics
 
 | Command | What it writes | Guardrails |
 | --- | --- | --- |
-| `nova fmt` | re-serializes every parseable `.nv` via the canonical printer | `--check` = dry run; unparseable files untouched; â‰¤2000 files |
+| `nova fmt` | re-serializes every parseable `.nv` via the canonical printer | `--check` = dry run; unparseable files untouched; ≤2000 files |
 | `nova fix --apply` | quick fixes for the diagnostics | dry-run first (default), `--include-review` covers risk-class fixes, `--max-fixes` caps writes |
 | `nova lint --fix --apply` | lint-resolution writes | journaled (tests assert the journaling) |
 | `nova check --watch` | read-only feedback on every save | chokidar with 200 ms debounce |
@@ -1996,56 +1996,56 @@ the single compiler; the LSP provably publishes the same diagnostics
 
 ---
 
-## 33. `nova mcp` â€” agentic edits (atomic, journaled, gated)
+## 33. `nova mcp` — agentic edits (atomic, journaled, gated)
 
 The MCP server exposes the first-class write tools for AI agents:
 
-- `nova_apply_edit` â€” character-offset edits that are **atomic, journaled, and
+- `nova_apply_edit` — character-offset edits that are **atomic, journaled, and
   inverted on failure**, with an `expectedTextHash` guard (a stale agent can't
   clobber edits made since it read the file).
-- `nova_fix` â€” apply quick fixes from diagnostics.
-- `nova_undo` â€” undo a previous tool write (inverse edits).
+- `nova_fix` — apply quick fixes from diagnostics.
+- `nova_undo` — undo a previous tool write (inverse edits).
 - Read-side companions: `nova_diagnose`, `nova_explain`, `nova_read_source`,
   `nova_search`.
-- All writes confined to the **project root** directory â€” an agent pointing at
+- All writes confined to the **project root** directory — an agent pointing at
   the wrong folder can't reach outside the project.
 
 ---
 
 ## 34. Source bootstraps
 
-- `nova init <name> --template classic|blank|landing|blog` â€” starter `.nv`
+- `nova init <name> --template classic|blank|landing|blog` — starter `.nv`
   files, manifest, assets per template (`TEMPLATE_NAMES` in the CLI).
-- `GET /__nova_api/snippets` / `POST /__nova_api/snippet` â€” library snippets
+- `GET /__nova_api/snippets` / `POST /__nova_api/snippet` — library snippets
   for canned snippets (inserted with the toast-guarded
   `insertLibrarySnippet()` flow).
-- `nova add <pkg> --scaffold <name>` â€” writes `src/islands/<name>.ts` already
+- `nova add <pkg> --scaffold <name>` — writes `src/islands/<name>.ts` already
   importing the package (a code write, but never a package script).
 
 ---
 
 ## 35. How edits propagate (hot reload, all surfaces)
 
-- `nova dev` watches the project with `fs.watch â€¦ recursive`, feeding
+- `nova dev` watches the project with `fs.watch … recursive`, feeding
   `server.notifyUpdate(filename)` with a 100 ms debounce for `.nv` and config
   changes.
 - The watcher **skips pure studio-internal writes** (`lastInternalContent`)
   after its own immediate writes, which prevents feedback loops.
 - Studio also owns an asset watch via `GET
   /__nova_api/assets/watch` (EventSource) so media/index changes refresh live.
-- In practice: save in VS Code â†’ the studio preview reloads; drag in the
-  studio â†’ the VS Code file updates; both write canonical serialization to the
+- In practice: save in VS Code → the studio preview reloads; drag in the
+  studio → the VS Code file updates; both write canonical serialization to the
   same file, so no merge conflicts between user and tool **except** the
   explicit 409 three-way UI above.
 
 *(The engine-level "editing session" of Studio always keeps one active document
-in memory, so all surfaces compose â€” hand files red from disk force the whole
+in memory, so all surfaces compose — hand files red from disk force the whole
 loop, including the code editor's baseHash, to line up.)*
 
 
 ---
 
-# PART VI â€” PROJECT ANATOMY & WORKING ON NOVA ITSELF
+# PART VI — PROJECT ANATOMY & WORKING ON NOVA ITSELF
 
 The last two gaps: what a finished Nova project actually looks like on disk,
 and the commands used to *build and verify Nova itself* in this repository.
@@ -2058,40 +2058,40 @@ and the commands used to *build and verify Nova itself* in this repository.
 
 ```
 talon-site/
-â”œâ”€ nova.project.json          the manifest: name, theme/themePreset/themeTokens,
-â”‚                              "contract": "nova.contract.json", "realtime": {â€¦},
-â”‚                              motion document ("motion": { "animations": [...] }),
-â”‚                              permissions/approvals
-â”œâ”€ nova.toml                  policy: [[suppressions]] (code + reason + expiry)
-â”œâ”€ nova.deploy.toml           deploy environments + vars
-â”œâ”€ src/
-â”‚  â”œâ”€ index.nv                the entry component (root page)
-â”‚  â”œâ”€ <Page>.nv / <Card>.nv   one component per file
-â”‚  â””â”€ islands/                agent-sk scaffolds live here (e.g. model-viewer.ts,
-â”‚                              three.js islands importing added packages)
-â”œâ”€ assets/
-â”‚  â”œâ”€ images/                 hash-addressed ladder output: <name>-<w>w.avif|webp|â€¦
-â”‚  â”œâ”€ video/                  HLS/DASH renditions, sprites, poster frames
-â”‚  â”œâ”€ audio/                  mp3/ogg/m4a conversions
-â”‚  â”œâ”€ models/                 GLB/glTF/KTX 2.0 hash store
-â”‚  â”œâ”€ cutouts/                background-removal results (original kept elsewhere)
-â”‚  â””â”€ fonts/                  self-hosted families
-â”œâ”€ index/ (project asset index)   references: every asset â†’ where it's used
-â”œâ”€ openapi.json               (optional) your backend contract input
-â”œâ”€ nova.contract.json         generated from openapi.json by `nova contract generate`
-â””â”€ dist/                      build/export output (default), runtime target for serve
-    â”œâ”€ nova.manifest.json     the hash ledger (SHA-256/size/kind per file)
-    â”œâ”€ routes/<name>.<hash>.html   (with --split)
-    â””â”€ nova.<hash>.js         the shipped cached runtime (with --split)
+├─ nova.project.json          the manifest: name, theme/themePreset/themeTokens,
+│                              "contract": "nova.contract.json", "realtime": {…},
+│                              motion document ("motion": { "animations": [...] }),
+│                              permissions/approvals
+├─ nova.toml                  policy: [[suppressions]] (code + reason + expiry)
+├─ nova.deploy.toml           deploy environments + vars
+├─ src/
+│  ├─ index.nv                the entry component (root page)
+│  ├─ <Page>.nv / <Card>.nv   one component per file
+│  └─ islands/                agent-sk scaffolds live here (e.g. model-viewer.ts,
+│                              three.js islands importing added packages)
+├─ assets/
+│  ├─ images/                 hash-addressed ladder output: <name>-<w>w.avif|webp|…
+│  ├─ video/                  HLS/DASH renditions, sprites, poster frames
+│  ├─ audio/                  mp3/ogg/m4a conversions
+│  ├─ models/                 GLB/glTF/KTX 2.0 hash store
+│  ├─ cutouts/                background-removal results (original kept elsewhere)
+│  └─ fonts/                  self-hosted families
+├─ index/ (project asset index)   references: every asset → where it's used
+├─ openapi.json               (optional) your backend contract input
+├─ nova.contract.json         generated from openapi.json by `nova contract generate`
+└─ dist/                      build/export output (default), runtime target for serve
+    ├─ nova.manifest.json     the hash ledger (SHA-256/size/kind per file)
+    ├─ routes/<name>.<hash>.html   (with --split)
+    └─ nova.<hash>.js         the shipped cached runtime (with --split)
 ```
 
 Rules the layout bakes in:
 
 - **One component per `.nv` file**; the entry is conventionally `src/index.nv`.
-- **Media paths are content-addressed** â€” rerunning a media pipeline on the
+- **Media paths are content-addressed** — rerunning a media pipeline on the
   same source bytes writes nothing new (idempotent, cache-friendly); renaming
   happens only through the asset index.
-- **Everything referenced is indexed** â€” `nova assets remove` checks the
+- **Everything referenced is indexed** — `nova assets remove` checks the
   reference graph before deleting.
 - **The manifest is the receipt.** `nova.manifest.json` is what `deploy`
   verifies, diff-against-last-release, and what `rollback` reuses.
@@ -2109,22 +2109,22 @@ The commands used in this workspace to build and verify the platform:
 | E2E | `npx playwright test` | 28+ scenarios, incl. drag-and-drop write-back |
 | Build all packages | `pnpm -r run build` | tsc per package |
 | Rust gate | `cargo test && cargo clippy --all-targets` | kernel tests (21) + style |
-| Build Crafts addon (Windows) | `rustup run stable-x86_64-pc-windows-msvc cargo build --release --features addon` then `node scripts/stage-addon.cjs` (in `packages/language-kernel-rs`) | copies `target/release/nova_language_kernel.dll` â†’ `nova.node` (gitignored) |
+| Build Crafts addon (Windows) | `rustup run stable-x86_64-pc-windows-msvc cargo build --release --features addon` then `node scripts/stage-addon.cjs` (in `packages/language-kernel-rs`) | copies `target/release/nova_language_kernel.dll` → `nova.node` (gitignored) |
 | Language bench | `node bench/perf-budget.mjs` | `--language-only` narrows to the language slice |
 | Local CLI without install | `node packages/cli/dist/bin.js --help` | the `nova` binary is the same file |
 
 Repo conventions (the unbreakable ones):
 
-- **Never leave `tmp-*` files at the repo root** â€” the parity fixture collector
+- **Never leave `tmp-*` files at the repo root** — the parity fixture collector
   walks directories starting with `tmp-` and fails on stray artifacts.
 - **Commit hygiene:** `git -c core.safecrlf=false add -A` on Windows (LF in
   repo, CRLF in worktree).
 - **Kernel parity is inviolable:** every change to the Rust lexer must pass the
   parity corpus (identical tokens, identical diagnostics) against the TS
   engine, plus the type-table contract for the NAPI wire.
-- **Diagnostics start from `@nova/diagnostics`** â€” codes live in one place so
+- **Diagnostics start from `@nova/diagnostics`** — codes live in one place so
   the CLI, LSP, SARIF and MCP agree.
-- **Packages never run install scripts** through Nova's own tooling â€” that
+- **Packages never run install scripts** through Nova's own tooling — that
   exception is how `sharp`-style binaries stay out of the trust path.
 
 Where the roadmaps live: `docs/FEATURE_PLAN.md` (F-codes), the
@@ -2134,10 +2134,10 @@ Where the roadmaps live: `docs/FEATURE_PLAN.md` (F-codes), the
 
 ---
 
-# PART VII â€” HOW NOVA WAS BUILT (STACK, LIBRARIES, PER-FEATURE TECHNIQUES)
+# PART VII — HOW NOVA WAS BUILT (STACK, LIBRARIES, PER-FEATURE TECHNIQUES)
 
 The architecture document: exactly which languages, libraries, binaries and
-build techniques produced each feature â€” verified from the manifests and code,
+build techniques produced each feature — verified from the manifests and code,
 not aspirational.
 
 ---
@@ -2150,23 +2150,23 @@ not aspirational.
 | Module system | CommonJS emitted by plain `tsc` | no bundler needed for first-party code |
 | Runtime | **Node 24** (floor 20 in packaging) | pinned in CI and `runtime.json` verification |
 | Workspace | **pnpm 11.7.0**, `packages/*` only | `apps/desktop` and `editors/vscode` deliberately excluded from the workspace |
-| Language engine (2nd) | **Rust** (edition â‰¥ stable toolchain) | `napi 3.6.13` (`napi3`, serde-json) optional behind `addon` |
+| Language engine (2nd) | **Rust** (edition ≥ stable toolchain) | `napi 3.6.13` (`napi3`, serde-json) optional behind `addon` |
 | Desktop shell | **Tauri 2** (Rust, not Electron) | `tauri-build 2`, release profile `lto`, `opt-level "s"`, stripped |
 | Bundling (user islands) | **esbuild 0.27/0.28** | runtime dep of `@nova/bundler`; bundles user TS/TSX for the page |
 | Images | **sharp 0.35** (libvips bindings) | raster resize/convert, sprite sheets, chroma cutout |
 | SVG | **svgo 3.3** | optimization preset-default |
-| Rasterâ†’vector | **@neplex/vectorizer** | SVG trace pipeline |
-| Video/audio | **FFmpeg** (external binary, resolved from `PATH`) | spawned with argument arrays everywhere â€” never a native JS binding |
+| Raster→vector | **@neplex/vectorizer** | SVG trace pipeline |
+| Video/audio | **FFmpeg** (external binary, resolved from `PATH`) | spawned with argument arrays everywhere — never a native JS binding |
 | Background removal | built-in **sharp chroma** or pip-installed **`rembg` CLI** | `execFile` into a tmpdir; Nova never bundles the model |
 | File watching | **chokidar 3** | `nova check --watch`, dev server asset watch |
 | Config parsing | **smol-toml** | `nova.toml` suppressions, `nova.deploy.toml` |
 | Tests | **vitest ^5** (node env), **Playwright ^1.64** (channel: chrome) | 9 e2e specs, workers=1 |
 | CI | GitHub Actions | `ci.yml` (build/typecheck/test/secret scan) + `desktop.yml` (installer) |
-| UI framework for studio/compiled pages | **none** | hand-rendered template strings inside `@nova/web-engine` â€” React/Vue/Svelte exist nowhere in the repo |
+| UI framework for studio/compiled pages | **none** | hand-rendered template strings inside `@nova/web-engine` — React/Vue/Svelte exist nowhere in the repo |
 
 Deliberate deps-philosophy: `@nova/core`, `@nova/language`, `@nova/motion`,
 `@nova/project-model`, `@nova/testing`, `@nova/diagnostics` (only `smol-toml`),
-and the VS Code extension carry **zero third-party runtime dependencies** â€”
+and the VS Code extension carry **zero third-party runtime dependencies** —
 pure std + workspace imports. Third-party code is only allowed where a
 fundamental capability needs it (sharp/FFmpeg/esbuild/chokidar/smol-toml).
 
@@ -2186,7 +2186,7 @@ fundamental capability needs it (sharp/FFmpeg/esbuild/chokidar/smol-toml).
 | `@nova/web-engine` | `assets`, `bundler` (+esbuild), `core`, `diagnostics`, `language`, `media`, `motion`, `project-model`, `diagnostics` |
 | `@nova/cli` | workspace `coffee`-group (language, core, bundler, media, diagnostics, project-model, assets) + **chokidar**, **smol-toml** |
 | `@nova/language-kernel-rs` | Rust crate-only (`serde_json 1`; optional `napi`/`napi-derive` 3.6.13 + `napi-build 2.6.0`) |
-| `editors/vscode` | (none â€” ships grammar, icons, LSP bootstrapping) |
+| `editors/vscode` | (none — ships grammar, icons, LSP bootstrapping) |
 | `@nova/desktop` | devDep `@tauri-apps/cli 2`; Rust: `tauri 2`, `serde_json 1` |
 
 `pnpm`'s `allowBuilds` marks only `esbuild` + `sharp` permitted to run their
@@ -2200,14 +2200,14 @@ build scripts at install time (that exception is what the security scanner's
 | Feature | Built with | Technique |
 | --- | --- | --- |
 | Lexing/parsing (`@nova/language`) | pure TS, no deps | hand-written scanner over UTF-16 units; error-recovering recursive-descent parser |
-| Serializer (canonical `.nv`) | pure TS | the only printer both visual edits and `nova fmt` share â€” one source of canonical truth |
+| Serializer (canonical `.nv`) | pure TS | the only printer both visual edits and `nova fmt` share — one source of canonical truth |
 | ARIA & hygiene analysis (`@nova/language`) | pure TS | token/AST walkers surface 2005/2006 without polluting parse output |
-| Rust kernel (`language-kernel-rs`) | Rust + napi | `cdylib + rlib` crate; parity CLI binary `nova-language-kernel` (`src/main.rs`, stdinâ†’JSON); `addon` feature compiles `load_node.rs` JSON + `Int32Array` zero-copy wire; loader (`index.js`) with CLI fallback |
+| Rust kernel (`language-kernel-rs`) | Rust + napi | `cdylib + rlib` crate; parity CLI binary `nova-language-kernel` (`src/main.rs`, stdin→JSON); `addon` feature compiles `load_node.rs` JSON + `Int32Array` zero-copy wire; loader (`index.js`) with CLI fallback |
 | Compile to HTML/CSS (`@nova/core`) | pure TS | recursion over `NOVA_ELEMENT_CATALOG`; reactive attributes encoded as `data-nova-*`; unknown tags structurally impossible |
-| Browser runtime (`@nova/web-engine`) | hand-written TS emitting vanilla JS | `data-nova-*` diffs, form validation, query cache, optimistic queue, route cache â€” plain standard JS at run time, no framework |
-| Studio (visual editor) | template strings â†’ static HTML + inline JS | three view modes (canvas/split/code), editor with highlight overlay + debounced live analysis, Inspector tabs, tree DnD â€” all real DOM work, not a UI framework |
-| Drag-and-drop bridge | two postMessage surfaces (canvas â†” studio) | geometry-based drop positioning, guards, `DocumentOperation` op application to in-memory doc + serialization write-back |
-| Media pipelines | `@nova/media` on a worker thread | `sharp` raster ops, FFmpeg spawn with progress parsing (`time=`), rembg/chroma cutout adapters â€” codec work stays external |
+| Browser runtime (`@nova/web-engine`) | hand-written TS emitting vanilla JS | `data-nova-*` diffs, form validation, query cache, optimistic queue, route cache — plain standard JS at run time, no framework |
+| Studio (visual editor) | template strings → static HTML + inline JS | three view modes (canvas/split/code), editor with highlight overlay + debounced live analysis, Inspector tabs, tree DnD — all real DOM work, not a UI framework |
+| Drag-and-drop bridge | two postMessage surfaces (canvas ↔ studio) | geometry-based drop positioning, guards, `DocumentOperation` op application to in-memory doc + serialization write-back |
+| Media pipelines | `@nova/media` on a worker thread | `sharp` raster ops, FFmpeg spawn with progress parsing (`time=`), rembg/chroma cutout adapters — codec work stays external |
 | Fonts | `@nova/font-catalog` in web-engine | families + weights self-host into assets via CLI |
 | Dependency supply chain | `@nova/cli` packages + policy | no install-script execution, capability list, deterministic lockfile handling |
 | Asset index & watching | `@nova/assets` + **chokidar** | token-file index, reference graph, refused removals; watch feeds the dev server |
@@ -2220,7 +2220,7 @@ build scripts at install time (that exception is what the security scanner's
 
 ### 41.1 TypeScript side (all packages)
 
-- Each `packages/*` is built by plain `tsc` (`pnpm -r run build`) â€” **no
+- Each `packages/*` is built by plain `tsc` (`pnpm -r run build`) — **no
   bundler in the build** / dist has relative workspace imports resolved by
   pnpm links.
 - `npx tsc --noEmit` is the gate at root and per-package (`typecheck`).
@@ -2231,11 +2231,11 @@ build scripts at install time (that exception is what the security scanner's
 cargo test                      # kernel tests (win test output k=21)
 npx cargo build                  # dev kernel binary
 rustup run stable-x86_64-pc-windows-msvc cargo build --release --features addon
-node scripts/stage-addon.cjs     # target/release/nova_language_kernel.dll â†’ nova.node
+node scripts/stage-addon.cjs     # target/release/nova_language_kernel.dll → nova.node
 ```
 
 The **addon feature is optional by design**: the default build is a pure-Rust
-`rlib` + the `nova-language-kernel` CLI binary â€” that binary is the loader's
+`rlib` + the `nova-language-kernel` CLI binary — that binary is the loader's
 fallback so the flag never breaks machines without a compiled `nova.node`.
 
 ### 41.3 Test pipeline
@@ -2246,9 +2246,9 @@ fallback so the flag never breaks machines without a compiled `nova.node`.
   (uses the system Chrome, no browser download step).
 
 - CI (``.github/workflows`):
-  - **ci.yml** â€” pnpm frozen install â†’ build â†’ typecheck (root + packages) â†’
-    vitest â†’ Action-based secret scan.
-  - **desktop.yml** â€” unsigned installer per PRs; manual variant requires
+  - **ci.yml** — pnpm frozen install → build → typecheck (root + packages) →
+    vitest → Action-based secret scan.
+  - **desktop.yml** — unsigned installer per PRs; manual variant requires
     signing cert + Ed25519 update-key secrets (the current external blockers
     behind those repos missing them).
 
@@ -2271,11 +2271,11 @@ fallback so the flag never breaks machines without a compiled `nova.node`.
    template strings with inline standard-JS behavior (no
    React/Vue/Svelte). That is the ship guarantee: compiled pages depend on
    nothing, load instantly, and cannot rail/prehydrate into a framework
-   mismatch. The studio proves this is viable â€” a full editor with tree,
+   mismatch. The studio proves this is viable — a full editor with tree,
    inspector, split code view, and drag-and-drop in plain DOM.
 2. **tsc-monolith, not a module zoo.** Web-engine's single-file
    ~20k-line module keeps the bridge/studio/serving/server states in one
-   place where the guarantee chain (parse â†’ op â†’ serialize â†’ write-back)
+   place where the guarantee chain (parse → op → serialize → write-back)
    is consistent and tested.
 3. **Optional native kernel behind a feature flag.** Rather than depend on
    windows-specific compilation on every install, the Rust crate always
@@ -2287,11 +2287,11 @@ fallback so the flag never breaks machines without a compiled `nova.node`.
    ladders, LQIP, content-addressing, restorable inputs) but not the
    pixel math.
 5. **The file is the truth, everywhere.** Every surface (studio editor,
-   canvas drag, VS Code, CLI, agents) ends at `printNovaComponent` â†’
+   canvas drag, VS Code, CLI, agents) ends at `printNovaComponent` →
    persist + conflicts handled through three-way merges, so there is no
    shadow model hierarchy to reconcile.
 6. **Package scripts off by default.** One install must not execute
-   what `nova add` installed â€” packages' capability surface is enforced
+   what `nova add` installed — packages' capability surface is enforced
    before any code can even run once.
 
 **Why this stack (one sentence each):** TypeScript + Node for iteration speed
