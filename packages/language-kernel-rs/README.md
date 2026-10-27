@@ -24,10 +24,20 @@ Status (shipped so far):
 
 Not yet (the ordered remainder of the extraction):
 
-1. **Perf bench** �?" the language slice of `bench:perf` wired to the native
-   build so the speedup is measured, not assumed.
-2. **The flattening** �?" flip the default to the native kernel in
-   `packages/language`, keep the TS path as an escape hatch.
+1. ~~Perf bench~~ **SHIPPED (2026-10, the honest outcome).** The language
+   slice of `bench:perf` (`node bench/perf-budget.mjs --language-only`)
+   measures both engines on the same corpus. Result (addon mode, 200
+   samples): TS p50 0.017 ms vs Rust 0.225 ms on a 2.5 KB source, 0.252 ms
+   vs 3.83 ms on 40 KB - the JSON-string wire format loses to the TS engine
+   by ~8-14x regardless of the (now fixed) quadratic `utf16_slice` rescan.
+   The default stays TS; the flag stays opt-in; flipping the default waits
+   for a zero-copy wire (typed-array offsets + a values arena). The bench
+   also surfaced a drift: lone surrogate halves (e.g. emoji 0x1F9CA) are
+   NOT representable as Rust `String` values, so symbol-outside-string
+   sources keep their TS-only shape (strings/indexes match everywhere
+   else). Details in `docs/PERFORMANCE_BUDGET.md`.
+2. **The flattening - ON HOLD** pending the zero-copy wire; the TS engine
+   stays the default and the escape hatch.
 
 The **flag ships** (the last dependency before the flattening):
 `packages/language/src/kernel.ts` routes `Tokenizer.tokenize` through this

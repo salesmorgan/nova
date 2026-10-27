@@ -80,6 +80,26 @@ exits non-zero if the isolated DevServer core exceeds 100 MB **or** the harness
 driver exceeds 250 MB. If the probe child cannot report a measurement, the core
 gate **fails** (it never passes on a missing sample).
 
+**Language-kernel slice (measured Oct 2026, Windows, real napi addon):**
+`node bench/perf-budget.mjs --language-only` runs the language slice: the
+TypeScript engine vs the Rust kernel (`@nova/language-kernel-rs`, addon mode)
+on a 20-card project source (2.5 KB) and a 749-node nested source (40 KB):
+
+| Corpus | TS tokenize p50 | Rust tokenize p50 | Speedup |
+| :--- | --- | --- | --- |
+| 20-card project source (2.5 KB) | 0.017 ms | 0.225 ms | 0.08x |
+| nested 749-node source (40 KB) | 0.252 ms | 3.83 ms | 0.07x |
+
+**Interpretation (measured, not assumed):** at editor-relevant sizes the TS
+tokenizer is faster than the current kernel wire format (tokens cross as a
+JSON string) despite the kernel's native lexing being linear-time (the
+quadratic `utf16_slice` rescan was fixed during this measurement). The Rust
+path's remaining cost is per-token JSON serialization + `JSON.parse`, not
+lexing. Therefore the `NOVA_LANGUAGE_KERNEL=1` flag stays opt-in and the
+default stays the TS engine until the wire format moves to a zero-copy
+protocol (typed-array offsets + a values arena). The kernel's purpose
+remains the break-away (engine sovereignty), with the CLI fallback for CI.
+
 ---
 
 ## 2.2 On-Demand Workload Budgets (implements Rule 1)

@@ -6,7 +6,7 @@
 
 use std::io::Read;
 
-use nova_language_kernel::{parse_source, tokens_to_json, Tokenizer};
+use nova_language_kernel::{parse_source, tokens_to_json_string, Tokenizer};
 
 fn main() {
     let mode = std::env::args().nth(1).unwrap_or_else(|| "tokenize".into());
@@ -17,9 +17,6 @@ fn main() {
         println!("{}", serde_json::to_string(&result.to_json()).expect("serialize"));
     } else {
         let tokens = Tokenizer::new(&source).tokenize();
-        println!(
-            "{}",
-            serde_json::to_string(&tokens_to_json(&tokens)).expect("serialize")
-        );
+        println!("{}", tokens_to_json_string(&tokens));
     }
 }

@@ -125,28 +125,125 @@ async function measureDiagnostics(projectDir, entryFile) {
   };
 }
 
+/**
+ * The language slice: the TypeScript engine vs the Rust kernel
+ * (`@nova/language-kernel-rs`: real napi addon when staged, else the
+ * parity-CLI binary). The shipped flag path is tokens-through-rust + TS
+ * parser; both engines are measured on the same corpus so the speedup is
+ * measured, not assumed.
+ */
+function measureLanguageKernel() {
+  const languageRequire = createRequire(path.join(root, "packages", "language", "src", "noop.js"));  const { Tokenizer, Parser } = languageRequire(path.join(root, "packages", "language", "dist", "index.js"));
+  let kernel;
+  try {
+    kernel = languageRequire(path.join(root, "packages", "language", "node_modules", "@nova", "language-kernel-rs", "index.js"));
+  } catch {
+    kernel = null;
+  }
+  const mode = kernel ? kernel.currentKernelMode() : null;
+  if (!kernel || !mode) {
+    return { kernelMode: null, skipped: "kernel not available (build the addon or the parity CLI)" };
+  }
+
+  const cardCount = 20;
+  const corpus = [
+    { name: "20-card project source", source: Array.from({ length: cardCount }, (_, i) =>
+      `component Card${i} { render { view(class: "card") { heading(level: "2") { text(content: "Card ${i}") } text(content: "Body") } } }`
+    ).join("\n") },
+    { name: "nested 749-node source", source: (() => {
+      let inner = `text(content: "Leaf node")`;
+      for (let i = 0; i < 749; i++) inner = `view(class: "layer-${i}") { ${inner} button(label: "btn-${i}") }`;
+      return `component App { render { ${inner} } }`;
+    })() },
+  ];
+
+  const samples = Math.max(30, Math.min(iterations * 5, 200));
+  const stat = (arr) => ({
+    p50: Math.round(percentile(arr, 50) * 1000) / 1000,
+    p95: Math.round(percentile(arr, 95) * 1000) / 1000,
+  });
+
+  // Warm the JIT a bit before sampling (the loader path is synchronous).
+  for (let w = 0; w < 5; w++) {
+    for (const { source } of corpus) {
+      new Tokenizer(source).tokenize();
+      kernel.tokenizeSource(source);
+    }
+  }
+  const measured = corpus.map(({ name, source }) => {
+    const tsToken = [];
+    const tsParse = [];
+    const kernelToken = [];
+    for (let s = 0; s < samples; s++) {
+      let t0 = process.hrtime.bigint();
+      new Tokenizer(source).tokenize();
+      tsToken.push(Number(process.hrtime.bigint() - t0) / 1e6);
+
+      t0 = process.hrtime.bigint();
+      kernel.tokenizeSource(source);
+      kernelToken.push(Number(process.hrtime.bigint() - t0) / 1e6);
+
+      t0 = process.hrtime.bigint();
+      new Parser(new Tokenizer(source).tokenize()).parse();
+      tsParse.push(Number(process.hrtime.bigint() - t0) / 1e6);
+    }
+    const ts = stat(tsToken);
+    const rust = stat(kernelToken);
+    const both = stat(tsParse);
+    return {
+      name,
+      sourceBytes: source.length,
+      samples,
+      tokenize: {
+        ts: ts,
+        rustKernel: rust,
+        speedup: Math.round((ts.p50 / Math.max(rust.p50, 1e-6)) * 100) / 100,
+      },
+      tokenizeParse: { ts: both },
+    };
+  });
+
+  return { kernelMode: mode, corpus: measured };
+}
+
 async function main() {
   const work = fs.mkdtempSync(path.join(os.tmpdir(), "nova-perf-"));
   try {
     const entryFile = writeProject(work);
-    const sidecar = await measureSidecar(work);
-    const diagnostics = await measureDiagnostics(work, entryFile);
+    const languageOnly = args.includes("--language-only");
+    const sidecar = languageOnly ? null : await measureSidecar(work);
+    const diagnostics = languageOnly ? null : await measureDiagnostics(work, entryFile);
+    const language = measureLanguageKernel();
     const report = {
       measuredAt: new Date().toISOString(),
       sidecar,
       diagnostics,
+      language,
       budgets: { idleCpuPercent: 1, editorRamMB: [250, 350], keystrokeP95Ms: 50 },
     };
     if (jsonOnly) process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
     else {
-      process.stdout.write(
-        [
+      const lines = [];
+      if (!languageOnly) {
+        lines.push(
           `Sidecar idle RAM: ${sidecar.rssMB} MB (budget 250-350 MB)`,
           `Sidecar idle CPU: ${sidecar.cpuPercent}% (budget < 1%)`,
-          `Save -> diagnostics: p50 ${diagnostics.p50} ms, p95 ${diagnostics.p95} ms (budget p95 < 50 ms)`,
-          `Measured ${diagnostics.iterations} saves; raw JSON: node bench/perf-budget.mjs --json`,
-        ].join("\n") + "\n"
-      );
+          `Save -> diagnostics: p50 ${diagnostics.p50} ms, p95 ${diagnostics.p95} ms (budget p95 < 50 ms)`
+        );
+      }
+      if (language.kernelMode) {
+        for (const entry of language.corpus) {
+          lines.push(
+            `Language (kernel ${language.kernelMode}): tokenize ${entry.name}: ` +
+              `TS p50 ${entry.tokenize.ts.p50} ms vs Rust p50 ${entry.tokenize.rustKernel.p50} ms ` +
+              `(${entry.tokenize.speedup}x), tokenize+parse TS p50 ${entry.tokenizeParse.ts.p50} ms`
+          );
+        }
+      } else {
+        lines.push(`Language kernel: skipped (${language.skipped})`);
+      }
+      lines.push(`Measured ${diagnostics?.iterations ?? 0} saves; raw JSON: node bench/perf-budget.mjs --json`);
+      process.stdout.write(lines.join("\n") + "\n");
     }
   } finally {
     fs.rmSync(work, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });

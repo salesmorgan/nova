@@ -6,13 +6,13 @@
 
 use napi_derive::napi;
 
-use crate::{parser, tokens_to_json, Tokenizer};
+use crate::{parser, tokens_to_json_string, Tokenizer};
 
 /// Tokenize a `.nv` source: the TS-shaped `Token` array as a JSON string.
 #[napi]
 pub fn tokenize_json(source: String) -> String {
     let tokens = Tokenizer::new(&source).tokenize();
-    serde_json::to_string(&tokens_to_json(&tokens)).expect("token JSON")
+    tokens_to_json_string(&tokens)
 }
 
 /// Parse a `.nv` source: the TS-shaped `{root, diagnostics, componentName,

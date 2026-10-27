@@ -57,6 +57,10 @@ function collectFixtures(): { name: string; source: string }[] {
     ["emoji", 'text(content: "\u{1F9CA}ry")'],
     ["lone ampersand if", "if n & 2 { }"],
     ["colon inside string", "text(content: \"a: b\")"],
+    // Astral letters ARE valid identifiers on both engines ("𝓐x" = one
+    // 2-unit identifier; lone surrogates are not representable as Rust
+    // strings, so symbol-outside-string halves stay TS-only by design).
+    ["astral letter identifier", "state \u{1D4D0}x = 1"],
   ];
   for (const [name, source] of extra) {
     if (!sources.has(source)) sources.set(source, `inline: ${name}`);

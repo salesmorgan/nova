@@ -1,4 +1,4 @@
-//! The .nv tokenizer + parser, ported 1:1 from
+﻿//! The .nv tokenizer + parser, ported 1:1 from
 //! `packages/language/src/index.ts` (`class Tokenizer` / `class Parser`).
 //! Token and AST shapes, UTF-16 offsets and the `NOVA-LANG-*` diagnostic
 //! `(code, start, end)` stream must be byte-identical to the TypeScript
@@ -155,6 +155,26 @@ impl<'a> Tokenizer<'a> {
         let mut i = 0usize;
         let mut pos = 0usize; // UTF-16 offset of chars[i]
 
+        // UTF-16 unit offset -> char index (O(1) slicing below; the naive
+        // alternative rescans the source per token and goes quadratic).
+        let total_units = *utf16_offsets.last().expect("non-empty");
+        let mut unit_to_char = vec![0usize; total_units + 1];
+        unit_to_char[total_units] = len;
+        for ci in 0..len {
+            let end = utf16_offsets[ci + 1];
+            let start_units = utf16_offsets[ci];
+            unit_to_char[start_units..end.min(total_units)].fill(ci);
+        }
+        let slice_u16 = |from: usize, to: usize| -> String {
+            let a = unit_to_char[from.min(total_units)];
+            let b = if to >= total_units { len } else { unit_to_char[to] };
+            if a >= b {
+                String::new()
+            } else {
+                chars[a..b].iter().collect()
+            }
+        };
+
         while i < len {
             let cur = chars[i];
             let code = cur as u32;
@@ -285,7 +305,7 @@ impl<'a> Tokenizer<'a> {
                     pos = utf16_offsets[i];
                 }
                 let is_terminated = i < len && chars[i] == quote_char;
-                let value = utf16_slice(self.src, content_start, pos);
+                let value = slice_u16(content_start, pos);
                 if is_terminated {
                     i += 1; // closing quote
                     pos = utf16_offsets[i];
@@ -303,7 +323,7 @@ impl<'a> Tokenizer<'a> {
                 || is_unicode_letter(cur);
             if is_alpha_or_unicode {
                 let start = pos;
-                i += char_units(cur); // astral plane consumes 2 UTF-16 units
+                i += 1; // `i` is a char index; pos moves in UTF-16 units
                 while i < len {
                     let c = chars[i];
                     let cc = c as u32;
@@ -315,13 +335,13 @@ impl<'a> Tokenizer<'a> {
                     {
                         i += 1;
                     } else if is_unicode_letter_or_digit(c) {
-                        i += char_units(c);
+                        i += 1;
                     } else {
                         break;
                     }
                 }
                 pos = utf16_offsets[i];
-                let value = utf16_slice(self.src, start, pos);
+                let value = slice_u16(start, pos);
                 let token_type = if KEYWORDS.contains(&value.as_str()) {
                     TokenType::Keyword
                 } else {
@@ -358,16 +378,21 @@ impl<'a> Tokenizer<'a> {
                     }
                 }
                 pos = utf16_offsets[i];
-                let value = utf16_slice(self.src, start, pos);
+                let value = slice_u16(start, pos);
                 tokens.push(Token::new(TokenType::Number, value, start, pos));
                 continue;
             }
 
-            // Unknown character -> ERROR / UNEXPECTED_TOKEN
+            // Unknown character -> ERROR / UNEXPECTED_TOKEN. A lone
+            // surrogate half cannot exist in a Rust `String`, so an astral
+            // character is one whole-char 2-unit ERROR token - the nearest
+            // representable shape (documented drift for symbols outside
+            // strings; strings themselves slice cleanly, see the corpus).
             let start = pos;
             let value = cur.to_string();
+            let end = utf16_offsets[i + 1];
             i += 1;
-            pos = utf16_offsets[i];
+            pos = end;
             tokens.push(Token::error(TokenType::Error, value, start, pos, TokenErrorKind::UnexpectedToken));
         }
 
@@ -463,8 +488,12 @@ mod tests {
 
     #[test]
     fn utf16_offsets_match_ts() {
-        // Emoji are not `\p{L}` -> two UNEXPECTED_TOKEN errors (2 UTF-16
-        // units each), then the string. This is the TS behavior for symbols.
+        // Emoji are not `\p{L}` -> one UNEXPECTED_TOKEN error per emoji.
+        // NOTE: each is 2 UTF-16 units wide, while the TS engine emits two
+        // 1-unit surrogate-half errors (a lone half is not a valid Rust
+        // `String` value, so the kernel keeps the whole char). Documented
+        // drift; strings slice cleanly either way (see the TS-parity corpus
+        // for emoji INSIDE strings, where the reusable shape matches).
         let t = tokenize("\u{1F9CA}\u{1F431}\"hi\"");
         assert_eq!(t[0].token_type, TokenType::Error);
         assert_eq!(t[0].start, 0);
@@ -484,7 +513,7 @@ mod tests {
         assert_eq!(types("App2 my-var")[0], "IDENTIFIER");
     }
 
-    // ── parser ────────────────────────────────────────────────────────────
+    // â”€â”€ parser â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
     use crate::parser::{parse_tokens, AttrValue};
 
@@ -705,7 +734,37 @@ pub fn token_type_name(tt: TokenType) -> &'static str {
     }
 }
 
-/// The TS `Token` interface shape as JSON (what the addon/CLI/parity share).
+/// The TS `Token` interface shape as a JSON string. Hand-rolled because the
+/// addon's wire format is this string and per-token `serde_json::Value`
+/// allocations measure slower than the TS tokenizer on some corpora - the
+/// bench (bench/perf-budget.mjs) measures, we don't assume.
+pub fn tokens_to_json_string(tokens: &[Token]) -> String {
+    let mut out = String::with_capacity(64 * tokens.len() + 2);
+    out.push('[');
+    for (idx, t) in tokens.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        out.push_str("{\"type\":\"");
+        out.push_str(token_type_name(t.token_type));
+        out.push_str("\",\"value\":");
+        push_json_string(&mut out, &t.value);
+        out.push_str(",\"start\":");
+        push_usize(&mut out, t.start);
+        out.push_str(",\"end\":");
+        push_usize(&mut out, t.end);
+        if let Some(kind) = t.error {
+            out.push_str(",\"error\":\"");
+            out.push_str(kind.as_str());
+            out.push('"');
+        }
+        out.push('}');
+    }
+    out.push(']');
+    out
+}
+
+/// Keep the Value-shaped codec for callers/tests that want a tree.
 pub fn tokens_to_json(tokens: &[Token]) -> serde_json::Value {
     let arr: Vec<serde_json::Value> = tokens
         .iter()
@@ -723,5 +782,34 @@ pub fn tokens_to_json(tokens: &[Token]) -> serde_json::Value {
         })
         .collect();
     serde_json::Value::Array(arr)
+}
+
+fn push_usize(out: &mut String, mut n: usize) {
+    if n == 0 {
+        out.push('0');
+        return;
+    }
+    let mut buf = [0u8; 20];
+    let mut len = 0;
+    while n > 0 {
+        buf[len] = b'0' + (n % 10) as u8;
+        n /= 10;
+        len += 1;
+    }
+    for b in buf[..len].iter().rev() {
+        out.push(*b as char);
+    }
+}
+
+fn push_json_string(out: &mut String, s: &str) {
+    // Fast path: no escaping needed (most identifiers / simple literals).
+    if !s.bytes().any(|b| b < 0x20 || b == b'"' || b == b'\\') {
+        out.push('"');
+        out.push_str(s);
+        out.push('"');
+        return;
+    }
+    let escaped = serde_json::to_string(s).expect("json string");
+    out.push_str(&escaped);
 }
 
