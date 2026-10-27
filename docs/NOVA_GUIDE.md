@@ -1108,3 +1108,358 @@ published floor (compile, boot, sidecar, language, each with its fixed limits).
 | Replay | consent-gated session recording in the dev server |
 | Engine jar | vendored, SHA-256-verified Node runtime inside the desktop app |
 | Budget | recorded hard performance/write limits enforced by benchmarks |
+
+
+---
+
+# PART III â€” THE COMPLETE CLI REFERENCE
+
+Everything the `nova` binary knows, command by command: syntax, every option,
+what each command emits, exit codes, and the data files the CLI reads and
+writes. (Source of truth: `nova --help` / `nova <command> --help`, v0.1.0.)
+
+---
+
+## 21. CLI basics
+
+- **Binary:** `@nova/cli`, exposed as `nova` (`packages/cli/dist/bin.js` â†’
+  `index.js`). Invoke as `nova <command> [arguments]`, or locally with
+  `node packages/cli/dist/bin.js --help`.
+- **Command style:** space-separated subcommands with long-option flags
+  (`--flag <value>`), no short flags except `--watch (-w)` and `--quiet (-q)`.
+- **Exit codes (global contract):**
+
+| Code | Meaning |
+| --- | --- |
+| `0` | success |
+| `1` | policy violation (diagnostics/security/lint thresholds failed) |
+| `2` | invocation or configuration error (bad flag, bad path) |
+| `3` | internal failure (crashed tool, missing runtime piece) |
+
+- **Global data files the CLI owns:**
+  - `nova.project.json` â€” the project manifest (theme/contract/realtime/settings).
+  - `nova.toml` â€” policy & suppressions (`[[suppressions]]`, reason + expiry).
+  - `nova.deploy.toml` â€” environments + vars per deploy environment.
+  - `nova.manifest.json` â€” *emitted build ledger* (every file + SHA-256 + size + kind).
+  - `nova.contract.json` â€” the API contract generated from OpenAPI.
+  - `dist/` (default export/output dir), `assets/` (media store, hash-addressed).
+
+---
+
+## 22. Command reference
+
+### 22.1 Project lifecycle
+
+**`nova init <name>`** *(alias: `nova new`)*
+
+- Scaffolds a new project directory: manifest, sources, indexes telemetry off by
+  default, writes lockfile.
+- `--template classic|blank|landing|blog` â€” starter `.nv` + assets per template;
+  `blank` is the minimal empty component, `landing`/`blog` add sections, fonts
+  and prebuilt routes typical of that shape.
+
+**`nova check`** â€” parse current-directory project, run diagnostics + a11y style.
+
+| Option | Effect |
+| --- | --- |
+| `--watch, -w` | re-check on file changes until Ctrl+C |
+| `--strict, --ci` | exit 1 if any warning present |
+| `--max-warnings <n>` | exit 1 when warnings exceed n |
+| `--quiet, -q` | print only errors |
+
+Emit: diagnostics list (text) with codes, line/col, fixes where offered.
+
+**`nova doctor [--json]`** â€” environment check: Node version + toolchain stages,
+manifest validity, project permissions, cache state, diagnostics count, engine
+identity. The desktop app shells into this after upgrade/reinstall.
+
+**`nova diagnostics`** â€” print diagnostics.
+
+| Option | Effect |
+| --- | --- |
+| `--format=<text|json|sarif>` | text default; json totals/people; sarif for scanners |
+| `--out <file>` | write the report to a file instead of stdout |
+| `--quiet, -q` | only errors in text |
+| `--verbose` | include messages, related locations, fixes |
+| `--strict, --ci` / `--max-warnings <n>` | policy gating like `check` |
+
+**`nova explain <code>`** â€” docs for one diagnostic code; `nova explain --list`
+prints the whole catalogue with severities and categories.
+
+### 22.2 Contract, packages, fonts
+
+**`nova contract generate <openapi.json>`** â€” read the backend's OpenAPI document
+and write `nova.contract.json` into the project (path parameters, routes
+allowed, response shapes Nova checks at run time).
+
+**`nova contract check`** â€” validate the manifest's declared contract; flag
+loaded-at-build `load()` or `contractViolation` mismatches from the current
+sources/manifest.
+
+**`nova add <package>`**
+
+| Option | Effect |
+| --- | --- |
+| `--dev` | add as a development dependency |
+| `--scaffold [name]` | also write `src/islands/<name>.ts` importing the package |
+
+*Never runs the package's install scripts.* If a package needs a script (a
+native binary build like `sharp`), it won't run through Nova â€” the user either
+accepts and installs it by hand, or suppresses the finding with a documented
+reason + expiry.
+
+**`nova packages`** â€” `list` (default), `remove <pkg>`, `permissions` (what the
+installed set is allowed to touch).
+
+**`nova fonts list | add <family> [--weight 400]`** â€” self-host font families:
+list the catalog, or add family files + CSS into the project (no external CDN
+fetched at run-time).
+
+### 22.3 Code quality
+
+**`nova lint`** â€” layered rules (miseLint flags unknown tags, indentation,
+mis-rooted `data_nova` use; structural rules; a11y 2005/2006).
+
+**`nova fmt [--check]`** â€” canonicalises grammar: `page { }` sugar â†’
+`component Page { render }`, positional args â†’ named attributes, quote
+normalisation, spacing of attribute lists, indent width. `--check` exits 1 when
+a change would be needed without writing.
+
+**`nova fix`**
+
+| Option | Effect |
+| --- | --- |
+| `--apply` | apply all safe quick fixes (default is a dry-run listing) |
+| `--include-review` | also apply review-risk fixes (preview required by default) |
+| `--code <CODE>` | restrict to one diagnostic's fixes |
+| `--json` | emit the fix plan/result as JSON |
+| `--max-fixes <n>` | cap applied writes (default 100) |
+
+**`nova a11y [--json] [--strict]`** â€” accessibility audit (ARIA validation,
+missing accessible names, image alt checks); `--strict` fails on problems.
+
+### 22.4 Build, export, serve, preview
+
+**`nova build`** â€” compile current components to HTML/CSS + inline runtime.
+
+| Option | Effect |
+| --- | --- |
+| `--minify` | minify emitted HTML/CSS/JS |
+| `--optimize-assets` | generate responsive variants per `media ladder` rules |
+| `--split` | emit `routes/<name>.<hash>.html` + cacheable `nova.<hash>.js` |
+
+**`nova export`** â€” production single-page build (same build options) plus:
+
+| Option | Effect |
+| --- | --- |
+| `--incremental` | reuse unchanged hashed assets from the previous export |
+| `--branch <name>` | write a per-branch export instead (F-63 preview targets) |
+
+**`nova serve [port]`** â€” serve a finished static export.
+
+| Option | Effect |
+| --- | --- |
+| `--outdir dist` | which export to serve |
+| `--revalidate <sec>` or `/pattern=<sec>` | ISR staleness patterns (F-10 v2) |
+| `--ssr '/pattern'` | compute listed routes per request, not statically (F-11 v3) |
+| `--split`, `--minify`, `--optimize-assets`, `--incremental` | build options passthrough |
+
+**`nova preview`**
+
+| Option | Effect |
+| --- | --- |
+| `--branch <name>` | the branch export to serve (default: current git branch) |
+| `--list` | print the recorded branch previews as JSON |
+| `--port <n>` | static preview port (default auto-assign) |
+| `--keep` | skip re-export when the branch already has a preview |
+
+**`nova dev [--env <name>] [--replay]`** â€” lightweight local preview server.
+`--env` selects the environment for variable resolution; `--replay` records
+consent-gated session replays surfaced at `GET /__nova_api/replay`.
+
+### 22.5 Deploy
+
+**`nova deploy`** â€” publish the project.
+
+| Option | Effect |
+| --- | --- |
+| `--target <id>` | one of `vercel`, `netlify`, `cloudflare`, `github`, `s3`, `rsync` |
+| `--env <name>` | environment (default `production`) |
+| `--prod` | publish to production (otherwise preview-style) |
+| `--minify`, `--optimize-assets`, `--split` | passthrough build flags |
+| `--json` | emit the result as JSON |
+| `list` | show the recorded releases |
+| `rollback <id>` | publish a previous release again |
+
+*Verified release flow:* the emitted `nova.manifest.json` (file hashes) is
+checked against what landed on the target before the release activates; content
+addressing means unchanged files are reused on `rollback`.
+
+**Environments** â€” `nova.deploy.toml`:
+
+```toml
+[environments.production.vars]
+API_URL = "https://api.example.com"
+```
+
+### 22.6 Security
+
+**`nova security secrets|deps|all`**
+
+| Option | Effect |
+| --- | --- |
+| `secrets` | scan only the working tree for credentials |
+| `deps` | scan only dependencies and the lockfile |
+| `--audit` | also run the package manager's dependency audit (network) |
+| `--require-audit` | fail (exit 3) when the audit could not run |
+| `--json` | emit the result as JSON |
+| `--strict, --ci` / `--max-warnings <n>` | policy gating |
+
+**Suppressions** live in `nova.toml` â€” they are deliberate, documented, and
+expire:
+
+```toml
+[[suppressions]]
+code = "NOVA-DEP-1002"
+reason = "sharp needs its install script to fetch the prebuilt binaries"
+expires = "2026-12-31"
+```
+
+### 22.7 Media (`nova media <pipeline>` â€” pipeline-first form)
+
+**`media ladder <image>`** â€” responsive image ladder.
+
+| Option | Effect |
+| --- | --- |
+| `--widths <list>` | widths in CSS px (comma separated) |
+| `--formats <list>` | `avif`, `webp`, `jpeg`, `png` |
+| `--quality <n>` | encoder quality 1â€“100 |
+| `--retina` | also emit 2Ã— variants |
+| `--name <name>` | base file name of the generated set |
+| `--subdir <dir>` | under `assets/` (default `images`) |
+| `--json` | emit result as JSON |
+
+**`media hls <video>` / `media dash <video>`** â€” adaptive streaming packages:
+renditions (`--widths`), segment length (`--segment-seconds`, default 6), output
+directory name (`--name`, under `assets/video/`, `--subdir`), `--json`.
+
+**`media sprite <video>`** â€” hover-preview sprite sheet: `--frame-width 160`,
+`--frame-height 90`, `--columns 6`, `--rows 5`, `--fps 1` sampling frame-rate,
+name/subdir/json as above.
+
+**`media audio <source>`** â€” audio conversion: `--preset mp3|ogg|m4a`,
+`--bitrate 128k` (default) up to 320k, trim with `--start <s>` and
+`--duration <s>`, stored under `assets/audio/`.
+
+**`media model <file>`** â€” store a 3D model (GLB, glTF JSON, KTX 2.0) in the
+hash-addressed `assets/models` store (F-56); pairs with
+`nova add three --scaffold model-viewer` for islands (F-54).
+
+**`media model-optimize <glb>`** â€” external-optimize stored model:
+
+| Option | Effect |
+| --- | --- |
+| `--no-draco` | skip the Draco pass |
+| `--texture-compress <fmt>` | transcode textures (`ktx2`, `webp`) |
+| `--tool <cmd>` | use another tool executable (never bundled) |
+| `--tool-arg <a>` | extra argument passed through (repeatable) |
+
+**`media cutout <image>`** â€” background removal (MED-03), stored under
+`assets/cutouts`, original kept (restorable):
+
+| Option | Effect |
+| --- | --- |
+| `--adapter builtin-chroma` | built-in fill, no installs (even backgrounds) |
+| `--adapter rembg` | pip-installed segmentation runtime |
+| `--model / --tool / --tool-arg` | rembg adapter pass-through |
+
+### 22.8 Assets
+
+**`nova assets`** â€” manage the project asset index.
+
+| Args / options | Effect |
+| --- | --- |
+| `list` (default) | the index with unused/duplicate detection |
+| `--unused` / `--duplicates` | only unused / grouped duplicates |
+| `--json` | emit the result as JSON |
+| `import <file...>` | copy local files into the project assets |
+| `--name <name>` | import: store one file under this name |
+| `--subdir <dir>` | import: place under `assets/<dir>/` |
+| `remove <path>` | refuse while referenced unless `--force` |
+
+### 22.9 Tooling servers, updates, doctor
+
+**`nova lsp`** â€” start the language server (JSON-RPC over stdio), for editors.
+Header it serves: diagnostics, formatting (canonical serializer), hover,
+completions, code actions wired to the same quick-fix pipeline.
+
+**`nova mcp [--stdio] [--project <dir>]`** â€” MCP server for AI agents.
+
+| Option | Effect |
+| --- | --- |
+| `--stdio` | serve the MCP protocol on stdio (the default) |
+| `--project <dir>` | the project the tools operate on (default cwd) |
+
+**`nova update`** â€” check the signed update manifest and (with `--apply`)
+download and launch this platform's installer (F-76).
+
+| Option | Effect |
+| --- | --- |
+| `--manifest <url>` | where to fetch the update manifest |
+| `--public-key <file|pem>` | public key to verify the manifest signature |
+| `--current-version <v>` | compare against this version |
+| `--platform <os-arch>` | e.g. `windows-amd64 â€” resolves the installer asset |
+| `--apply` | download and run (not just check) |
+| `--allow-unsigned` | explicitly accept an unsigned manifest (audit trail) |
+| `--json` | emit the result as JSON |
+
+**`nova plugins list`** â€” list plugins, what each declares, and what has been
+approved (the permission surface keeps everything explicit).
+
+**`nova version` / `nova help`** â€” print the version / this command table.
+
+---
+
+## 23. CLI data model (files in and out)
+
+| File | Written by | Read by | Purpose |
+| --- | --- | --- | --- |
+| `nova.project.json` | `init`, hand-edited | nearly every command | settings, contract point, realtime, theme, permissions |
+| `nova.toml` | hand-edited | `security`, `diagnostics`, `check` | suppressions (code + reason + expiry) |
+| `nova.deploy.toml` | hand-edited | `deploy`, `serve --env`, `dev --env` | environments and vars |
+| `nova.contract.json` | `contract generate` | build/runtime checks | OpenAPI-backed route + shape contract |
+| `nova.manifest.json` | `build`/`export` | `deploy`, `serve` | hash ledger of emitted files |
+| `assets/**` | media pipelines, `assets import` | compiler/runtime | hash-addressed media and images |
+| `dist/**` | `build`/`export` | `serve`, `preview`, `deploy` | exported site |
+| `routes/<name>.<hash>.html` | `--split` builds | runtime navigation | per-route fragments |
+| `nova.<hash>.js` | `--split` builds | runtime, cached | the shipped runtime |
+| `runtime.json` (desktop) | packaging step | boot | sha256+version of vendored engine |
+
+---
+
+## 24. Typical end-to-end runs
+
+```bash
+# One flow building a deployable site from scratch:
+nova new talon-site --template landing
+cd talon-site
+nova add three --scaffold model-viewer        # island, no install-scripts run
+nova fonts add Inter --weight 400 --weight 700
+nova contract generate openapi.json           # contract from our OpenAPI (gate reads)
+nova media ladder assets-src/hero.png --widths 320,640,1200 --formats avif,webp
+nova lint && nova fmt --check && nova a11y --strict
+nova build --minify --optimize-assets --split
+nova serve 4000 --outdir dist --revalidate '/posts/*=60' --ssr '/admin/*'
+nova security secrets --strict
+nova deploy --target vercel --prod --json
+nova deploy rollback <release-id>
+
+# Branch preview flow:
+nova export --branch feature-hero --minify --split
+nova preview --branch feature-hero            # serve + share the preview URL
+nova deploy --prod                            # land it when reviewed
+```
+
+Each command's policy exit codes (0/1/2/3) chain cleanly in CI â€” e.g.
+`nova check --ci && nova security all --ci && nova build` fails before deploy on
+any policy-level issue.
