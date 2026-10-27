@@ -15,11 +15,27 @@ crate-type = ["cdylib", "rlib"]
 name = "nova-language-kernel"
 path = "src/main.rs"
 
+[features]
+# default = [] -> the pure-Rust kernel (rlib + parity CLI): builds anywhere.
+# `addon` = ["dep:napi", "dep:napi-derive", "dep:napi-build"] -> also builds
+# the napi-rs native addon. Requires the msvc toolchain (or a libnode.dll
+# for gnu); the TS loader falls back to the parity CLI when the .node is
+# absent, so this stays an opt-in optimization.
+default = []
+addon = ["dep:napi", "dep:napi-derive"]
+
 [dependencies]
-# Deliberately empty for the *library*: the kernel carries no runtime
-# dependencies, exactly like the TypeScript tokenizer/parser it must
-# byte-match. (The small parity CLI alone uses serde_json.)
+# The napi-rs bridge: `load_node.rs` exports tokenize/parse to Node.
+# Building the addon requires the napi-rs CLI (`pnpm build:kernel-addon`);
+# without it this is just an unused dependency of the rlib.
+napi = { version = "3.6.13", default-features = false, features = ["napi3", "serde-json"], optional = true }
+napi-derive = { version = "3.6.13", optional = true }
 serde_json = "1"
+
+[build-dependencies]
+# Small and dependency-free: available to build.rs always (it only calls
+# setup() when the `addon` feature is on).
+napi-build = "2.6.0"
 
 [dev-dependencies]
 

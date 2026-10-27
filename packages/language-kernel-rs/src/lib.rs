@@ -678,3 +678,50 @@ pub fn parse_source(source: &str) -> ParseResult {
     parser::parse_tokens(&tokens)
 }
 
+/// The napi-rs bridge exports (only load-bearing for the `.node` addon).
+/// Compiled only with `--features addon` (requires the msvc toolchain /
+/// `libnode.dll`; the TS loader falls back to the parity CLI otherwise).
+#[cfg(feature = "addon")]
+pub mod load_node;
+
+/// Token type -> the exact TS string (shared with the addon/CLI codecs).
+pub fn token_type_name(tt: TokenType) -> &'static str {
+    match tt {
+        TokenType::Keyword => "KEYWORD",
+        TokenType::Identifier => "IDENTIFIER",
+        TokenType::String => "STRING",
+        TokenType::Number => "NUMBER",
+        TokenType::LBrace => "LBRACE",
+        TokenType::RBrace => "RBRACE",
+        TokenType::LParen => "LPAREN",
+        TokenType::RParen => "RPAREN",
+        TokenType::Colon => "COLON",
+        TokenType::Comma => "COMMA",
+        TokenType::Equals => "EQUALS",
+        TokenType::Operator => "OPERATOR",
+        TokenType::Dot => "DOT",
+        TokenType::Error => "ERROR",
+        TokenType::Eof => "EOF",
+    }
+}
+
+/// The TS `Token` interface shape as JSON (what the addon/CLI/parity share).
+pub fn tokens_to_json(tokens: &[Token]) -> serde_json::Value {
+    let arr: Vec<serde_json::Value> = tokens
+        .iter()
+        .map(|t| {
+            let mut obj = serde_json::json!({
+                "type": token_type_name(t.token_type),
+                "value": t.value,
+                "start": t.start,
+                "end": t.end,
+            });
+            if let Some(kind) = t.error {
+                obj["error"] = serde_json::Value::String(kind.as_str().to_string());
+            }
+            obj
+        })
+        .collect();
+    serde_json::Value::Array(arr)
+}
+

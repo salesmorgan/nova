@@ -24,15 +24,23 @@ Status (shipped so far):
 
 Not yet (the ordered remainder of the extraction):
 
-1. **napi-rs bridge** — `@napi-rs/cli` build step producing
-   `language-kernel-rs/nova_language_kernel.<abi>.node`, exported as
-   `@nova/language-kernel-rs`, with a feature flag so `@nova/language` can
-   fall back to the TS implementation until parity is proven everywhere.
-   (The parity CLI binary is the temporary stand-in for the addon.)
-2. **Perf bench** — the language slice of `bench:perf` wired to the native
+1. **Perf bench** �?" the language slice of `bench:perf` wired to the native
    build so the speedup is measured, not assumed.
-3. **The flattening** — flip the default to the native kernel in
+2. **The flattening** �?" flip the default to the native kernel in
    `packages/language`, keep the TS path as an escape hatch.
+
+The **napi-rs bridge ships** (step "the .node addon"): `src/load_node.rs`
+exposes `tokenizeJson`/`parseJson` to Node (strings in, TS-shaped JSON out -
+no object schemas to keep in sync), gated behind the cargo `addon` feature
+because linking a Node addon needs the msvc toolchain (or a `libnode.dll`
+for gnu). The Node loader `index.js` (exports `@nova/language-kernel-rs`)
+tries the addon (`nova.node`, staged by `scripts/stage-addon.cjs`), then
+falls back to the parity-CLI binary (`target/{release,debug}/...` or the
+`NOVA_KERNEL_BIN` pin), and reports `null` when neither exists so callers
+stay on the TypeScript kernel. Covered by `tests/kernel_bridge.test.ts`
+(loader mode, both-level parity on a corpus, `NOVA_KERNEL_BIN` pin +
+missing - kernel = null). This machine has no VS Build Tools, so the gated
+`cargo build --release --features addon` path is CI-only until then.
 
 Build locally: `cd packages/language-kernel-rs && cargo test` (and
 `cargo build -q` for the parity CLI). Rust release:

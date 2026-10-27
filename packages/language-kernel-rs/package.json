@@ -1,0 +1,20 @@
+{
+  "name": "@nova/language-kernel-rs",
+  "version": "0.1.0",
+  "description": "The Nova language kernel, compiled to Rust: a native napi addon when built, with the parity-CLI binary as its stand-in loader. Byte-identical to @nova/language on every .nv source.",
+  "type": "commonjs",
+  "main": "index.js",
+  "types": "index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./index.d.ts",
+      "default": "./index.js"
+    }
+  },
+  "files": ["index.js", "index.d.ts", "nova.node"],
+  "scripts": {
+    "build:addon": "cargo build --release --features addon && node scripts/stage-addon.cjs",
+    "test:addon": "cargo test"
+  },
+  "private": true
+}
