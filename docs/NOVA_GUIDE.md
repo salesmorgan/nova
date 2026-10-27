@@ -1188,6 +1188,8 @@ prints the whole catalogue with severities and categories.
 
 ### 22.2 Contract, packages, fonts
 
+
+
 **`nova contract generate <openapi.json>`** â€” read the backend's OpenAPI document
 and write `nova.contract.json` into the project (path parameters, routes
 allowed, response shapes Nova checks at run time).
@@ -1212,6 +1214,8 @@ reason + expiry.
 installed set is allowed to touch).
 
 **`nova fonts list | add <family> [--weight 400]`** â€” self-host font families:
+### 22.3 Code quality
+
 **`nova lint`** — layered rules: parse diagnostics, structural rules (nesting violations, leaf content) and a11y warnings (2005/2006), surfaced at editor and CI level.
 **`nova fmt [--check]`** â€” canonicalises grammar: `page { }` sugar â†’
 `component Page { render }`, positional args â†’ named attributes, quote
@@ -2037,3 +2041,92 @@ The MCP server exposes the first-class write tools for AI agents:
 *(The engine-level "editing session" of Studio always keeps one active document
 in memory, so all surfaces compose â€” hand files red from disk force the whole
 loop, including the code editor's baseHash, to line up.)*
+
+
+---
+
+# PART VI â€” PROJECT ANATOMY & WORKING ON NOVA ITSELF
+
+The last two gaps: what a finished Nova project actually looks like on disk,
+and the commands used to *build and verify Nova itself* in this repository.
+
+---
+
+## 36. Anatomy of a Nova project on disk
+
+`nova init talon-site --template landing` produces (exact shape):
+
+```
+talon-site/
+â”œâ”€ nova.project.json          the manifest: name, theme/themePreset/themeTokens,
+â”‚                              "contract": "nova.contract.json", "realtime": {â€¦},
+â”‚                              motion document ("motion": { "animations": [...] }),
+â”‚                              permissions/approvals
+â”œâ”€ nova.toml                  policy: [[suppressions]] (code + reason + expiry)
+â”œâ”€ nova.deploy.toml           deploy environments + vars
+â”œâ”€ src/
+â”‚  â”œâ”€ index.nv                the entry component (root page)
+â”‚  â”œâ”€ <Page>.nv / <Card>.nv   one component per file
+â”‚  â””â”€ islands/                agent-sk scaffolds live here (e.g. model-viewer.ts,
+â”‚                              three.js islands importing added packages)
+â”œâ”€ assets/
+â”‚  â”œâ”€ images/                 hash-addressed ladder output: <name>-<w>w.avif|webp|â€¦
+â”‚  â”œâ”€ video/                  HLS/DASH renditions, sprites, poster frames
+â”‚  â”œâ”€ audio/                  mp3/ogg/m4a conversions
+â”‚  â”œâ”€ models/                 GLB/glTF/KTX 2.0 hash store
+â”‚  â”œâ”€ cutouts/                background-removal results (original kept elsewhere)
+â”‚  â””â”€ fonts/                  self-hosted families
+â”œâ”€ index/ (project asset index)   references: every asset â†’ where it's used
+â”œâ”€ openapi.json               (optional) your backend contract input
+â”œâ”€ nova.contract.json         generated from openapi.json by `nova contract generate`
+â””â”€ dist/                      build/export output (default), runtime target for serve
+    â”œâ”€ nova.manifest.json     the hash ledger (SHA-256/size/kind per file)
+    â”œâ”€ routes/<name>.<hash>.html   (with --split)
+    â””â”€ nova.<hash>.js         the shipped cached runtime (with --split)
+```
+
+Rules the layout bakes in:
+
+- **One component per `.nv` file**; the entry is conventionally `src/index.nv`.
+- **Media paths are content-addressed** â€” rerunning a media pipeline on the
+  same source bytes writes nothing new (idempotent, cache-friendly); renaming
+  happens only through the asset index.
+- **Everything referenced is indexed** â€” `nova assets remove` checks the
+  reference graph before deleting.
+- **The manifest is the receipt.** `nova.manifest.json` is what `deploy`
+  verifies, diff-against-last-release, and what `rollback` reuses.
+
+---
+
+## 37. Working on Nova itself (repo commands)
+
+The commands used in this workspace to build and verify the platform:
+
+| Goal | Command | Notes |
+| --- | --- | --- |
+| Typecheck everything | `npx tsc --noEmit` | gate before any commit |
+| Unit/integration | `npx vitest run` | current: 118 files, 1526 passed / 3 skipped |
+| E2E | `npx playwright test` | 28+ scenarios, incl. drag-and-drop write-back |
+| Build all packages | `pnpm -r run build` | tsc per package |
+| Rust gate | `cargo test && cargo clippy --all-targets` | kernel tests (21) + style |
+| Build Crafts addon (Windows) | `rustup run stable-x86_64-pc-windows-msvc cargo build --release --features addon` then `node scripts/stage-addon.cjs` (in `packages/language-kernel-rs`) | copies `target/release/nova_language_kernel.dll` â†’ `nova.node` (gitignored) |
+| Language bench | `node bench/perf-budget.mjs` | `--language-only` narrows to the language slice |
+| Local CLI without install | `node packages/cli/dist/bin.js --help` | the `nova` binary is the same file |
+
+Repo conventions (the unbreakable ones):
+
+- **Never leave `tmp-*` files at the repo root** â€” the parity fixture collector
+  walks directories starting with `tmp-` and fails on stray artifacts.
+- **Commit hygiene:** `git -c core.safecrlf=false add -A` on Windows (LF in
+  repo, CRLF in worktree).
+- **Kernel parity is inviolable:** every change to the Rust lexer must pass the
+  parity corpus (identical tokens, identical diagnostics) against the TS
+  engine, plus the type-table contract for the NAPI wire.
+- **Diagnostics start from `@nova/diagnostics`** â€” codes live in one place so
+  the CLI, LSP, SARIF and MCP agree.
+- **Packages never run install scripts** through Nova's own tooling â€” that
+  exception is how `sharp`-style binaries stay out of the trust path.
+
+Where the roadmaps live: `docs/FEATURE_PLAN.md` (F-codes), the
+`FRONTEND_*` series (frontend/GUI future), `docs/PERFORMANCE_BUDGET.md`
+(the budget ledger), and `docs/NOVA_SYNTAX_SPEC.md` (the canonical grammar).
