@@ -2223,7 +2223,7 @@ fundamental capability needs it (sharp/FFmpeg/esbuild/chokidar/smol-toml).
 | `@nova/testing` | `language`, `project-model` |
 | `@nova/bundler` | `core`, **esbuild** |
 | `@nova/media` | `core`, **sharp**, **svgo**, **@neplex/vectorizer** |
-| `@nova/web-engine` | `assets`, `bundler` (+esbuild), `core`, `diagnostics`, `language`, `media`, `motion`, `project-model`, `diagnostics` |
+| `@nova/web-engine` | `assets`, `bundler` (+esbuild), `core`, `diagnostics`, `language`, `media`, `motion`, `project-model` |
 | `@nova/cli` | workspace `coffee`-group (language, core, bundler, media, diagnostics, project-model, assets) + **chokidar**, **smol-toml** |
 | `@nova/language-kernel-rs` | Rust crate-only (`serde_json 1`; optional `napi`/`napi-derive` 3.6.13 + `napi-build 2.6.0`) |
 | `editors/vscode` | (none — ships grammar, icons, LSP bootstrapping) |
