@@ -1,4 +1,4 @@
-# `@nova/language-kernel-rs` — the native language kernel (step 1 of the break-away)
+﻿# `@nova/language-kernel-rs` â€” the native language kernel (step 1 of the break-away)
 
 This is the Rust extraction of Nova's identity core: the `.nv` tokenizer and
 parser, ported **1:1** from `packages/language/src/index.ts` so the two
@@ -6,14 +6,14 @@ compilers are interchangeable.
 
 Status (shipped so far):
 
-- **Tokenizer** — full port, byte-identical (see the parity bullet).
-- **Parser** — full port: the element tree, alias/void/positional tables,
+- **Tokenizer** â€” full port, byte-identical (see the parity bullet).
+- **Parser** â€” full port: the element tree, alias/void/positional tables,
   attribute + style parsing (incl. duplicates, raw-style rejection, dotted
   paths), `if`/`else`/`for` directives with expression gathering and loop
   options, `state`/props (+`load(` URLs), the `page` shorthand, the bare
   entry, and the `NOVA-LANG-*` diagnostic `(code, start, end)` stream with
   the TS dedupe rule. 21 Rust unit tests.
-- **Byte parity is proven both ways** — `tests/parity.test.ts` runs every
+- **Byte parity is proven both ways** â€” `tests/parity.test.ts` runs every
   `.nv` source in the repo (fixture projects + the phase-1 capture corpus +
   inline edge cases) through **both engines** at both levels: 31/31 green
   (16 tokenizer, 15 parser). The key contract: same token types/values/
@@ -27,7 +27,7 @@ Not yet (the ordered remainder of the extraction):
 1. ~~Perf bench~~ **SHIPPED (2026-10, the honest outcome).** The language
    slice of `bench:perf` (`node bench/perf-budget.mjs --language-only`)
    measures both engines on the same corpus. Result (addon mode, 200
-   samples): TS p50 0.017 ms vs Rust 0.225 ms on a 2.5 KB source, 0.252 ms
+   samples): TS p50 0.016 ms vs Rust 0.082 ms (zero-copy wire; JSON wire was 0.201) on a 2.5 KB source, 0.324 ms
    vs 3.83 ms on 40 KB - the JSON-string wire format loses to the TS engine
    by ~8-14x regardless of the (now fixed) quadratic `utf16_slice` rescan.
    The default stays TS; the flag stays opt-in; flipping the default waits
@@ -71,3 +71,4 @@ Build locally: `cd packages/language-kernel-rs && cargo test` (and
 `cargo build -q` for the parity CLI). Rust release:
 `cargo build --release` (the `.cdylib` artifact is what the napi step
 will wrap).
+

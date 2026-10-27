@@ -24,6 +24,10 @@ interface KernelRawToken {
 interface KernelModule {
   tokenizeSource: (source: string) => KernelRawToken[];
   parseSource?: (source: string) => unknown;
+  /** The zero-copy wire (addon only): flat Int32Arrays + a values arena +
+   * per-value offsets - token objects are built in JS without JSON.parse.
+   * Returns null when unavailable (CLI fallback). */
+  tokenizeBuf?: ((source: string) => KernelRawToken[]) | null;
 }
 
 const TOKEN_TYPES = new Set([
@@ -89,7 +93,8 @@ export function tokenizeViaKernel(source: string): Token[] | null {
   if (!kernel) return null;
   let raw: KernelRawToken[];
   try {
-    raw = kernel.tokenizeSource(source);
+    // The zero-copy fast path when the addon provides it, else JSON.
+    raw = (kernel.tokenizeBuf?.(source)) ?? kernel.tokenizeSource(source);
   } catch {
     return null;
   }

@@ -35,7 +35,7 @@ function kernelMode() {
     // The addon is a sibling .node; failing to load it must not throw.
     const addon = require("./nova.node");
     if (addon && typeof addon.tokenizeJson === "function" && typeof addon.parseJson === "function") {
-      cached = { mode: "addon", run: (mode, source) =>
+      cached = { mode: "addon", addon, run: (mode, source) =>
         mode === "parse" ? addon.parseJson(source) : addon.tokenizeJson(source) };
       return cached.mode;
     }
@@ -89,4 +89,26 @@ function parseSource(source) {
   return JSON.parse(cached.run("parse", source));
 }
 
-module.exports = { currentKernelMode, tokenizeSource, parseSource, debugInfo: () => ({ mode: cached && cached.mode, bin: cached && cached.bin ? String(cached.bin) : null }) };
+/** The zero-copy token wire: flat `Int32Array`s + a values arena + offsets
+ * (addon only; null when the CLI fallback is the kernel). */
+const TOKEN_TYPES = ["KEYWORD", "IDENTIFIER", "STRING", "NUMBER", "LBRACE", "RBRACE", "LPAREN", "RPAREN", "COLON", "COMMA", "EQUALS", "OPERATOR", "DOT", "ERROR", "EOF"];
+const TOKEN_ERRORS = ["UNTERMINATED_STRING", "UNEXPECTED_TOKEN"];
+
+function tokenizeBuf(source) {
+  if (!kernelMode() || cached.mode !== "addon" || typeof cached.addon.tokenizeBuf !== "function") return null;
+  const b = cached.addon.tokenizeBuf(source);
+  const out = new Array(b.types.length);
+  for (let i = 0; i < b.types.length; i++) {
+    const tok = {
+      type: TOKEN_TYPES[b.types[i]],
+      value: b.values.slice(b.valueOffsets[i], b.valueOffsets[i + 1]),
+      start: b.starts[i],
+      end: b.ends[i],
+    };
+    if (b.errors[i] >= 0) tok.error = TOKEN_ERRORS[b.errors[i]];
+    out[i] = tok;
+  }
+  return out;
+}
+
+module.exports = { currentKernelMode, tokenizeSource, parseSource, tokenizeBuf, debugInfo: () => ({ mode: cached && cached.mode, bin: cached && cached.bin ? String(cached.bin) : null }) };

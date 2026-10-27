@@ -163,17 +163,11 @@ function measureLanguageKernel() {
     p95: Math.round(percentile(arr, 95) * 1000) / 1000,
   });
 
-  // Warm the JIT a bit before sampling (the loader path is synchronous).
-  for (let w = 0; w < 5; w++) {
-    for (const { source } of corpus) {
-      new Tokenizer(source).tokenize();
-      kernel.tokenizeSource(source);
-    }
-  }
   const measured = corpus.map(({ name, source }) => {
     const tsToken = [];
     const tsParse = [];
     const kernelToken = [];
+    const kernelBuf = [];
     for (let s = 0; s < samples; s++) {
       let t0 = process.hrtime.bigint();
       new Tokenizer(source).tokenize();
@@ -183,12 +177,19 @@ function measureLanguageKernel() {
       kernel.tokenizeSource(source);
       kernelToken.push(Number(process.hrtime.bigint() - t0) / 1e6);
 
+      if (typeof kernel.tokenizeBuf === "function") {
+        t0 = process.hrtime.bigint();
+        kernel.tokenizeBuf(source);
+        kernelBuf.push(Number(process.hrtime.bigint() - t0) / 1e6);
+      }
+
       t0 = process.hrtime.bigint();
       new Parser(new Tokenizer(source).tokenize()).parse();
       tsParse.push(Number(process.hrtime.bigint() - t0) / 1e6);
     }
     const ts = stat(tsToken);
     const rust = stat(kernelToken);
+    const buf = kernelBuf.length ? stat(kernelBuf) : null;
     const both = stat(tsParse);
     return {
       name,
@@ -197,7 +198,8 @@ function measureLanguageKernel() {
       tokenize: {
         ts: ts,
         rustKernel: rust,
-        speedup: Math.round((ts.p50 / Math.max(rust.p50, 1e-6)) * 100) / 100,
+        rustKernelBuffers: buf,
+        speedup: Math.round((ts.p50 / Math.max((buf ? Math.min(buf.p50, rust.p50) : rust.p50), 1e-6)) * 100) / 100,
       },
       tokenizeParse: { ts: both },
     };
@@ -233,9 +235,12 @@ async function main() {
       }
       if (language.kernelMode) {
         for (const entry of language.corpus) {
+          const best = entry.tokenize.rustKernelBuffers
+            ? `buffers p50 ${entry.tokenize.rustKernelBuffers.p50} ms / JSON p50 ${entry.tokenize.rustKernel.p50} ms`
+            : `p50 ${entry.tokenize.rustKernel.p50} ms`;
           lines.push(
             `Language (kernel ${language.kernelMode}): tokenize ${entry.name}: ` +
-              `TS p50 ${entry.tokenize.ts.p50} ms vs Rust p50 ${entry.tokenize.rustKernel.p50} ms ` +
+              `TS p50 ${entry.tokenize.ts.p50} ms vs Rust ${best} ` +
               `(${entry.tokenize.speedup}x), tokenize+parse TS p50 ${entry.tokenizeParse.ts.p50} ms`
           );
         }

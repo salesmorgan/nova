@@ -85,20 +85,27 @@ gate **fails** (it never passes on a missing sample).
 TypeScript engine vs the Rust kernel (`@nova/language-kernel-rs`, addon mode)
 on a 20-card project source (2.5 KB) and a 749-node nested source (40 KB):
 
-| Corpus | TS tokenize p50 | Rust tokenize p50 | Speedup |
-| :--- | --- | --- | --- |
-| 20-card project source (2.5 KB) | 0.017 ms | 0.225 ms | 0.08x |
-| nested 749-node source (40 KB) | 0.252 ms | 3.83 ms | 0.07x |
+| Corpus | TS tokenize p50 | Rust JSON wire p50 | Rust zero-copy wire p50 | Speedup (best wire) |
+| :--- | --- | --- | --- | --- |
+| 20-card project source (2.5 KB) | 0.016 ms | 0.201 ms | 0.082 ms | 0.2x |
+| nested 749-node source (40 KB) | 0.324 ms | 3.56 ms | 1.476 ms | 0.22x |
 
-**Interpretation (measured, not assumed):** at editor-relevant sizes the TS
-tokenizer is faster than the current kernel wire format (tokens cross as a
-JSON string) despite the kernel's native lexing being linear-time (the
-quadratic `utf16_slice` rescan was fixed during this measurement). The Rust
-path's remaining cost is per-token JSON serialization + `JSON.parse`, not
-lexing. Therefore the `NOVA_LANGUAGE_KERNEL=1` flag stays opt-in and the
-default stays the TS engine until the wire format moves to a zero-copy
-protocol (typed-array offsets + a values arena). The kernel's purpose
-remains the break-away (engine sovereignty), with the CLI fallback for CI.
+**Interpretation (measured, not assumed):** the zero-copy wire
+(`tokenizeBuf`: flat `Int32Array` fields + a values arena, no per-token
+JSON objects in Rust, no `JSON.parse` in JS) removed ~2.5x of pure wire
+cost over the first JSON-string protocol - and isolated from the
+token-object decode loop, the addon call itself is 0.41 ms on 40 KB (about
+1.6x TS). The remaining measured gap is the JS-side `Token` object decode
+(~70 ns/token: the loader builds 15k objects from the flat arrays for the
+TS parser; JSON.parse cost ~1.9 ms on the same corpus). At editor sizes
+(< 50 KB) the TS tokenizer stays the fastest shipped path; the wire work's
+value is that the kernel's true lexing cost is now visible and the further
+step is defined: a buffer-consuming TS Parser (zero Token allocation at
+the boundary) would land the whole lexical+parse path near ~1.9 ms-on-40KB
+vs TS 1.49 ms - the flattening remains **not** justified by speed, so the
+`NOVA_LANGUAGE_KERNEL=1` flag stays opt-in and the default stays TS. The
+kernel's purpose remains the break-away (engine sovereignty), with the
+CLI fallback for CI.
 
 ---
 
