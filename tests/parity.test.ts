@@ -2,7 +2,7 @@ import { describe, it, expect, beforeAll } from "vitest";
 import { execFileSync, spawnSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { Tokenizer } from "@nova/language";
+import { Parser, Tokenizer } from "@nova/language";
 
 /** The Rust kernel crate + its parity CLI binary. */
 const CRATE = path.resolve("packages/language-kernel-rs");
@@ -95,6 +95,52 @@ describe.skipIf(!cargo || !rustExeReady)("the Rust language kernel matches the T
       throw new Error(
         `parity drift on ${name} at token ${first}: TS=${JSON.stringify(ts[first] ?? null)} ` +
           `Rust=${JSON.stringify(rust[first] ?? null)}`
+      );
+    }
+    expect(true).toBe(true);
+  });
+
+  /** The TS parse result -> the normalized comparison shape (diagnostics as
+   * `{code,start,end}` plus a `position` so different ranges are distinct). */
+  function normalizeParse(ts: {
+    componentName?: string;
+    props?: { name: string; defaultValue?: unknown }[];
+    state?: { name: string; initialValue: unknown; load?: string }[];
+    root?: unknown;
+    diagnostics: { code: string; primary?: { start?: number; end?: number } }[];
+  }) {
+    return {
+      componentName: ts.componentName ?? null,
+      props: ts.props ?? [],
+      state: ts.state ?? [],
+      root: ts.root ?? null,
+      diagnostics: ts.diagnostics.map((d) => ({
+        code: d.code,
+        start: d.primary?.start ?? -1,
+        end: d.primary?.end ?? -1,
+      })),
+    };
+  }
+
+  /** Key-order-independent JSON (TS and Rust walk objects in different
+   * orders; the values must not differ). */
+  function stable(v: unknown): string {
+    if (Array.isArray(v)) return `[${v.map(stable).join(",")}]`;
+    if (v && typeof v === "object") {
+      const keys = Object.keys(v as object).sort();
+      return `{${keys.map((k) => `${JSON.stringify(k)}:${stable((v as Record<string, unknown>)[k])}`).join(",")}}`;
+    }
+    return JSON.stringify(v ?? null);
+  }
+
+  it.each(collectFixtures().map((f) => [f.name, f.source] as const))("parser matches on %s", (name, source) => {
+    const out = spawnSync(EXE, ["parse"], { input: source, encoding: "utf-8" });
+    expect(out.status).toBe(0);
+    const rust = JSON.parse(out.stdout!);
+    const tsResult = new Parser(new Tokenizer(source).tokenize() as never).parse() as never;
+    if (stable(normalizeParse(tsResult)) !== stable(rust)) {
+      throw new Error(
+        `parser parity drift on ${name}:\n  TS   =${stable(normalizeParse(tsResult))}\n  Rust =${stable(rust)}`
       );
     }
     expect(true).toBe(true);

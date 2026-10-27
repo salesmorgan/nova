@@ -1,8 +1,10 @@
-//! The .nv tokenizer, ported 1:1 from `packages/language/src/index.ts`
-//! (`class Tokenizer`). Token types, values, UTF-16 offsets and error kinds
-//! must be byte-identical to the TypeScript tokenizer's output - the parity
-//! suite (`tests/parity.test.ts` on the JS side, `cargo test` here) is the
-//! gate for that. Zero runtime dependencies, exactly like the TS kernel.
+//! The .nv tokenizer + parser, ported 1:1 from
+//! `packages/language/src/index.ts` (`class Tokenizer` / `class Parser`).
+//! Token and AST shapes, UTF-16 offsets and the `NOVA-LANG-*` diagnostic
+//! `(code, start, end)` stream must be byte-identical to the TypeScript
+//! kernel - the parity suite (Rust `#[cfg(test)]` here on the TS side in
+//! `tests/parity.test.ts`) is the gate for that. The parser module reads the
+//! tokenizer in this crate to keep the pipeline dependency-free.
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TokenType {
@@ -481,4 +483,198 @@ mod tests {
         assert_eq!(types("component for in")[0], "KEYWORD");
         assert_eq!(types("App2 my-var")[0], "IDENTIFIER");
     }
+
+    // ── parser ────────────────────────────────────────────────────────────
+
+    use crate::parser::{parse_tokens, AttrValue};
+
+    fn parse(src: &str) -> crate::parser::ParseResult {
+        let tokens = Tokenizer::new(src).tokenize();
+        parse_tokens(&tokens)
+    }
+
+    fn diag_codes(src: &str) -> Vec<String> {
+        parse(src).diagnostics.iter().map(|d| d.code.to_string()).collect()
+    }
+
+    #[test]
+    fn parses_the_component_tree_with_attributes_and_children() {
+        let r = parse("component App { render { view { text(content: \"hi\") button(label: \"go\") } } }");
+        assert_eq!(r.component_name.as_deref(), Some("App"));
+        let root = r.root.as_ref().unwrap();
+        assert_eq!(root.tag, "view");
+        assert_eq!(root.children.len(), 2);
+        assert_eq!(
+            root.children[0].attributes.get("content"),
+            Some(&AttrValue::Str("hi".into()))
+        );
+        assert!(r.diagnostics.is_empty());
+    }
+
+    #[test]
+    fn aliases_and_void_catalog() {
+        let r = parse(
+            "component App { render { view { image(src: \"a.png\") btn(label: \"go\") p \"hello\" } } }",
+        );
+        let root = r.root.unwrap();
+        assert_eq!(root.tag, "view");
+        assert_eq!(root.children[0].tag, "image");
+        assert_eq!(root.children[1].tag, "button");
+        assert_eq!(root.children[2].tag, "text");
+        assert!(root.children[2]
+            .attributes
+            .get("content")
+            .is_some());
+        assert!(crate::parser::is_void_element("image"));
+        assert!(!crate::parser::is_void_element("view"));
+    }
+
+    #[test]
+    fn styles_and_raw_style_rejection() {
+        let r = parse("component App { render { view(style_color: \"red\", style: \"x\") } }");
+        let root = r.root.unwrap();
+        assert_eq!(root.styles.get("color"), Some(&AttrValue::Str("red".into())));
+        assert_eq!(
+            r.diagnostics.iter().map(|d| d.code).collect::<Vec<_>>(),
+            vec![crate::parser::LANG_INVALID_PROPERTY_VALUE]
+        );
+    }
+
+    #[test]
+    fn missing_component_and_render_diagnostics() {
+        // Every top-level token mismatches (only the *bare entry* branch is
+        // guarded by sawTopLevelError); + the final no-component diagnostic.
+        let codes = diag_codes("state x = 1");
+        assert_eq!(codes.len(), 5);
+        assert!(codes.iter().all(|c| *c == crate::parser::LANG_UNEXPECTED_TOKEN));
+        assert!(diag_codes("component App { }")
+            .iter()
+            .any(|c| *c == crate::parser::LANG_MALFORMED_BLOCK));
+    }
+
+    #[test]
+    fn empty_render_and_missing_braces() {
+        let codes = diag_codes("component App { render { } }");
+        assert!(codes.contains(&crate::parser::LANG_MALFORMED_BLOCK.to_string()));
+
+        let codes = diag_codes("component App { render { view { } }");
+        assert!(codes.contains(&crate::parser::LANG_MISSING_DELIMITER.to_string()));
+    }
+
+    #[test]
+    fn duplicate_attributes_and_missing_delimiters() {
+        let r = parse("component App { render { view(label: \"a\", label: \"b\") } }");
+        assert!(r
+            .diagnostics
+            .iter()
+            .any(|d| d.code == crate::parser::LANG_UNEXPECTED_TOKEN));
+
+        let r = parse("component App { render { view(content x) } }");
+        assert!(r
+            .diagnostics
+            .iter()
+            .any(|d| d.code == crate::parser::LANG_MISSING_DELIMITER));
+    }
+
+    #[test]
+    fn if_and_else_tree() {
+        let r = parse(
+            "component App { render { if (n == 1) { text(content: \"a\") } else { text(content: \"b\") } } }",
+        );
+        // The if-block IS the render root (TS behavior).
+        let if_node = r.root.unwrap();
+        assert_eq!(if_node.tag, "if");
+        assert_eq!(
+            if_node.attributes.get("condition"),
+            Some(&AttrValue::Str("n == 1".into()))
+        );
+        assert_eq!(if_node.children.len(), 2); // then + else
+        assert_eq!(if_node.children[1].tag, "else");
+        assert!(r.diagnostics.is_empty());
+    }
+
+    #[test]
+    fn for_directive_with_options() {
+        let r = parse(
+            "component App { render { for (item2 in items, virtual: \"40\") { card() } } }",
+        );
+        let for_node = r.root.unwrap();
+        assert_eq!(for_node.tag, "for");
+        assert_eq!(
+            for_node.attributes.get("each"),
+            Some(&AttrValue::Str("item2".into()))
+        );
+        assert_eq!(
+            for_node.attributes.get("in"),
+            Some(&AttrValue::Str("items".into()))
+        );
+        assert_eq!(
+            for_node.attributes.get("virtual"),
+            Some(&AttrValue::Str("40".into()))
+        );
+        assert_eq!(for_node.children[0].tag, "card");
+        assert!(r.diagnostics.is_empty());
+    }
+
+    #[test]
+    fn props_state_and_load() {
+        let r = parse(
+            "component App(title: \"hi\", count: 2) { state n = 0\r\n state list = load(\"/api/orders\") render { view {} } }",
+        );
+        assert_eq!(r.props[0].name, "title");
+        assert_eq!(r.props[1].default_value, Some(AttrValue::Num(2.0)));
+        assert_eq!(
+            r.state[0].initial_value,
+            AttrValue::Num(0.0)
+        );
+        assert_eq!(r.state[1].load.as_deref(), Some("/api/orders"));
+        assert_eq!(r.state[1].initial_value, AttrValue::Str("".into()));
+        assert!(r.diagnostics.is_empty());
+    }
+
+    #[test]
+    fn page_shorthand_and_bare_entry() {
+        let page = parse("page { view { text \"hi\" } }");
+        assert_eq!(page.component_name.as_deref(), Some("Page"));
+        assert!(page.root.is_some());
+
+        let bare = parse("view { text \"hi\" }");
+        assert_eq!(bare.component_name.as_deref(), Some("Page"));
+        assert!(bare.root.is_some());
+        assert!(bare.diagnostics.is_empty());
+    }
+
+    #[test]
+    fn dotted_paths_and_member_access_glue() {
+        let r = parse("component App { render { view(each: item.name) } }");
+        let root = r.root.unwrap();
+        assert_eq!(
+            root.attributes.get("each"),
+            Some(&AttrValue::Str("item.name".into()))
+        );
+    }
+
+    #[test]
+    fn dedupe_by_code_and_range() {
+        // The same unterminated string is reported by the lexical scan once.
+        let r = parse("component App { render { text(content: \"oops) } }");
+        let count = r
+            .diagnostics
+            .iter()
+            .filter(|d| d.code == crate::parser::LANG_UNTERMINATED_STRING)
+            .count();
+        assert_eq!(count, 1);
+    }
 }
+
+/// The .nv parser: the element tree, attributes, directives and the
+/// diagnostic (code, start, end) stream - ported 1:1 (see parser.rs).
+pub mod parser;
+pub use parser::{parse_tokens, AttrValue, ComponentProp, ComponentState, DiagnosticInfo, ElementNode, OrderedMap, ParseResult, NOVA_ELEMENT_CATALOG, TAG_ALIASES, POSITIONAL_CONTENT_ATTR, MAX_PARSE_DEPTH, NOVA_FOR_OPTIONS, is_void_element, unescape_nova_string, escape_nova_string};
+/// Convenience: tokenize then parse (the TS `new Tokenizer(src).tokenize()`
+/// + `new Parser(tokens).parse()` pair).
+pub fn parse_source(source: &str) -> ParseResult {
+    let tokens = Tokenizer::new(source).tokenize();
+    parser::parse_tokens(&tokens)
+}
+

@@ -4,43 +4,37 @@ This is the Rust extraction of Nova's identity core: the `.nv` tokenizer and
 parser, ported **1:1** from `packages/language/src/index.ts` so the two
 compilers are interchangeable.
 
-Status (shipped in this scaffold):
+Status (shipped so far):
 
-- **Tokenizer** — full port. Every rule is identical to the TypeScript
-  version: token types (`KEYWORD … EOF`), the keyword set, the
-  multi-character-operator rule (`==` never becomes two `=`), string escapes
-  (incl. the CRLF line continuation), the negative-number rule (`-2`, `-0.5`,
-  and `-` + `.digit`), the two `ERROR` kinds (`UNTERMINATED_STRING`,
-  `UNEXPECTED_TOKEN`), and **UTF-16 code-unit offsets** so a Rust token is
-  byte-identical to a TypeScript token.
-- **Rust unit tests** — 9 cases mirroring the TS tokenizer behavior, green
-  via `cargo test`.
-- **Byte parity is proven** — `tests/parity.test.ts` tokenizes every `.nv`
-  source in the repo (fixture projects + the phase-1 capture corpus + inline
-  edge cases: unterminated strings, CRLF continuation, escapes, emoji,
-  operator mixes, stray `&`) with **both** engines and requires identical
-  type/value/offset/error output. 16/16 green. The crate ships a small
-  parity CLI (`src/main.rs`: stdin in, token JSON out) that the suite
-  drives; when `cargo` or the debug binary is missing the suite skips
-  itself (same pattern as the browser e2e).
-- **Crate layout** — `cdylib + rlib`, the library is dependency-free
-  (only the parity CLI uses serde_json), exactly like the TS kernel.
-  `release` builds with LTO.
+- **Tokenizer** — full port, byte-identical (see the parity bullet).
+- **Parser** — full port: the element tree, alias/void/positional tables,
+  attribute + style parsing (incl. duplicates, raw-style rejection, dotted
+  paths), `if`/`else`/`for` directives with expression gathering and loop
+  options, `state`/props (+`load(` URLs), the `page` shorthand, the bare
+  entry, and the `NOVA-LANG-*` diagnostic `(code, start, end)` stream with
+  the TS dedupe rule. 21 Rust unit tests.
+- **Byte parity is proven both ways** — `tests/parity.test.ts` runs every
+  `.nv` source in the repo (fixture projects + the phase-1 capture corpus +
+  inline edge cases) through **both engines** at both levels: 31/31 green
+  (16 tokenizer, 15 parser). The key contract: same token types/values/
+  offsets/error kinds; same root tree with same insertion-ordered
+  attributes/styles; same diagnostics in the same order; the same
+  componentName/props/state. Numbers are JS-encoded (integers stay
+  integral; NaN/Infinity round-trip as strings on both sides).
 
 Not yet (the ordered remainder of the extraction):
 
-1. **Parser port** — the TS `Parser` (element tree, attributes, state/props,
-   `NOVA-LANG-*` diagnostics with the same codes/anchors/fingerprints).
-2. **napi-rs bridge** — `@napi-rs/cli` build step producing
+1. **napi-rs bridge** — `@napi-rs/cli` build step producing
    `language-kernel-rs/nova_language_kernel.<abi>.node`, exported as
    `@nova/language-kernel-rs`, with a feature flag so `@nova/language` can
    fall back to the TS implementation until parity is proven everywhere.
    (The parity CLI binary is the temporary stand-in for the addon.)
-3. **Perf bench** — the language slice of `bench:perf` wired to the native
+2. **Perf bench** — the language slice of `bench:perf` wired to the native
    build so the speedup is measured, not assumed.
-4. **The flattening** — flip the default to the native kernel in
+3. **The flattening** — flip the default to the native kernel in
    `packages/language`, keep the TS path as an escape hatch.
 
-Build locally: `cd packages/language-kernel-rs && cargo test`.
-Rust release: `cargo build --release` (the `.cdylib` artifact is what the
-napi step will wrap).
+Build locally: `cd packages/language-kernel-rs && cargo test` (and
+`cargo build -q` for the parity CLI). Rust release:
+`cargo build --release` (the `.cdylib` artifact is what the napi step
+will wrap).
