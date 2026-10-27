@@ -4,6 +4,8 @@ node_modules/
 
 # Rust build artifacts
 target/
+# The staged napi addon is a build artifact (scripts/stage-addon.cjs).
+packages/language-kernel-rs/nova.node
 # A library's lockfile is not committed, but the desktop shell is a binary:
 # its lockfile pins the exact versions that were built.
 Cargo.lock

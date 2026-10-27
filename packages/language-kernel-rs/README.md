@@ -47,8 +47,15 @@ falls back to the parity-CLI binary (`target/{release,debug}/...` or the
 `NOVA_KERNEL_BIN` pin), and reports `null` when neither exists so callers
 stay on the TypeScript kernel. Covered by `tests/kernel_bridge.test.ts`
 (loader mode, both-level parity on a corpus, `NOVA_KERNEL_BIN` pin +
-missing - kernel = null). This machine has no VS Build Tools, so the gated
-`cargo build --release --features addon` path is CI-only until then.
+missing - kernel = null).
+
+**The real addon builds and loads** on this machine now (VS Build Tools
+installed with the VC++ workload): `rustup run
+stable-x86_64-pc-windows-msvc cargo build --release --features addon` then
+`node scripts/stage-addon.cjs` -> `nova.node` (~460 KB), and the loader
+reports mode `addon`; all bridge/flag/parity suites pass against the true
+native path. The staged artifact is gitignored (a build output); CI
+runners reproduce it with the same two commands under an msvc toolchain.
 
 Build locally: `cd packages/language-kernel-rs && cargo test` (and
 `cargo build -q` for the parity CLI). Rust release:

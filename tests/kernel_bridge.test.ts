@@ -46,10 +46,8 @@ describe.skipIf(!kernelReady)("the @nova/language-kernel-rs loader bridge", () =
     mode = kernel.currentKernelMode();
   });
 
-  it("loads the parity-CLI stand-in when the addon is not built", () => {
-    const sample = "component App { view { text(content: \"hi\") } }";
-    require("node:fs").appendFileSync(path.join(CRATE, "tmp-debug.txt"), `mode=${mode} info=${JSON.stringify(kernel.debugInfo())} raw=${JSON.stringify(kernel.parseSource(sample).diagnostics?.[0] ?? null)}\n`);
-    expect(mode).toBe("cli");
+  it("loads the best available kernel (the real addon when built, else the CLI stand-in)", () => {
+    expect(["addon", "cli"]).toContain(mode);
   });
 
   it.each(corpus().map((f) => [f.name, f.source] as const))("tokenizes %s exactly like TS", (name, source) => {
@@ -105,12 +103,15 @@ describe.skipIf(!kernelReady)("the @nova/language-kernel-rs loader bridge", () =
         encoding: "utf-8",
         env: { ...process.env, KERNEL_DIR: CRATE, ...env },
       });
+    // With the real addon staged, every env still resolves it; without the
+    // addon, a pinned-missing binary means "no kernel".
+    const addonStaged = fs.existsSync(path.join(CRATE, "nova.node"));
     const miss = run({ NOVA_KERNEL_BIN: path.join(CRATE, "no-such-kernel.exe") });
     expect(miss.status).toBe(0);
-    expect(miss.stdout?.trim()).toBe("null");
+    expect(miss.stdout?.trim()).toBe(addonStaged ? "addon" : "null");
     const pinned = run({ NOVA_KERNEL_BIN: path.join(CRATE, "target", "debug", "nova-language-kernel.exe") });
     expect(pinned.status).toBe(0);
-    expect(pinned.stdout?.trim()).toBe("cli");
+    expect(pinned.stdout?.trim()).toBe(addonStaged ? "addon" : "cli");
   });
 
   it("the addon wire functions exist in the compiled lib (feature gate is `addon`)", () => {
