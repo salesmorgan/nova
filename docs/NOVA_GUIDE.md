@@ -1838,3 +1838,202 @@ palette drag (copy)          tree/canvas drag (move)
 Failure at any mapped step leaves the file byte-identical and reports
 `SYNC_MISSING_MAP`; success makes the canvas, model and disk agree on the same
 canonical source.
+
+
+---
+
+# PART V â€” WHERE YOU CAN EDIT THE CODE (EVERY AUTHORING SURFACE)
+
+Same conclusion as everywhere else in Nova: **the `.nv` source file is the only
+truth, and every surface that edits it ends at the same serializer, the same
+diagnostics, and the same file write.** Here are all the places you can edit,
+with exactly what each one is, what it offers, and what it does when you type.
+
+```
+IF CODE IS EDITED BETWEENâ€¦
+â””â”€â”€ SURFACE 1 â€” Studio code editor (in-app, split/full)
+    Â· GET /__nova_api/source (3-way tracked by baseHash)
+    Â· POST /__nova_api/source (parses + validates BEFORE write)
+    Â· live analysis (POST /__nova_api/analyze, 300ms debounced)
+    Â· conflict detection (409 â†’ three-way merge UI)
+â””â”€â”€ SURFACE 2 â€” the Canvas (visual editing)
+    Â· drag-and-drop / inline text / inspector tabs
+    Â· every change â†’ POST /__nova_api/operation â†’ applyOperation
+    Â· final printNovaComponent â†’ .nv file write (undo + journal)
+â””â”€â”€ SURFACE 3 â€” editors/vscode (Nova Tools extension)
+    Â· .nv file association, TextMate highlighting, file/icon theme
+    Â· LSP: diagnostics on didChange, QuickFix, hover, completion, format
+â””â”€â”€ SURFACE 4 â€” CLI tools
+    Â· nova fmt (canonical serialization) Â· --check = dry-run
+    Â· nova fix --apply (quick-fix journal with risk classes)
+    Â· nova check --watch (feedback on every save)
+    Â· nova lsp (full language server in your own editors)
+â””â”€â”€ SURFACE 5 â€” nova mcp (AI agents)
+    Â· nova_apply_edit (atomic, journaled, expectedTextHash guard)
+    Â· nova_fix / nova_undo / nova_read_source / nova_search
+â””â”€â”€ SURFACE 6 â€” templates & scaffolds
+    Â· nova init --template classic|blank|landing|blog
+    Â· nova add <pkg> --scaffold <island>
+```
+
+---
+
+## 29. The Studio code editor (built-in)
+
+### 29.1 Where the editor lives
+
+The studio (`nova dev` â†’ studio page, or the desktop app) has three view modes,
+cycled with **`Ctrl+\\`** (Cmd+Backslash) â€” `canvas â†’ split â†’ code â†’ canvas`:
+
+| Mode | What you see |
+| --- | --- |
+| **Canvas** | the live preview + tree/inspector; no code |
+| **Split View** | canvas (capped at 50% width) **and** the code editor side-by-side â€” drag on the left, watch the source change on the right |
+| **Code Editor** | full-screen code editing: syntax-highlighted source, line numbers, live diagnostics, per-component file switcher |
+
+In code mode, **`Ctrl+S`** saves (dirty indicator shows when unsaved), and
+**Tab** inserts 2 spaces (never a literal tab).
+
+### 29.2 Reading the source (load, not imitate)
+
+`GET /__nova_api/source?component=X` returns `{ source, hash, fileName,
+componentName, version }`. The returned **hash is stored as `editorBaseHash`**
+â€” a three-way merge marker used by every save. The editor re-loads disk truth:
+
+- when you first enter split/code view,
+- when you switch components in the file dropdown,
+- **after every visual operation** (drag-and-drop, inspector edits) â€” the code
+  pane re-fetches from disk instead of diff-patching its buffer, so tool-driven
+  writes always land in the code view correctly,
+- after undo/redo.
+
+### 29.3 Saving (the gated write pipeline)
+
+`POST /__nova_api/source` with `{ source, component, baseHash }`:
+
+1. **Capability-gated** â€” mutating endpoints require an `x-nova-capability`
+   token; plain HTTP writes on the preview server can't touch sources.
+2. **Never blindly overwrites the entry file**; resolves `<Component>.nv` or
+   `src/<Component>.nv`.
+3. **Three-way sync against baseHash** (the edit could race another writer):
+   - disk unchanged since you loaded â†’ just write;
+   - *you* didn't touch the editor but the disk changed â†’ **adopts the disk
+     version** (`adopted: true`);
+   - *both* edited â†’ the save **returns HTTP 409** with `base / ours / theirs /
+     merge` payloads and the conflict UI opens: **mine / theirs / merged**
+     three-way buttons, plus a manual revert.
+4. **Parses + validates the new source before writing** â€” a source that breaks
+   the grammar is rejected with blocking errors, not saved.
+5. On success: `persistProjectFile`, document reload, cache invalidation and
+   `notifyUpdate()` â†’ **hot reload of the preview**.
+6. Live analysis: while you type, a 300 ms-debounced `POST
+   /__nova_api/analyze` runs the parser and updates the "N Errors" badge, the
+   footer's first-error line and the editor gutter markers â€” no save required
+   to see diagnostics.
+
+---
+
+## 30. The canvas surfaces (visual editing that writes code)
+
+All of these share **one write pipeline** â€” `POST /__nova_api/operation` â†’
+`applyOperation` on the in-memory document â†’ `printNovaComponent` canonical
+serialisation â†’ `.nv` file write â†’ hot reload (Â§28.2) â€” and therefore always
+keep the source canonical and diffable:
+
+| Surface | What it edits | Under the hood |
+| --- | --- | --- |
+| **Drag-and-drop** (palette â†’ canvas, tree reorder, canvas drag) | structure/layout | `insert_child` / `move_node` ops |
+| **Inspector â†’ Properties tab** | class, id, attributes, styles | `set-property` / `set-style` ops |
+| **Inspector â†’ State & Props tab** | state and prop declarations | `set-property` ops |
+| **Inspector â†’ Timeline tab** | keyframe/trigger edits for animations | motion document ops |
+| **Inspector â†’ Motion tab** | animation doc names/triggers | motion document ops |
+| **Inspector â†’ Theme & Tokens tab** | theme preset/token values | manifest/settings ops |
+| **Double-click inline text** (`nova:text_change`) | content strings | `set-property` on the text leaf |
+
+Every mutation is **journaled** (Ctrl+Z/Y undo/redo), and the code editor
+refreshes from disk after each one â€” so visual edits and hand edits never
+fork.
+
+---
+
+## 31. The VS Code extension (`editors/vscode`, "Nova Tools")
+
+- `.nv` is registered as its own language ID `nova` (file association, custom
+  file icon via `nova-icons`, `language-configuration.json` for brackets etc.)
+  and shipped with a TextMate grammar (`source.nova`) for instant highlighting
+  without the server.
+- **Runs the real language server:** `Nova: Start LSP` launches `nova lsp` over
+  stdio (configurable `nova.lsp.command/args/enabled`; per-test capabilities
+  synchronise full document with `didChange`, incremental change events, save
+  notifications, diagnostics push). That gives you:
+  - diagnostics on edit (same codes as `nova check`),
+  - **QuickFix** `CodeActions` (`isPreferred` markers respected),
+  - hover, completion and definition,
+  - formatting (`textDocument/formatting`) over the LSP server itself.
+- Two integrated commands: **Nova: Open Studio** and **Nova: Start Dev Server**
+  (with configured port and studio URL).
+- Installable via the prebuilt `nova-tools-1.0.0.vsix` in `editors/vscode/`.
+
+The principle: **the extension does not reimplement the language.** It voices
+the single compiler; the LSP provably publishes the same diagnostics
+(`tests/lsp.test.ts`).
+
+---
+
+## 32. CLI tools that edit code
+
+| Command | What it writes | Guardrails |
+| --- | --- | --- |
+| `nova fmt` | re-serializes every parseable `.nv` via the canonical printer | `--check` = dry run; unparseable files untouched; â‰¤2000 files |
+| `nova fix --apply` | quick fixes for the diagnostics | dry-run first (default), `--include-review` covers risk-class fixes, `--max-fixes` caps writes |
+| `nova lint --fix --apply` | lint-resolution writes | journaled (tests assert the journaling) |
+| `nova check --watch` | read-only feedback on every save | chokidar with 200 ms debounce |
+| `nova lsp` | full stdio language server | the same editor-side surface the VS Code extension uses |
+
+---
+
+## 33. `nova mcp` â€” agentic edits (atomic, journaled, gated)
+
+The MCP server exposes the first-class write tools for AI agents:
+
+- `nova_apply_edit` â€” character-offset edits that are **atomic, journaled, and
+  inverted on failure**, with an `expectedTextHash` guard (a stale agent can't
+  clobber edits made since it read the file).
+- `nova_fix` â€” apply quick fixes from diagnostics.
+- `nova_undo` â€” undo a previous tool write (inverse edits).
+- Read-side companions: `nova_diagnose`, `nova_explain`, `nova_read_source`,
+  `nova_search`.
+- All writes confined to the **project root** directory â€” an agent pointing at
+  the wrong folder can't reach outside the project.
+
+---
+
+## 34. Source bootstraps
+
+- `nova init <name> --template classic|blank|landing|blog` â€” starter `.nv`
+  files, manifest, assets per template (`TEMPLATE_NAMES` in the CLI).
+- `GET /__nova_api/snippets` / `POST /__nova_api/snippet` â€” library snippets
+  for canned snippets (inserted with the toast-guarded
+  `insertLibrarySnippet()` flow).
+- `nova add <pkg> --scaffold <name>` â€” writes `src/islands/<name>.ts` already
+  importing the package (a code write, but never a package script).
+
+---
+
+## 35. How edits propagate (hot reload, all surfaces)
+
+- `nova dev` watches the project with `fs.watch â€¦ recursive`, feeding
+  `server.notifyUpdate(filename)` with a 100 ms debounce for `.nv` and config
+  changes.
+- The watcher **skips pure studio-internal writes** (`lastInternalContent`)
+  after its own immediate writes, which prevents feedback loops.
+- Studio also owns an asset watch via `GET
+  /__nova_api/assets/watch` (EventSource) so media/index changes refresh live.
+- In practice: save in VS Code â†’ the studio preview reloads; drag in the
+  studio â†’ the VS Code file updates; both write canonical serialization to the
+  same file, so no merge conflicts between user and tool **except** the
+  explicit 409 three-way UI above.
+
+*(The engine-level "editing session" of Studio always keeps one active document
+in memory, so all surfaces compose â€” hand files red from disk force the whole
+loop, including the code editor's baseHash, to line up.)*
