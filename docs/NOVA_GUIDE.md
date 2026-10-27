@@ -2341,3 +2341,130 @@ in a window, not to be an app platform itself; sharp/FFmpeg because encoding
 is a solved problem worth rowing upstream; esbuild because island users write
 TS, and page delivery is per-route and needs speed; vitest/Playwright because
 the guarantees are cross-layer property questions, not unit questions.
+
+
+---
+
+# PART VIII â€” SYSTEM REQUIREMENTS & THE RESOURCE MODEL
+
+What hardware Nova needs, and exactly how it spends what it gets: CPU, RAM,
+GPU, disk â€” with the measured numbers and the rules that keep them honest.
+Single source of truth: `docs/PERFORMANCE_BUDGET.md` (architectural policy) and
+`@nova/core`'s `PERFORMANCE_LIMITS` (the automated gates read from it â€” the
+benchmark, the DevServer status endpoint and the Studio memory meter), so this
+chapter cannot drift from the code without a build failure.
+
+---
+
+## 43.1 Hardware targets (three tiers)
+
+| Tier | Specs | What it is good for |
+| --- | --- | --- |
+| **Minimum Target** | **4 GB RAM Â· 2 CPU cores Â· Integrated GPU** (Windows 10/11) | Code editor, diagnostics, single live preview, CSS animations, incremental rebuilds |
+| **Comfortable Target** | **8 GB RAM Â· 4 CPU cores Â· Entry-level GPU** | Larger projects, complex previews, local image processing |
+| **Advanced Workloads** | **16+ GB RAM Â· Multi-core CPU Â· Dedicated GPU** | Demanding video timelines, optional local AI inference models |
+
+The baseline policy is explicit: Nova is designed to run responsively on
+low-end hardware **without any cloud dependency** for local editing,
+diagnostics and preview. Everything below exists to keep that promise.
+
+---
+
+## 43.2 CPU â€” where the cycles go
+
+| Property | Budget | Condition |
+| --- | --- | --- |
+| **Idle CPU** | **< 1.0%** | after startup settles, no interaction |
+| **Idle GPU** | **near 0%** | no active animations/transitions |
+| **Frame rate** | 60 FPS | normal UI interaction, property tweaking, scrolling |
+| **Keystrokeâ†’diagnostic latency** | **< 50 ms (p95)** | fast-path syntax/token check |
+
+How it stays under budget:
+
+1. **Sleep-when-idle (Rule 5):** no polling loops anywhere. File watching uses
+   OS notifications (`ReadDirectoryChangesW` via the chokidar/dev watcher);
+   every background parse/asset task carries a **CancellationToken** and exits
+   cooperatively the moment a new keystroke invalidates it; animation loops
+   switch off when the window loses focus.
+2. **On-demand workers (Rule 1):** media pipelines and encoders are never
+   started at boot. They spawn on first use, run one job at a time on small
+   machines, and are evicted after an idle timeout â€” so the idle editor is
+   always back near the core footprint.
+3. **Concurrency by tier:** maximum **1 parallel worker** on dual-core/4 GB
+   systems (2 on comfortable machines).
+
+---
+
+## 43.3 RAM â€” the split-budget model (scopes that must not be confused)
+
+| Scope | Measured by | Budget | Kind |
+| --- | --- | --- | --- |
+| **Core runtime** (headless editor/compiler `DevServer`, child process, post-GC) | dedicated probe child | **< 100 MB RSS** â€” currently **~66 MB** (â‰ˆ34 MB headroom) | product budget Â· **CI gate** |
+| **Full desktop process tree** (shell + workers + preview webview) | OS task manager | idle **250â€“350 MB**; with live preview **400â€“600 MB** | product target |
+| **Pipeline worker** (parse/fragment caches; separate process on purpose) | probe reports `pipelineWorkerRssMB` | ~59 MB | reported separately so the 100 MB gate is never understated |
+| **Benchmark harness driver** (fixtures/ASTs/metrics only) | benchmarks snapshot | < 250 MB | test-driver cap, **not** a product budget |
+| **Image worker** | per-worker | â‰¤ 256 MB | lazy, evictable |
+| **Video worker (FFmpeg)** | per-worker | â‰¤ 512 MB | one job at a time, never at boot |
+| **AI inference worker** | per-worker | model-dependent, documented per model | opt-in, unloaded after idle |
+
+Enforcement is mechanical: the gate
+`node --expose-gc --max-old-space-size=128 benchmarks/run.js` **fails CI** if
+the isolated core exceeds 100 MB or the harness driver exceeds 250 MB â€” and a
+missing probe sample fails the gate too (it never passes on nothing). The
+historical measurement bug it guards against: an earlier in-process sample
+over-counted the core by ~25 MB because it shared memory with the test driver.
+
+**Hard architectural rule:** if a capability can't fit the core budget it
+**moves off-process or loads on demand** â€” the 100 MB number is never raised to
+admit a feature. Caches are LRU-bounded (Rule 4: zero duplicate ASTs/texts/vDOMs),
+and graceful degradation (Rule 6) drops non-essential caches and throttles
+background tasks before touching source-file safety.
+
+---
+
+## 43.4 GPU â€” the deliberate absence
+
+- **The desktop shell is a single webview** (Tauri/WebView2 on Windows â€” Rule
+  2), not a bundled Chromium. Nova never launches redundant browser instances,
+  so there is exactly one GPU process, owned by the OS webview.
+- **The compiled runtime is GPU-conservative by design:** compositor-friendly
+  animation properties only (`transform`, `opacity`, `filter`,
+  `backdrop-filter`, colour) â€” layout-triggering keyframes are warned about
+  (`PERF_EXPENSIVE_ANIMATION`, Â§25.5).
+- **Zero-GPU throttle:** when a preview tab is backgrounded, animations and
+  repaints are frozen entirely (`Zero-GPU Paused` state; the "Low-GPU
+  Optimization Rules" + `prefers-reduced-motion` guards from Â§25), driving the
+  idle-GPU target to near 0%.
+- **The benchmark measures the headless Node process only** â€” no webview, no
+  GPU process â€” so the CI memory gate can't be gamed by shifting work into a
+  browser process.
+- Graphical heavy lifting that *does* need real compute (video encodes, image
+  ladders) is **CPU-side via FFmpeg/sharp**, not GPU â€” a deliberate choice for
+  determinism on the 4 GB minimum machine. GPU is never required for any core
+  feature; dedicated-GPU tier machines just make big timelines more comfortable.
+
+---
+
+## 43.5 Disk & platform footprint
+
+| Item | Facts |
+| --- | --- |
+| **Platforms** | Windows first-class (10/11, WebView2); CI exercises the language/build layer headless per workflow; the addon today is verified on Windows |
+| **Runtime floor** | Node **20+** (packaged: the vendored engine binary pinned and SHA-256-verified inside the app) |
+| **Per-project disk** | every media output is content-addressed under `assets/` â€” rerunning a pipeline on identical bytes writes nothing; unused/duplicate assets are detected (`nova assets --unused/--duplicates`) |
+| **Export sizes** | `nova.manifest.json` records every emitted file's size + SHA-256; `--split` keeps per-route fragments small and the runtime shareable across routes (`nova.<hash>.js`) |
+| **App packaging** | the installer bundles the vendored Node + esbuild sidecar (sharp/esbuild kept external in `runtime/app/node_modules`); an unsigned-vs-signed distinction noted in Â§10 |
+| **Boot** | no media/AI/encoder worker initialises at boot; the engine-jar boot gate (Â§17) is the only startup verification |
+
+---
+
+## 43.6 Monitoring â€” how a user sees these numbers
+
+- **Studio memory meter** reads the same `PERFORMANCE_LIMITS` the CI gate uses;
+  status surface: DevServer status endpoint emits the core RSS + pipeline
+  worker RSS.
+- **`nova doctor [--json]`** reports environment/toolchain health (Node floor,
+  manifest validity, cache state) â€” the "is this machine adequate" command.
+- **Gates:** the benchmark run is the knob â€” it fails on RSS breach in the
+  *core* scope, computes language-slice timings (the Â§19 table), and keeps the
+  CPU/GPU/table targets honest by construction of the probe child process.
