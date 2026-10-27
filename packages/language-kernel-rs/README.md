@@ -29,6 +29,14 @@ Not yet (the ordered remainder of the extraction):
 2. **The flattening** �?" flip the default to the native kernel in
    `packages/language`, keep the TS path as an escape hatch.
 
+The **flag ships** (the last dependency before the flattening):
+`packages/language/src/kernel.ts` routes `Tokenizer.tokenize` through this
+crate when `NOVA_LANGUAGE_KERNEL=1` and the loader resolves (addon first,
+CLI binary second). The derivable `quote` metadata is re-derived from the
+source so the TS `Token` shape stays exact; the TS parser still consumes
+the tokens (identical by construction), so semantics don't move until the
+flattening does. Covered by `tests/kernel_flag.test.ts`.
+
 The **napi-rs bridge ships** (step "the .node addon"): `src/load_node.rs`
 exposes `tokenizeJson`/`parseJson` to Node (strings in, TS-shaped JSON out -
 no object schemas to keep in sync), gated behind the cargo `addon` feature

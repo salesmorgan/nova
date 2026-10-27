@@ -111,6 +111,9 @@ importers:
       '@nova/diagnostics':
         specifier: workspace:*
         version: link:../diagnostics
+      '@nova/language-kernel-rs':
+        specifier: workspace:*
+        version: link:../language-kernel-rs
       '@nova/project-model':
         specifier: workspace:*
         version: link:../project-model
@@ -118,6 +121,8 @@ importers:
       typescript:
         specifier: ^5.8.0
         version: 5.9.3
+
+  packages/language-kernel-rs: {}
 
   packages/media:
     dependencies:

@@ -19,7 +19,8 @@
   "dependencies": {
     "@nova/core": "workspace:*",
     "@nova/diagnostics": "workspace:*",
-    "@nova/project-model": "workspace:*"
+    "@nova/project-model": "workspace:*",
+    "@nova/language-kernel-rs": "workspace:*"
   },
   "devDependencies": {
     "typescript": "^5.8.0"

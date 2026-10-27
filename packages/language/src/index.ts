@@ -8,6 +8,9 @@ import { CancellationToken } from "@nova/core";
 import { CodeAction, Diagnostic, DiagnosticCodes } from "@nova/diagnostics";
 import { ElementNode } from "@nova/project-model";
 
+import { tokenizeViaKernel } from "./kernel.js";
+
+export * from "./kernel.js";
 export * from "./a11y.js";
 
 export type TokenType =
@@ -576,6 +579,15 @@ export class Tokenizer {
   }
 
   public tokenize(token?: CancellationToken): Token[] {
+    // The Rust kernel path (NOVA_LANGUAGE_KERNEL=1): byte-parity proven by
+    // tests/parity.test.ts. Skipped when a cancellation token exists - the
+    // native path cannot check it mid-stream - and when off/unavailable
+    // (kernel.ts falls back to null).
+    if (token === undefined) {
+      const viaKernel = tokenizeViaKernel(this.src);
+      if (viaKernel) return viaKernel;
+    }
+
     const tokens: Token[] = [];
     const src = this.src;
     const len = this.len;
