@@ -6,6 +6,26 @@
 > `docs/PERFORMANCE_BUDGET.md` and the crate README
 > (`packages/language-kernel-rs/README.md`); this guide is the map.
 
+## Table of contents
+
+| Part | Sections | Contents |
+| --- | --- | --- |
+| **I** | §1–10 | Overview, repo structure, the language tour, examples, manifest, command summary, kernel, engine boundary, testing, edges |
+| **II** | §11–20 | The feature map deep dive: feature tree, compiler/runtime internals, media, DX layer, security, diagnostics catalogue, perf budgets, glossary |
+| **III** | §21–24 | The complete CLI reference: every command and option, data model, end-to-end runs |
+| **IV** | §25–28 | In-depth breakdowns: animations/motion, image features, video features, drag-and-drop |
+| **V** | §29–35 | Where you edit the code: studio editor, canvas, VS Code, CLI, MCP, bootstraps, hot reload |
+| **VI** | §36–37 | Project anatomy on disk; working on the repo itself |
+| **VII** | §38–42 | How Nova was built: the stack, dependency ledger, per-feature techniques, CI pipeline, design rationale |
+
+Read front-to-back for the tour; use Parts III–IV as reference; Part VII is the
+architecture chapter.
+
+---
+
+# PART I — OVERVIEW, LANGUAGE AND SHIPPING
+
+
 ---
 
 ## 1. What Nova is
@@ -279,6 +299,8 @@ component Feed {
 
 ### 3.9 Diagnostics (the codes that matter)
 
+*(Quick tour — the annotated catalogue with every code, trigger and fix is §18.)*
+
 | Code | Meaning |
 | --- | --- |
 | `NOVA-LANG-1001` | unexpected token / illegal character |
@@ -445,6 +467,9 @@ expires = "2026-12-31"
 
 ## 6. Every `nova` command
 
+*(Summary view for the tour — the complete reference with every flag, the exit-code
+contract, the in/out data model and full run examples is Part III, §21–24.)*
+
 Big surface — grouped:
 
 - **Project lifecycle:** `init <name>` (`--template classic|blank|landing|blog`),
@@ -523,6 +548,9 @@ node scripts/stage-addon.cjs     # target/release/nova_language_kernel.dll → n
 
 ## 8. Runtime boundary (the desktop "engine jar")
 
+*(Quick contract — the full boot/verification walkthrough with the sidecar, Rust
+shell and packaging script is §17.)*
+
 The desktop app (Electron) never executes the host's `node`:
 
 - a vendored Node binary + the sidecar bundle live inside the app (`runtime/`);
@@ -541,6 +569,9 @@ Rule the engine tests lock in: same byte layout, same lock behaviour, same
 ---
 
 ## 9. Testing & guardrails
+
+*(Snapshot — how the gates run, and the repo commands that trigger them, is §37;
+the budgets they enforce are §19; the CI pipeline is §41.)*
 
 - **Unit/integration:** `npx vitest run` — ~1526 tests across 118 files (state,
   kernel flag, assets, fonts, deploy, security, runtime…).
@@ -578,6 +609,9 @@ feature tree (§14), the diagnostics catalogue (§18), the performance-budget le
 ---
 
 ## 11. The feature tree at a glance
+
+*(Diagram index — the same 56 features as a per-row matrix with triggers and
+mechanisms is §14.)*
 
 The whole platform in one diagram. Every leaf has a section of this guide.
 
@@ -822,6 +856,9 @@ diagnostic; `--max-fixes` caps the write count (default 100).
 
 ## 13. How the media pipelines work
 
+*(Mechanics overview — the exhaustive per-flag reference for images/video/audio is
+§26–27; the CLI flag tables are §22.7.)*
+
 Each subcommand is a *pure conversion*: input file in, hashed outputs under
 `assets/…`, an index entry, and (usually) ready-to-paste markup — with no
 external service dependency for the core paths.
@@ -947,6 +984,9 @@ external service dependency for the core paths.
 ---
 
 ## 15. The developer experience layer in detail
+
+*(Servers and dev flow — every authoring surface that edits source, and where,
+is Part V, §29–35.)*
 
 ### 15.1 LSP integration
 
