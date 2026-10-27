@@ -1456,3 +1456,385 @@ nova deploy --prod                            # land it when reviewed
 Each command's policy exit codes (0/1/2/3) chain cleanly in CI â€” e.g.
 `nova check --ci && nova security all --ci && nova build` fails before deploy on
 any policy-level issue.
+
+
+---
+
+# PART IV â€” ANIMATIONS Â· MEDIA Â· DRAG-AND-DROP (THE IN-DEPTH BREAKDOWNS)
+
+The features people touch daily, at full depth: every animation affordance, every
+image/video capability, and the complete drag-and-drop machinery of the visual
+studio. Everything below is grounded in the shipped code and its tests.
+
+---
+
+## 25. Animations & motion â€” how `animation:` actually works
+
+### 25.1 The motion document (where animations come from)
+
+Animations are **not presets**. Nova has no hard-coded `fadeIn`; instead the
+project declares an animation catalogue in `nova.project.json` under `motion`,
+and components reference it by name. This means every animation on a site is
+auditable, versioned, and validated at build time.
+
+```json
+{
+  "motion": {
+    "animations": [
+      {
+        "name": "fadeIn",
+        "trigger": "load",
+        "duration": 400,
+        "easing": "ease-out",
+        "keyframes": [
+          { "offset": "from", "opacity": 0, "transform": "translateY(12px)" },
+          { "offset": "to",   "opacity": 1, "transform": "translateY(0)" }
+        ]
+      }
+    ]
+  }
+}
+```
+
+- `name` must be a valid CSS identifier (validated by `CSS_IDENT_RE`).
+- `trigger` is one of **load, scroll, hover, click, focus** (`MOTION_TRIGGERS`);
+  missing trigger defaults to `load`.
+- The document is validated by `validateMotion()` (`@nova/motion`) and parsed in
+  the project model / web-engine load path, so a broken document is a build
+  diagnostic, not a silent no-op at run time.
+
+### 25.2 Authoring: the `animation` attribute
+
+Any element can carry one or more animation names:
+
+```nova
+view(class: "hero", animation: "fadeIn") { ... }
+button(label: "Join", animation: "popIn 0.3s ease") { ... }   // name only
+view(class: "row", animation: "fadeIn, slideUp") { ... }      // a list
+```
+
+`parseAnimationNames()` accepts comma/whitespace lists and deliberately drops
+CSS keywords and time tokens (`"fadeIn 0.3s ease"` â†’ `["fadeIn"]`), so durations
+stay in the document where they belong. Names that are not declared in the
+motion document are filtered out of `data-nv-anim` and raise the
+`MOT_UNKNOWN_ANIMATION` warning â€” the build tells you the animation doesn't
+exist instead of failing in production.
+
+### 25.3 What gets compiled (and the five trigger kinds)
+
+`compileMotionToCss()` emits real CSS, shaped by trigger:
+
+| Trigger | Compiled to | Fires |
+| --- | --- | --- |
+| `load` | `[data-nv-anim~="name"] { animation: â€¦ }` | when the element first renders |
+| `hover` | `:hover` | pointer enters |
+| `focus` | `:focus` **and** `:focus-visible` | tab focus, either selector |
+| `click` | `.nv-anim-play-<name>` class + runtime JS | click listener (`element.animate()`) |
+| `scroll` | `.nv-anim-play-<name>` class + runtime JS | IntersectionObserver (threshold 0.15, fires once) |
+
+Per definition the compiler writes:
+
+- `@keyframes nv-kf-<name>` with offsets normalised to `%` (`from`/`to` are
+  accepted), per-keyframe `animation-timing-function` supported.
+- A sanitised `animation:` shorthand â€” `nv-kf-<name> duration easing delay
+  iterations direction fill` â€” so arbitrary author CSS can never slip in.
+- **Reduced motion guard:** every animation is wrapped with
+  `@media (prefers-reduced-motion: reduce) { â€¦ animation: none !important }`,
+  so users with the OS setting never get motion. This is automatic, not opt-in.
+
+### 25.4 Timing and easing options (the full list)
+
+| Option | Values | Default |
+| --- | --- | --- |
+| `duration` | `400` (ms number) or `"400ms"` / `"0.4s"` | required-ish |
+| `delay` | number or CSS time string | `0` |
+| `easing` | any CSS easing (`ease`, `linear`, `ease-in-out`, `cubic-bezier(â€¦)`) | `ease` |
+| `iterations` | number or `"infinite"` | `1` |
+| `direction` | `normal` / `reverse` / `alternate` / `alternate-reverse` | `normal` |
+| `fill` | `none` / `forwards` / `backwards` / `both` | `none` |
+| keyframe `easing` | per-keyframe override | â€” |
+
+Only `click`/`scroll` need the runtime: `compileMotionToWaapi()` +
+`compileMotionRuntime()` emit a small inline script driving clicks and the
+IntersectionObserver; load/hover/focus reduce to pure CSS. `motionNeedsRuntime()`
+emits JS only when required, so a load-only project ships zero motion JS.
+
+### 25.5 Performance guardrails on motion
+
+`COMPOSITOR_FRIENDLY_PROPERTIES` = `transform`, `opacity`, `filter`,
+`backdrop-filter`, `color`, `background-color`, `border-color`. A keyframe that
+touches *anything else* (layout-triggering properties like `width`, `top`,
+`margin`) emits the `PERF_EXPENSIVE_ANIMATION` (NOVA-PERF-9002) warning â€” you
+can still use it, but the build names the cost.
+
+**Covered by tests:** `tests/mot01_motion.test.ts` (triggers hover/focus, name
+parsing, unknown-name filtering, document round-trip), plus design-system and
+dialog suites asserting the compiled classes.
+
+---
+
+## 26. Image features (every capability, exactly)
+
+### 26.1 The responsive image ladder (`nova media ladder`)
+
+Defaults in `@nova/media`'s image worker (`DEFAULT_LADDER_CONFIG`):
+
+| Setting | Default | Notes |
+| --- | --- | --- |
+| widths | **320, 640, 768, 1024, 1280, 1920** | widths above the source width are skipped (never upscale); a tiny source still yields one variant at the first width |
+| formats | **avif, webp, jpeg, png** | all requested formats are encoded per width |
+| quality | **80** (avif/webp/jpeg) | overridden by `--quality <n>` |
+| fit | `inside` | aspect ratio preserved |
+| retina (`--retina`) | adds 2Ã— of each width | e.g. 640px design â†’ also a 1280w |
+
+Outputs, per generated set:
+
+- **Hash-addressed files** `assets/images/<name>-<width>w.<ext>` â€” identical
+  bytes replay to the identical path, which is what makes deploys reuse
+  previously uploaded variants and cache-invalidation exact.
+- **`srcset`** strings per format (`path 320w, path 640w, â€¦`).
+- **A ready-to-paste `<picture>`**: `<source type="image/avif">` and
+  `<source type="image/webp">` ahead of a `<img loading="lazy">` fallback that
+  carries intrinsic `width`/`height` â€” the anti-CLS contract.
+- Flags on the command: `--widths`, `--formats`, `--quality`, `--retina`,
+  `--name`, `--subdir`, `--json` (machine-readable report).
+
+### 26.2 LQIP â€” the built-in image placeholder
+
+Every image can carry a **Low-Quality Image Placeholder**, generated
+automatically:
+
+- a ~20px-wide JPEG blur (quality 40) inlined as a `data:` URI, and
+- a 1Ã—1-sampled **dominant colour** as `#rrggbb`.
+
+In builds the LQIP is emitted as the `<img>`'s `background-image` layered over
+`background-color:<dominant-color>`, so a slow connection shows an in-focus
+miniature of the photo in the page's own palette instead of a grey box, which
+then dissolves into the real source when it lands. The studio's media menu has
+a **"LQIP: on"** toggle that (re)generates placeholders on demand via
+`POST /__nova_api/media/lqip`.
+
+### 26.3 The asset index (`nova assets`)
+
+- `list` shows the index with **unused** and **duplicate** detection (`--unused`,
+  `--duplicates`, `--json`), so dead media can be pruned before a release.
+- `import` (`--name`, `--subdir`) copies files into the hash-addressed store.
+- `remove` **refuses while the asset is referenced** (`--force` overrides) â€”
+  deleting a used hero image by accident is a CLI error, not a broken deploy.
+
+### 26.4 In-language image behaviour
+
+```nova
+image(src: "assets/images/hero.avif", alt: "Product on a desk")
+```
+
+- `alt` is accessibility-enforced (`NOVA-LANG-2006` warns when missing; an
+  explicit `alt: ""` marks a decorative image intentionally).
+- `<picture>` markup and lazy loading come from the ladder flow above; the
+  compiler keeps `width`/`height` on the element to reserve layout space.
+- 3D models are a separate store (`assets/models`) â€” see Â§13.5.
+
+---
+
+## 27. Video features (every capability, exactly)
+
+### 27.1 Adaptive streaming â€” HLS and MPEG-DASH
+
+`nova media hls <video>` / `nova media dash <video>`:
+
+- **Rendition ladder (defaults):** 1920 Ã— @5000 kbps, 1280 Ã— @2800, 854 Ã— @1400,
+  640 Ã— @800 kbps. Renditions **wider than the probed source are dropped**
+  (never upscaled); bitrates interpolate quadratically with a floor of
+  150/300 kbps â€” small clips don't get absurdly high bitrate presets.
+- **Segments:** 6 s default (`--segment-seconds <n>`).
+- **Outputs:** `assets/video/<name>/master.m3u8` (HLS) or `manifest.mpd` (DASH),
+  plus rendition folders â€” the streaming-side mirror of the image ladder's
+  content-addressing.
+- **Player markup is generated for you:**
+
+  ```html
+  <video controls playsinline>
+    <source src="assets/video/clip/master.m3u8" type="application/vnd.apple.mpegurl">
+  </video>
+  ```
+
+  (DASH uses `application/dash+xml`). By design the generated element is
+  **no-autoplay** â€” user-initiated playback only, `controls` + `playsinline`
+  always on.
+
+### 27.2 Poster frames
+
+`video.poster` (or via the studio) extracts a frame with FFmpeg at `<t>`
+seconds (`--at`), default format `jpg`, stored as
+`assets/media/<stem>-frame-<t>s.<ext>`, then referenced as `poster:` so the
+player shows a real frame before the first byte of video loads. Extension is
+sanitised (`sanitizeExtension`) â€” the poster path cannot escape the media dir.
+
+### 27.3 Hover-previews â€” the sprite sheet
+
+`nova media sprite <video>` samples ~1 fps of stills (both configurable) into a
+**grid image** (defaults: 160 Ã— 90 frames, 6 columns Ã— 5 rows) stored as PNG
+under `assets/video/`, plus a `.nova-sprite` CSS rule with the
+`background-position` math. Hover-preview islands scrub that sprite instead of
+playing the video â€” a row of N clips costs one `fetch()` of the sprite instead
+of N media decodes. Defaults overridable via `--frame-width`, `--frame-height`,
+`--columns`, `--rows`, `--fps`, `--name`, `--json`.
+
+### 27.4 Audio
+
+`nova media audio <source>` â€” convert to `mp3` (default), `ogg` or `m4a`,
+bitrate `--bitrate` (128k default up to 320k), trim with `--start` /
+`--duration`, stored under `assets/audio/`. Works from an audio file **or the
+audio track of a video**.
+
+### 27.5 Background removal â€” the two cutout adapters
+
+`nova media cutout <image>` removes backgrounds and writes the result under
+`assets/cutouts` while **keeping the original** (restorable at any time).
+
+| Adapter | What it is | Scope / honesty |
+| --- | --- | --- |
+| `--adapter builtin-chroma` | fully built-in chroma fill; **zero installs, zero network** | works when the background is even/flat â€” studio shots, plain tables, green-screen product photos. Hard/real-world backgrounds are outside its contract. |
+| `--adapter rembg` | shells out to a pip-installed segmentation runtime (`--model`, `--tool`, `--tool-arg` pass through) | handles busy backgrounds; the external model is user-owned (not bundled), which is what keeps Nova's install offline-safe. |
+
+The cutout is produced once and content-addressed like every other asset, so
+re-running `cutout` on the same source is free.
+
+---
+
+## 28. Drag-and-drop â€” the complete breakdown
+
+The visual studio's drag-and-drop ("visual synchronisation") is a **two-sided
+protocol** between the *preview canvas* (a live rendered page) and the *studio
+shell* (palette + tree + inspector). The contract: whatever you drag **ends
+with a serialised `.nv` write-back**, so the source file and the canvas can
+never disagree.
+
+### 28.1 Sides
+
+**Side 1 â€” the canvas (`initDraggableElements`, `@nova/web-engine` studio bridge):**
+
+- Every element carrying `data-nova-id` is marked `draggable="true"` â€” **except**
+  the root element and anything with `data-nova-action` / `data-nova-submit`:
+  buttons with actions stay clickable first-class, not draggable.
+- `dragstart` stores the node id (also on `text/plain`), sets
+  `effectAllowed = "move"`, and posts `nova:canvas_drag_start` to the studio.
+- `dragover` resolves the drop target with `findNovaTarget()` (walks up to the
+  nearest `data-nova-id` ancestor) and decides the **drop position by geometry**:
+  - hovering a *container* (`data-nova-component`, `div/section/main` â€” or any
+    element Nova knows is a container) taller than 60 px with the pointer
+    between 25â€“75 % of its height â†’ **`inside`** (drop as a child);
+  - pointer in the top half of the element â†’ **`before`** (insert as a
+    preceding sibling);
+  - bottom half â†’ **`after`**.
+- **Governance/validation happens here:** dropping a node **onto itself or
+  inside its own subtree is rejected** (`closest('[data-nova-id="â€¦"]')` check) â€”
+  the DOM cannot be wrapped inside its own child, and the studio cannot build a
+  `.nv` file that says otherwise.
+- Visual feedback: `updateDropIndicator()` renders either a dashed cyan box
+  (inside) or 2 px lines (before/after) via the transient
+  `<div id="__nova_drop_indicator">` overlay.
+
+**Side 2 â€” the studio (palette + tree):**
+
+- **Palette insert** â€” ~20 built-in buttons (`+ Heading`, `+ Text`, `+ Button`,
+  â€¦) plus one per custom component in the project are `draggable` with
+  `startPaletteDrag(event,'View')` etc., setting
+  `activeDrag = { type: 'palette_insert', elementType }` with
+  `effectAllowed = "copy"` (it creates; it doesn't move).
+- **Tree move** â€” every tree node is `draggable` (`startNodeDrag`, type
+  `node_move`) except the document root; a CSS class visibly marks `.dragging`
+  (why you're moving).
+- The tree computes the **same before/after/inside geometry** with the same
+  25â€“75 % ratio rule, showing `.drop-before` / `.drop-after` / `.drop-inside`
+  classes with the format `data-drop-pos` â€” identical semantics on both sides,
+  because they're the same rule twice.
+
+### 28.2 The drop â†’ write-back pipeline (what actually happens when you let go)
+
+`handleDropAction(drag, targetId, position)`:
+
+1. **palette_insert:** `createElementNode(type)` builds a component node from
+   the element prefab list (id, starter style, sensible auto-children for
+   `list/table/row/if/for`; custom components instantiated with no children).
+2. **node_move:** guarded â€” moving a node onto itself, onto the root, or into
+   its own subtree is rejected (the same guard as the canvas, enforced twice).
+3. The change is turned into a **document operation**:
+   - `insert_child` (parentId + child + index; falls back to the root document
+     when the target isn't a container), or
+   - `move_node` (target â†’ newParent + sibling index adjustment).
+4. `applyOp` POSTs it to **`POST /__nova_api/operation`**. The server
+   normalises the op to a `DocumentOperation`
+   (`insert-node` / `move-node` / `set-property` / `set-style` / `remove-node`)
+   and applies it to the **current in-memory document**
+   (`activeDoc.applyOperation(op)`).
+5. On success the document is **re-serialised to canonical form**
+   (`printNovaComponent`), and `persistProjectFile(entryFilePath, newSource)`
+   writes the file â€” **the same serializer as `nova fmt`** â€” then hot reload
+   and re-index kick in, and the studio refreshes the tree, inspector and code
+   editor (`loadEditorSource()`).
+6. On failure the server returns **HTTP 400 with `SYNC_MISSING_MAP`** â€”
+   "the visual edit could not be mapped onto the current source" â€” and the
+   source is left untouched. A glitchy drag can *not* corrupt the file; the
+   worst case is an error you can see.
+
+This is the round-trip guarantee: **canvas = document model = `.nv` file.**
+There is no editor text buffer to keep in sync; the source of truth is the
+model, and the text file is its serialisation.
+
+### 28.3 Selection and inline text editing (part of the same bridge)
+
+- Click (capture phase) selects the node under the pointer: the overlay
+  updates, `nova:select` is posted, and the selection survives reloads via
+  `sessionStorage["__nova_selected_id"]`.
+- **Double-click enters inline text editing** (temporary `contenteditable` in
+  the canvas); on blur/change it posts `nova:text_change`, which flows through
+  the same `set-property` op â†’ serialise â†’ write-back pipeline as a drag.
+- Studio keyboard shortcuts orbit this: `Ctrl+S` save, `Ctrl+Z/Y` undo/redo,
+  `Ctrl+\` cycles the view (code/preview modes), `Escape` dismisses overlays
+  (media menu, dialogs). (Canvas drag itself is pointer-only today; keyboard-
+  based reordering is a known future item, not shipped.)
+
+### 28.4 How the pipeline is pinned by tests
+
+- **Unit/regression (`tests/regression.test.ts`, DND-01/02/03):** the bridge
+  script contains `__nova_drop_indicator`, `initDraggableElements`, and all
+  four `nova:canvas_*` messages; the studio HTML contains the draggable palette
+  buttons (`startPaletteDrag(event,'View'|'Text'|'Button')`), the
+  `.drop-before/.drop-after/.drop-inside` classes, `startNodeDrag`,
+  `handleDropAction`, `findParentAndIndex`, `nova:canvas_drop`; and the dev
+  server applies `move-node` reorders.
+- **E2E (`e2e/drag-drop.spec.ts`):** a palette drag of `+ Heading` onto a tree
+  node must (a) increase the model's `heading` count in `/__nova_api/project`
+  and (b) **land in `src/index.nv`** â€” the write-back is scripted end-to-end;
+  and a tree reorder via raw `dragstart/dragover/drop` `DragEvent`s (center of
+  the row = `inside`) must show the moved node as a child **in both the model
+  and the `.nv` source**.
+
+### 28.5 The DnD contract at a glance
+
+```
+palette drag (copy)          tree/canvas drag (move)
+        â”‚                            â”‚
+   activeDrag {type}          activeDrag {nodeId}
+        â””â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”¬â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”˜
+                     â–¼
+        drop target + position  (inside | before | after)   â† geometry + guards
+                     â–¼
+          handleDropAction â†’ document op
+        (insert_child / move_node)
+                     â–¼
+       POST /__nova_api/operation
+                     â–¼
+     applyOperation(in-memory document)
+                     â–¼
+    printNovaComponent (serializer) â†’ persist
+                     â–¼
+   written .nv (canonical) â†’ hot reload â†’ re-index
+                     â–¼
+   tree + inspector + code editor refresh
+```
+
+Failure at any mapped step leaves the file byte-identical and reports
+`SYNC_MISSING_MAP`; success makes the canvas, model and disk agree on the same
+canonical source.
