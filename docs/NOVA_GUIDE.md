@@ -1212,14 +1212,7 @@ reason + expiry.
 installed set is allowed to touch).
 
 **`nova fonts list | add <family> [--weight 400]`** â€” self-host font families:
-list the catalog, or add family files + CSS into the project (no external CDN
-fetched at run-time).
-
-### 22.3 Code quality
-
-**`nova lint`** â€” layered rules (miseLint flags unknown tags, indentation,
-mis-rooted `data_nova` use; structural rules; a11y 2005/2006).
-
+**`nova lint`** — layered rules: parse diagnostics, structural rules (nesting violations, leaf content) and a11y warnings (2005/2006), surfaced at editor and CI level.
 **`nova fmt [--check]`** â€” canonicalises grammar: `page { }` sugar â†’
 `component Page { render }`, positional args â†’ named attributes, quote
 normalisation, spacing of attribute lists, indent width. `--check` exits 1 when
@@ -1408,7 +1401,7 @@ download and launch this platform's installer (F-76).
 | `--manifest <url>` | where to fetch the update manifest |
 | `--public-key <file|pem>` | public key to verify the manifest signature |
 | `--current-version <v>` | compare against this version |
-| `--platform <os-arch>` | e.g. `windows-amd64 â€” resolves the installer asset |
+| `--platform <os-arch>` | e.g. `windows-amd64` — resolves the installer asset |
 | `--apply` | download and run (not just check) |
 | `--allow-unsigned` | explicitly accept an unsigned manifest (audit trail) |
 | `--json` | emit the result as JSON |
