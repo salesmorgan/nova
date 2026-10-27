@@ -12405,9 +12405,9 @@ export function renderStudioHtml(appName: string, entryFile: string): string {
       <div class="viewport-bar">
         <div class="viewport-group">
           <span>View:</span>
-          <button class="view-mode-btn active" id="btn-view-canvas" onclick="setViewMode('canvas', this)" title="Preview canvas only">Canvas</button>
-          <button class="view-mode-btn" id="btn-view-split" onclick="setViewMode('split', this)" title="Side-by-side canvas & code editor (Ctrl+\)">Split View</button>
-          <button class="view-mode-btn" id="btn-view-code" onclick="setViewMode('code', this)" title="Full in-studio code editor">Code Editor</button>
+          <button class="view-mode-btn" id="btn-view-canvas" onclick="setViewMode('canvas', this)" title="Preview canvas only (Ctrl+2)">Browser (Ctrl+2)</button>
+          <button class="view-mode-btn active" id="btn-view-split" onclick="setViewMode('split', this)" title="Code in one bar, browser in the other (Ctrl+3)">Code + Browser (Ctrl+3)</button>
+          <button class="view-mode-btn" id="btn-view-code" onclick="setViewMode('code', this)" title="Full in-studio code editor (Ctrl+1)">Code (Ctrl+1)</button>
         </div>
         <div class="viewport-divider"></div>
         <div class="viewport-group" id="viewport-size-group">
@@ -12463,7 +12463,7 @@ export function renderStudioHtml(appName: string, entryFile: string): string {
         </div>
       </div>
 
-      <div id="studio-stage" class="stage-canvas">
+      <div id="studio-stage" class="stage-split">
         <div id="canvas-wrapper">
           <div id="canvas-scaler">
             <div id="device-shell" class="device-frameless device-responsive">
@@ -12852,7 +12852,7 @@ export function renderStudioHtml(appName: string, entryFile: string): string {
     let selectedAnimIndex = -1;
     let motionPreviewTimer = null;
 
-    let currentViewMode = 'canvas';
+    let currentViewMode = 'split';
     let activeEditorComponent = '';
     let isEditorDirty = false;
     let editorRawSource = '';
@@ -16584,6 +16584,15 @@ export function renderStudioHtml(appName: string, entryFile: string): string {
         const modes = ['canvas', 'split', 'code'];
         const nextIdx = (modes.indexOf(currentViewMode) + 1) % modes.length;
         setViewMode(modes[nextIdx]);
+      } else if ((e.ctrlKey || e.metaKey) && e.key === '1') {
+        e.preventDefault();
+        setViewMode('code');
+      } else if ((e.ctrlKey || e.metaKey) && e.key === '2') {
+        e.preventDefault();
+        setViewMode('canvas');
+      } else if ((e.ctrlKey || e.metaKey) && e.key === '3') {
+        e.preventDefault();
+        setViewMode('split');
       } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
         if (currentViewMode === 'split' || currentViewMode === 'code') {
           e.preventDefault();
@@ -16743,6 +16752,10 @@ export function renderStudioHtml(appName: string, entryFile: string): string {
         .replace(/"/g, '&quot;')
         .replace(/'/g, '&#039;');
     }
+
+    // Studio boots in "Code + Browser" (split): code in one bar, the preview
+    // in the other; Ctrl+1/2/3 or the buttons switch any time.
+    setViewMode('split', document.getElementById('btn-view-split'));
 
     loadProject();
     loadLibrary();
