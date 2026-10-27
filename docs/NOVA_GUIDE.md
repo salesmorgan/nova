@@ -2130,3 +2130,174 @@ Repo conventions (the unbreakable ones):
 Where the roadmaps live: `docs/FEATURE_PLAN.md` (F-codes), the
 `FRONTEND_*` series (frontend/GUI future), `docs/PERFORMANCE_BUDGET.md`
 (the budget ledger), and `docs/NOVA_SYNTAX_SPEC.md` (the canonical grammar).
+
+
+---
+
+# PART VII â€” HOW NOVA WAS BUILT (STACK, LIBRARIES, PER-FEATURE TECHNIQUES)
+
+The architecture document: exactly which languages, libraries, binaries and
+build techniques produced each feature â€” verified from the manifests and code,
+not aspirational.
+
+---
+
+## 38. The stack, in one page
+
+| Layer | Technology | Version/basis |
+| --- | --- | --- |
+| Implementation language | **TypeScript** | `^5.8.0` (strict mode across all packages) |
+| Module system | CommonJS emitted by plain `tsc` | no bundler needed for first-party code |
+| Runtime | **Node 24** (floor 20 in packaging) | pinned in CI and `runtime.json` verification |
+| Workspace | **pnpm 11.7.0**, `packages/*` only | `apps/desktop` and `editors/vscode` deliberately excluded from the workspace |
+| Language engine (2nd) | **Rust** (edition â‰¥ stable toolchain) | `napi 3.6.13` (`napi3`, serde-json) optional behind `addon` |
+| Desktop shell | **Tauri 2** (Rust, not Electron) | `tauri-build 2`, release profile `lto`, `opt-level "s"`, stripped |
+| Bundling (user islands) | **esbuild 0.27/0.28** | runtime dep of `@nova/bundler`; bundles user TS/TSX for the page |
+| Images | **sharp 0.35** (libvips bindings) | raster resize/convert, sprite sheets, chroma cutout |
+| SVG | **svgo 3.3** | optimization preset-default |
+| Rasterâ†’vector | **@neplex/vectorizer** | SVG trace pipeline |
+| Video/audio | **FFmpeg** (external binary, resolved from `PATH`) | spawned with argument arrays everywhere â€” never a native JS binding |
+| Background removal | built-in **sharp chroma** or pip-installed **`rembg` CLI** | `execFile` into a tmpdir; Nova never bundles the model |
+| File watching | **chokidar 3** | `nova check --watch`, dev server asset watch |
+| Config parsing | **smol-toml** | `nova.toml` suppressions, `nova.deploy.toml` |
+| Tests | **vitest ^5** (node env), **Playwright ^1.64** (channel: chrome) | 9 e2e specs, workers=1 |
+| CI | GitHub Actions | `ci.yml` (build/typecheck/test/secret scan) + `desktop.yml` (installer) |
+| UI framework for studio/compiled pages | **none** | hand-rendered template strings inside `@nova/web-engine` â€” React/Vue/Svelte exist nowhere in the repo |
+
+Deliberate deps-philosophy: `@nova/core`, `@nova/language`, `@nova/motion`,
+`@nova/project-model`, `@nova/testing`, `@nova/diagnostics` (only `smol-toml`),
+and the VS Code extension carry **zero third-party runtime dependencies** â€”
+pure std + workspace imports. Third-party code is only allowed where a
+fundamental capability needs it (sharp/FFmpeg/esbuild/chokidar/smol-toml).
+
+---
+
+## 39. Dependency ledger (every package, exactly)
+
+| Package | Runtime deps |
+| --- | --- |
+| `@nova/language` | (none) |
+| `@nova/core` | (none) |
+| `@nova/motion` | `@nova/diagnostics` |
+| `@nova/project-model` | `core`, `diagnostics`, `motion` |
+| `@nova/testing` | `language`, `project-model` |
+| `@nova/bundler` | `core`, **esbuild** |
+| `@nova/media` | `core`, **sharp**, **svgo**, **@neplex/vectorizer** |
+| `@nova/web-engine` | `assets`, `bundler` (+esbuild), `core`, `diagnostics`, `language`, `media`, `motion`, `project-model`, `diagnostics` |
+| `@nova/cli` | workspace `coffee`-group (language, core, bundler, media, diagnostics, project-model, assets) + **chokidar**, **smol-toml** |
+| `@nova/language-kernel-rs` | Rust crate-only (`serde_json 1`; optional `napi`/`napi-derive` 3.6.13 + `napi-build 2.6.0`) |
+| `editors/vscode` | (none â€” ships grammar, icons, LSP bootstrapping) |
+| `@nova/desktop` | devDep `@tauri-apps/cli 2`; Rust: `tauri 2`, `serde_json 1` |
+
+`pnpm`'s `allowBuilds` marks only `esbuild` + `sharp` permitted to run their
+build scripts at install time (that exception is what the security scanner's
+`NOVA-DEP-1002` policy verifies/pins); everything else runs scriptless.
+
+---
+
+## 40. How each feature was actually implemented
+
+| Feature | Built with | Technique |
+| --- | --- | --- |
+| Lexing/parsing (`@nova/language`) | pure TS, no deps | hand-written scanner over UTF-16 units; error-recovering recursive-descent parser |
+| Serializer (canonical `.nv`) | pure TS | the only printer both visual edits and `nova fmt` share â€” one source of canonical truth |
+| ARIA & hygiene analysis (`@nova/language`) | pure TS | token/AST walkers surface 2005/2006 without polluting parse output |
+| Rust kernel (`language-kernel-rs`) | Rust + napi | `cdylib + rlib` crate; parity CLI binary `nova-language-kernel` (`src/main.rs`, stdinâ†’JSON); `addon` feature compiles `load_node.rs` JSON + `Int32Array` zero-copy wire; loader (`index.js`) with CLI fallback |
+| Compile to HTML/CSS (`@nova/core`) | pure TS | recursion over `NOVA_ELEMENT_CATALOG`; reactive attributes encoded as `data-nova-*`; unknown tags structurally impossible |
+| Browser runtime (`@nova/web-engine`) | hand-written TS emitting vanilla JS | `data-nova-*` diffs, form validation, query cache, optimistic queue, route cache â€” plain standard JS at run time, no framework |
+| Studio (visual editor) | template strings â†’ static HTML + inline JS | three view modes (canvas/split/code), editor with highlight overlay + debounced live analysis, Inspector tabs, tree DnD â€” all real DOM work, not a UI framework |
+| Drag-and-drop bridge | two postMessage surfaces (canvas â†” studio) | geometry-based drop positioning, guards, `DocumentOperation` op application to in-memory doc + serialization write-back |
+| Media pipelines | `@nova/media` on a worker thread | `sharp` raster ops, FFmpeg spawn with progress parsing (`time=`), rembg/chroma cutout adapters â€” codec work stays external |
+| Fonts | `@nova/font-catalog` in web-engine | families + weights self-host into assets via CLI |
+| Dependency supply chain | `@nova/cli` packages + policy | no install-script execution, capability list, deterministic lockfile handling |
+| Asset index & watching | `@nova/assets` + **chokidar** | token-file index, reference graph, refused removals; watch feeds the dev server |
+| Update channel | CLI + Tauri + node scripts | Ed25519-signed manifests with per-platform installer resolution |
+| Desktop shell | **Tauri 2** (no Electron anywhere) | Rust `main.rs` spawns the vendored Node + esbuild-bundled sidecar (`package-runtime.mjs`), SHA-256 `runtime.json` boot gate |
+
+---
+
+## 41. The build & verification pipeline
+
+### 41.1 TypeScript side (all packages)
+
+- Each `packages/*` is built by plain `tsc` (`pnpm -r run build`) â€” **no
+  bundler in the build** / dist has relative workspace imports resolved by
+  pnpm links.
+- `npx tsc --noEmit` is the gate at root and per-package (`typecheck`).
+
+### 41.2 Rust side (kernel and desktop)
+
+```
+cargo test                      # kernel tests (win test output k=21)
+npx cargo build                  # dev kernel binary
+rustup run stable-x86_64-pc-windows-msvc cargo build --release --features addon
+node scripts/stage-addon.cjs     # target/release/nova_language_kernel.dll â†’ nova.node
+```
+
+The **addon feature is optional by design**: the default build is a pure-Rust
+`rlib` + the `nova-language-kernel` CLI binary â€” that binary is the loader's
+fallback so the flag never breaks machines without a compiled `nova.node`.
+
+### 41.3 Test pipeline
+
+- Root `vitest.config.ts`: node environment, `fileParallelism: false`,
+  `dist/`/`e2e` excluded, source aliases for every `@nova/*`.
+- `playwright.config.ts`: `testDir ./e2e`, **workers 1**, `channel: "chrome"`
+  (uses the system Chrome, no browser download step).
+
+- CI (``.github/workflows`):
+  - **ci.yml** â€” pnpm frozen install â†’ build â†’ typecheck (root + packages) â†’
+    vitest â†’ Action-based secret scan.
+  - **desktop.yml** â€” unsigned installer per PRs; manual variant requires
+    signing cert + Ed25519 update-key secrets (the current external blockers
+    behind those repos missing them).
+
+### 41.4 Desktop packaging (the engine jar)
+
+- `apps/desktop/scripts/*.mjs`: downloads a pinned Node dist, records
+  sha256 into `runtime.json`, copies the bundled sidecar and runtime
+  `node_modules` (esbuild + sharp externalized), then builds the Tauri
+  installer + Ed25519 update manifest (sign-update-manifest.mjs). The jar
+  therefore boot per machine without loading any host Node.
+- Tauri build: `tauri 2` + `tauri-build 2` (build-dep); the Rust `main.rs` is
+  a tiny shell that resolves `runtime/node/node.exe` and spawns the sidecar
+  verifying all files.
+
+---
+
+## 42. The build-decisions and why they exist (the design rationale)
+
+1. **Zero UI framework.** The studio and compiled pages are hand-rendered
+   template strings with inline standard-JS behavior (no
+   React/Vue/Svelte). That is the ship guarantee: compiled pages depend on
+   nothing, load instantly, and cannot rail/prehydrate into a framework
+   mismatch. The studio proves this is viable â€” a full editor with tree,
+   inspector, split code view, and drag-and-drop in plain DOM.
+2. **tsc-monolith, not a module zoo.** Web-engine's single-file
+   ~20k-line module keeps the bridge/studio/serving/server states in one
+   place where the guarantee chain (parse â†’ op â†’ serialize â†’ write-back)
+   is consistent and tested.
+3. **Optional native kernel behind a feature flag.** Rather than depend on
+   windows-specific compilation on every install, the Rust crate always
+   builds an ordinary CLI binary (the fallback), and the fast in-process
+   `nova.node` is opt-in through `NOVA_LANGUAGE_KERNEL=1`. Correctness
+   first (parity corpus), speed later (flattening planned).
+4. **FFmpeg/sharp over in-house encoders.** Media returns to
+   battle-tested external binaries; Nova owns the *policy* (rendition
+   ladders, LQIP, content-addressing, restorable inputs) but not the
+   pixel math.
+5. **The file is the truth, everywhere.** Every surface (studio editor,
+   canvas drag, VS Code, CLI, agents) ends at `printNovaComponent` â†’
+   persist + conflicts handled through three-way merges, so there is no
+   shadow model hierarchy to reconcile.
+6. **Package scripts off by default.** One install must not execute
+   what `nova add` installed â€” packages' capability surface is enforced
+   before any code can even run once.
+
+**Why this stack (one sentence each):** TypeScript + Node for iteration speed
+and process/tool economy; Rust only where parsing hot-loops warranted a second
+engine; Tauri (not Electron) because the app's job is to run the vendored node
+in a window, not to be an app platform itself; sharp/FFmpeg because encoding
+is a solved problem worth rowing upstream; esbuild because island users write
+TS, and page delivery is per-route and needs speed; vitest/Playwright because
+the guarantees are cross-layer property questions, not unit questions.
