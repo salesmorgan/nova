@@ -48,6 +48,7 @@ function kernelMode() {
         const bin = candidate;
         cached = {
           mode: "cli",
+          bin,
           run: (mode, source) =>
             execFileSync(bin, [mode], {
               input: source,

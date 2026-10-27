@@ -106,23 +106,6 @@ fn char_units(c: char) -> usize {
     }
 }
 
-/// Slice `src` by UTF-16 code-unit offsets (matches TS `String.prototype
-/// .substring`), never splitting a surrogate pair.
-fn utf16_slice(src: &str, from: usize, to: usize) -> String {
-    let mut out = String::with_capacity(to.saturating_sub(from));
-    let mut acc = 0usize;
-    for c in src.chars() {
-        let units = char_units(c);
-        if acc >= from && acc + units <= to {
-            out.push(c);
-        }
-        acc += units;
-        if acc >= to {
-            break;
-        }
-    }
-    out
-}
 
 /// The tokenizer over a `.nv` source. Invariants kept identical to the TS
 /// version: token order/types, string escape handling (including the CRLF
@@ -317,8 +300,8 @@ impl<'a> Tokenizer<'a> {
             }
 
             // Identifiers / keywords
-            let is_alpha_or_unicode = (code >= 97 && code <= 122)
-                || (code >= 65 && code <= 90)
+            let is_alpha_or_unicode = (97..=122).contains(&code)
+                || (65..=90).contains(&code)
                 || code == 95
                 || is_unicode_letter(cur);
             if is_alpha_or_unicode {
@@ -327,14 +310,13 @@ impl<'a> Tokenizer<'a> {
                 while i < len {
                     let c = chars[i];
                     let cc = c as u32;
-                    if (cc >= 97 && cc <= 122)
-                        || (cc >= 65 && cc <= 90)
-                        || (cc >= 48 && cc <= 57)
+                    if (97..=122).contains(&cc)
+                        || (65..=90).contains(&cc)
+                        || (48..=57).contains(&cc)
                         || cc == 95
                         || cc == 45
+                        || is_unicode_letter_or_digit(c)
                     {
-                        i += 1;
-                    } else if is_unicode_letter_or_digit(c) {
                         i += 1;
                     } else {
                         break;
@@ -352,13 +334,13 @@ impl<'a> Tokenizer<'a> {
             }
 
             // Numbers: digits, or a negative number (`-` + digit or `-` + `.digit`)
-            let is_digit = code >= 48 && code <= 57;
+            let is_digit = (48..=57).contains(&code);
             let is_negative_number = code == 45
                 && i + 1 < len
                 && {
                     let n = chars[i + 1] as u32;
-                    (n >= 48 && n <= 57)
-                        || (n == 46 && i + 2 < len && chars[i + 2] as u32 >= 48 && chars[i + 2] as u32 <= 57)
+                    (48..=57).contains(&n)
+                        || (n == 46 && i + 2 < len && (48..=57).contains(&(chars[i + 2] as u32)))
                 };
             if is_digit || is_negative_number {
                 let start = pos;
@@ -368,7 +350,7 @@ impl<'a> Tokenizer<'a> {
                 let mut has_dot = false;
                 while i < len {
                     let c = chars[i] as u32;
-                    if c >= 48 && c <= 57 {
+                    if (48..=57).contains(&c) {
                         i += 1;
                     } else if c == 46 && !has_dot {
                         has_dot = true;
