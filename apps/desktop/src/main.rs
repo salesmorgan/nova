@@ -93,7 +93,17 @@ fn start_sidecar(app: &AppHandle) -> Result<(Child, String, String), String> {
             std::env::var("NOVA_SIDECAR").unwrap_or_else(|_| sidecar_script()),
         ),
     };
-
+    // Windows: `resource_dir()` can come back as an extended-length path
+    // (\\?\C:\...). CreateProcess handles it, but Node cannot resolve a
+    // \\?\-prefixed entry script (EISDIR on the bare drive), so normalise.
+    let strip_extended = |p: &String| -> String {
+        match p.strip_prefix(r"\\?\UNC\") {
+            Some(rest) => format!(r"\\{rest}"),
+            None => p.strip_prefix(r"\\?\").map(str::to_string).unwrap_or_else(|| p.clone()),
+        }
+    };
+    let node = strip_extended(&node);
+    let script = strip_extended(&script);
     let mut child = Command::new(node)
         .arg(script)
         .arg(project_dir())

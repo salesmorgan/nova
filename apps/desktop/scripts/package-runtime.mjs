@@ -52,6 +52,9 @@ function copyFile(from, to) {
 function copyDir(from, to, filter = () => true) {
   fs.cpSync(from, to, {
     recursive: true,
+    // pnpm's node_modules entries are symlinks into .pnpm: recreate the
+    // content, not the link (symlink creation needs developer mode).
+    dereference: true,
     filter: (source) => filter(source.replace(/\\/g, "/")),
   });
 }
@@ -124,8 +127,20 @@ async function main() {
   }
   let sharpCopied = false;
   try {
-    const sharpPkg = path.dirname(require.resolve("sharp/package.json", { paths: [repoRoot] }));
+    // sharp lives under @nova/media in the pnpm store, not at the repo root,
+    // and its "exports" map blocks require("./package.json") — copy by path.
+    const mediaModules = path.join(repoRoot, "packages", "media", "node_modules");
+    const sharpPkg = path.join(mediaModules, "sharp");
+    if (!fs.existsSync(path.join(sharpPkg, "package.json"))) throw new Error("sharp not installed");
     copyDir(sharpPkg, path.join(nodeModules, "sharp"));
+    // Every sharp dependency (semver, detect-libc, @img/* prebuilds) sits as
+    // a sibling of the real (pnpm store) sharp directory.
+    const realSharp = fs.realpathSync(sharpPkg);
+    for (const peer of fs.readdirSync(path.dirname(realSharp))) {
+      const peerPath = path.join(path.dirname(realSharp), peer);
+      if (peer === "sharp" || !fs.statSync(peerPath).isDirectory()) continue;
+      copyDir(peerPath, path.join(nodeModules, peer));
+    }
     sharpCopied = true;
   } catch {
     // Optional: without sharp the image ladder is skipped with a warning.
