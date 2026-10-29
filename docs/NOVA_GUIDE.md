@@ -10,13 +10,13 @@
 
 | Part | Sections | Contents |
 | --- | --- | --- |
-| **I** | §1–10 | Overview, repo structure, the language tour, examples, manifest, command summary, kernel, engine boundary, testing, edges |
-| **II** | §11–20 | The feature map deep dive: feature tree, compiler/runtime internals, media, DX layer, security, diagnostics catalogue, perf budgets, glossary |
-| **III** | §21–24 | The complete CLI reference: every command and option, data model, end-to-end runs |
-| **IV** | §25–28 | In-depth breakdowns: animations/motion, image features, video features, drag-and-drop |
-| **V** | §29–35 | Where you edit the code: studio editor, canvas, VS Code, CLI, MCP, bootstraps, hot reload |
-| **VI** | §36–37 | Project anatomy on disk; working on the repo itself |
-| **VII** | §38–42 | How Nova was built: the stack, dependency ledger, per-feature techniques, CI pipeline, design rationale |
+| **I** | 1–10 | Overview, repo structure, the language tour, examples, manifest, command summary, kernel, engine boundary, testing, edges |
+| **II** | 11–20 | The feature map deep dive: feature tree, compiler/runtime internals, media, DX layer, security, diagnostics catalogue, perf budgets, glossary |
+| **III** | 21–24 | The complete CLI reference: every command and option, data model, end-to-end runs |
+| **IV** | 25–28 | In-depth breakdowns: animations/motion, image features, video features, drag-and-drop |
+| **V** | 29–35 | Where you edit the code: studio editor, canvas, VS Code, CLI, MCP, bootstraps, hot reload |
+| **VI** | 36–37 | Project anatomy on disk; working on the repo itself |
+| **VII** | 38–42 | How Nova was built: the stack, dependency ledger, per-feature techniques, CI pipeline, design rationale |
 
 Read front-to-back for the tour; use Parts III–IV as reference; Part VII is the
 architecture chapter.
@@ -1926,8 +1926,13 @@ IF CODE IS EDITED BETWEEN…
 
 ### 29.1 Where the editor lives
 
-The studio (`nova dev` → studio page, or the desktop app) has three view modes,
-cycled with **`Ctrl+\\`** (Cmd+Backslash) — `canvas → split → code → canvas`:
+The studio (`nova dev` → studio page, or the desktop app) has three view modes:
+
+- **`Ctrl+1` — Code** bar only;
+- **`Ctrl+2` — Browser** bar only;
+- **`Ctrl+3` — Code + Browser** (the default on open): the `.nv` source in one
+  bar and the live preview in the other;
+- **`Ctrl+\`** cycles canvas → split → code.
 
 | Mode | What you see |
 | --- | --- |
