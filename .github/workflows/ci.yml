@@ -66,9 +66,9 @@ jobs:
         run: pnpm benchmark
 
       - name: Accessibility audit
-      run: node packages/cli/dist/bin.js a11y tests/fixtures/a11y-clean
+        run: node packages/cli/dist/bin.js a11y tests/fixtures/a11y-clean
 
-    - name: Security scan (secrets and dependencies)
+      - name: Security scan (secrets and dependencies)
         # Exits 1 when a finding is reported. An accepted finding needs a
         # documented reason in nova.toml (see the policy document).
         run: node packages/cli/dist/bin.js security
@@ -79,6 +79,34 @@ jobs:
         # --require-audit: a gate that did not run must not look like a gate
         # that passed.
         run: node packages/cli/dist/bin.js security deps --audit --require-audit --strict
+
+  rust:
+    name: Rust (kernel)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cargo cache
+        uses: actions/cache@v4
+        with:
+          path: packages/language-kernel-rs/target
+          key: cargo-kernel-${{ runner.os }}-${{ hashFiles('packages/language-kernel-rs/Cargo.lock') }}
+
+      - name: Unit tests
+        # The pure-Rust kernel (rlib + parity CLI) builds anywhere; the native
+        # addon is opt-in (the `addon` feature) and stays out of CI.
+        run: cargo test --locked
+        working-directory: packages/language-kernel-rs
+
+      - name: Clippy
+        # Zero-warning policy: the kernel compiles clean or CI fails.
+        run: cargo clippy --locked --all-targets -- -D warnings
+        working-directory: packages/language-kernel-rs
 
   browser:
     name: Browser (E2E)
