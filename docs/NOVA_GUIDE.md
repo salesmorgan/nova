@@ -1943,6 +1943,23 @@ The studio (`nova dev` → studio page, or the desktop app) has three view modes
 In code mode, **`Ctrl+S`** saves (dirty indicator shows when unsaved), and
 **Tab** inserts 2 spaces (never a literal tab).
 
+### 29.2 The studio terminal (bottom panel)
+
+A VS Code-style **Terminal** panel is docked at the bottom of the studio:
+press **`Ctrl+`+backtick** (the ` key) to toggle it, or drag its top edge:
+mouse up shrinks it, mouse down grows it (24% of the
+viewport by default, clamped 96 px–70% vh). Inside:
+
+- commands run in a shell (cmd.exe on Windows, /bin/sh elsewhere), **one
+  short-lived process per command**, inside the project directory;
+- **`cd` moves the session working directory persistently** (like a shell:
+  type `cd src`, later commands run there); a bare `cd` resets to the project
+  directory;
+- up/down arrow keys walk command history, **Clear** removes the output, and
+  **Esc** clears the input line;
+- the panel is **capability-gated** like every other mutating studio surface
+  (§4.1), and a hung command is killed after 120 s.
+
 ### 29.2 Reading the source (load, not imitate)
 
 `GET /__nova_api/source?component=X` returns `{ source, hash, fileName,
