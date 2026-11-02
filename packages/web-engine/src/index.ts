@@ -7,7 +7,8 @@ import * as http from "node:http";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import * as crypto from "node:crypto";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn as nodeSpawn } from "node:child_process";
+import type { ChildProcess } from "node:child_process";
 import {
   CancellationToken,
   CancellationTokenSource,
@@ -16753,6 +16754,140 @@ export function renderStudioHtml(appName: string, entryFile: string): string {
         .replace(/'/g, '&#039;');
     }
 
+
+    // ---- bottom panel / terminal (VS Code-style) ----
+    const panelEl = document.getElementById("nova-bottom-panel");
+    const panelResizer = document.getElementById("panel-resizer");
+    const panelChevron = document.getElementById("panel-chevron");
+    const termOut = document.getElementById("term-out");
+    const termIn = document.getElementById("term-in");
+    const termPrompt = document.getElementById("term-prompt");
+    const termForm = document.getElementById("term-form");
+    const termHistory = [];
+    let termHistoryIdx = -1;
+    let termBusy = false;
+
+    function capHeaders() {
+      return window.__NOVA_CAPABILITY__ ? { "x-nova-capability": window.__NOVA_CAPABILITY__ } : {};
+    }
+
+    function appendOut(text, cls) {
+      if (!termOut) return;
+      const line = document.createElement("div");
+      if (cls) line.className = cls;
+      line.textContent = text;
+      termOut.appendChild(line);
+      termOut.scrollTop = termOut.scrollHeight;
+    }
+
+    function updatePrompt(cwd) {
+      if (termPrompt && cwd) termPrompt.textContent = "> " + (cwd.length > 46 ? "\u2026" + cwd.slice(-45) : cwd);
+    }
+
+    async function runCommand(cmd) {
+      if (!cmd || termBusy) return;
+      termBusy = true;
+      appendOut("> " + cmd, "terminal-cmd");
+      try {
+        const res = await fetch("/__nova_api/terminal", {
+          method: "POST",
+          headers: Object.assign({ "Content-Type": "application/json" }, capHeaders()),
+          body: JSON.stringify({ command: cmd })
+        });
+        const data = await res.json();
+        if (data.cwd) updatePrompt(data.cwd);
+        if (data.output) {
+          if (!data.success) appendOut(data.output, "terminal-warn"); else appendOut(data.output);
+        }
+        if (!data.success && data.error) appendOut(data.error, "terminal-warn");
+      } catch (err) {
+        appendOut(String(err && err.message || err), "terminal-warn");
+      }
+      termBusy = false;
+      if (termIn) termIn.focus();
+    }
+
+    function clearTerminal() {
+      if (termOut) termOut.textContent = "";
+    }
+
+    function focusTerminal() {
+      if (termIn && !termIn.disabled) termIn.focus();
+    }
+
+    function togglePanel(hide) {
+      if (!panelEl) return;
+      const willHide = hide !== undefined ? hide : !panelEl.classList.contains("collapsed");
+      panelEl.classList.toggle("collapsed", willHide);
+      if (panelChevron) panelChevron.textContent = willHide ? "Up" : "Down";
+      if (!willHide) focusTerminal();
+    }
+
+    if (termForm) {
+      termForm.addEventListener("submit", function (e) {
+        e.preventDefault();
+        const cmd = termIn.value.trim();
+        if (!cmd) return;
+        if (termHistory[termHistory.length - 1] !== cmd) termHistory.push(cmd);
+        termHistoryIdx = termHistory.length;
+        termIn.value = "";
+        runCommand(cmd);
+      });
+    }
+    if (termIn) {
+      termIn.addEventListener("keydown", function (e) {
+        if (e.key === "ArrowUp") {
+          e.preventDefault();
+          if (termHistory.length) {
+            termHistoryIdx = Math.max(0, termHistoryIdx - 1);
+            termIn.value = termHistory[termHistoryIdx] || "";
+          }
+        } else if (e.key === "ArrowDown") {
+          e.preventDefault();
+          if (termHistory.length) {
+            termHistoryIdx = Math.min(termHistory.length, termHistoryIdx + 1);
+            termIn.value = termHistory[termHistoryIdx] || "";
+          }
+        } else if (e.key === "Escape") {
+          termIn.value = "";
+        }
+      });
+    }
+    if (panelResizer) {
+      let dragging = false;
+      panelResizer.addEventListener("mousedown", function (e) {
+        dragging = true;
+        e.preventDefault();
+      });
+      window.addEventListener("mousemove", function (e) {
+        if (!dragging || !panelEl) return;
+        const height = Math.min(Math.max(window.innerHeight - e.clientY, 96), window.innerHeight * 0.7);
+        panelEl.style.height = height + "px";
+        panelEl.classList.remove("collapsed");
+        if (panelChevron) panelChevron.textContent = "Down";
+      });
+      window.addEventListener("mouseup", function () { dragging = false; });
+    }
+    window.addEventListener("keydown", function (e) {
+      if ((e.ctrlKey || e.metaKey) && e.key === "\u0060") {
+        e.preventDefault();
+        togglePanel();
+      }
+    });
+
+    appendOut("Terminal \u2014 commands run in the project directory. Ctrl+Backtick toggles, drag the top edge to resize.", "terminal-warn");
+    (async function () {
+      try {
+        const res = await fetch("/__nova_api/terminal", {
+          method: "POST",
+          headers: Object.assign({ "Content-Type": "application/json" }, capHeaders()),
+          body: JSON.stringify({ command: "cd" })
+        });
+        const data = await res.json();
+        if (data.cwd) updatePrompt(data.cwd);
+      } catch (err) {}
+    })();
+
     // Studio boots in "Code + Browser" (split): code in one bar, the preview
     // in the other; Ctrl+1/2/3 or the buttons switch any time.
     setViewMode('split', document.getElementById('btn-view-split'));
@@ -16773,6 +16908,46 @@ export function renderStudioHtml(appName: string, entryFile: string): string {
       }
     }, 100);
   </script>
+    <style>
+      /* VS Code-style bottom panel: Terminal bar with adjustable height */
+      #nova-bottom-panel {
+        position: fixed; left: 0; right: 0; bottom: 0; z-index: 900;
+        display: flex; flex-direction: column;
+        height: 240px; min-height: 96px; max-height: 70vh;
+        background: #181818; border-top: 1px solid #2b2b2b;
+        font-family: ui-monospace, Consolas, monospace; font-size: 12px;
+        box-shadow: 0 -4px 16px rgba(0,0,0,.35);
+      }
+      #panel-resizer { height: 4px; cursor: ns-resize; background: transparent; flex: none; }
+      #panel-resizer:hover { background: #3b82f6; }
+      .panel-header { display: flex; align-items: center; gap: 10px; padding: 2px 12px; border-bottom: 1px solid #2b2b2b; flex: none; }
+      .panel-tab { color: #e6e6e6; font-weight: 600; font-size: 11px; letter-spacing: .06em; cursor: pointer; padding: 4px 2px; }
+      .panel-spacer { flex: 1; }
+      .panel-btn { background: none; border: none; color: #9d9d9d; cursor: pointer; font-size: 11px; padding: 2px 6px; border-radius: 4px; }
+      .panel-btn:hover { background: #2b2b2b; color: #e6e6e6; }
+      #term-out { flex: 1; overflow: auto; margin: 0; padding: 8px 12px 2px; color: #cccccc; white-space: pre-wrap; word-break: break-word; }
+      .terminal-cmd { color: #9cdcfe; }
+      .terminal-warn { color: #f0c674; }
+      .terminal-input-row { display: flex; align-items: center; gap: 8px; padding: 4px 12px 8px; flex: none; }
+      .terminal-prompt { color: #7ec45e; white-space: nowrap; }
+      .terminal-input { flex: 1; background: #1e1e1e; border: 1px solid #2b2b2b; color: #e6e6e6; padding: 5px 8px; border-radius: 6px; font: inherit; outline: none; }
+      .terminal-input:focus { border-color: #3b82f6; }
+      #nova-bottom-panel.collapsed { height: 0 !important; min-height: 0; overflow: hidden; border-top: none; box-shadow: none; }
+    </style>
+    <div id="nova-bottom-panel">
+      <div id="panel-resizer" title="Drag to resize (Ctrl+Backtick toggles)"></div>
+      <div class="panel-header">
+        <span class="panel-tab active" id="panel-tab-terminal" onclick="focusTerminal()">TERMINAL</span>
+        <span class="panel-spacer"></span>
+        <button class="panel-btn" onclick="clearTerminal()">Clear</button>
+        <button class="panel-btn" onclick="togglePanel(true)" id="panel-chevron" title="Hide panel (Ctrl+Backtick)">Down</button>
+      </div>
+      <pre id="term-out" aria-live="polite"></pre>
+      <form id="term-form" class="terminal-input-row">
+        <span class="terminal-prompt" id="term-prompt">&gt;</span>
+        <input id="term-in" class="terminal-input" autocomplete="off" spellcheck="false" placeholder="Run a command in the project (nova build --minify, git status, cd src)" />
+      </form>
+    </div>
 </body>
 </html>`;
 }
@@ -17364,6 +17539,8 @@ export class DevServer {
   private capabilityGateReads = false;
   /** GAP-SEC-04 Phase B: the Studio <-> separate-preview relay (SSE + POST). */
   private readonly previewRelay = new Map<"studio" | "preview", Set<http.ServerResponse>>();
+  /** The Studio terminal session working directory (persisted cd). */
+  private terminalCwd?: string;
   private capabilityDenied = 0;
   /** F-67 v1: the bounded replay sessions of this server run. */
   private readonly replaySessions: ReplaySession[] = [];
@@ -18356,6 +18533,73 @@ export class DevServer {
           return;
         }
 
+        // Studio terminal (the VS Code-style bottom panel): run a shell
+        // command inside the project directory. Dev tooling only,
+        // capability-gated like the other mutating Studio surfaces, one
+        // short-lived process per command; `cd` moves the session cwd.
+        if (parsedUrl === "/__nova_api/terminal" && req.method === "POST") {
+          if (this.maybeRespondCapability(req, res)) return;
+          let body: Record<string, unknown> = {};
+          try {
+            body = await readJsonBody(req);
+          } catch {
+            body = {};
+          }
+          const command = typeof body.command === "string" ? body.command.trim().slice(0, 2000) : "";
+          if (!command) {
+            res.writeHead(400, { "Content-Type": "application/json; charset=utf-8", ...API_CORS_HEADERS });
+            res.end(JSON.stringify({ success: false, error: "'command' must be a non-empty string" }));
+            return;
+          }
+          let cwd = this.terminalCwd ?? this.projectDir ?? process.cwd();
+          const cdMatch = /^cd\s*(.*)$/.exec(command);
+          if (cdMatch) {
+            const arg = cdMatch[1].trim() || cwd;
+            const target = path.resolve(cwd, arg);
+            try {
+              const stat = fs.statSync(target);
+              if (!stat.isDirectory()) {
+                res.writeHead(200, { "Content-Type": "application/json; charset=utf-8", ...API_CORS_HEADERS });
+                res.end(JSON.stringify({ success: false, output: target + ": not a directory\n", cwd }));
+                return;
+              }
+              this.terminalCwd = target;
+              res.writeHead(200, { "Content-Type": "application/json; charset=utf-8", ...API_CORS_HEADERS });
+              res.end(JSON.stringify({ success: true, output: "", cwd: target }));
+            } catch {
+              res.writeHead(200, { "Content-Type": "application/json; charset=utf-8", ...API_CORS_HEADERS });
+              res.end(JSON.stringify({ success: false, output: target + ": no such directory\n", cwd }));
+            }
+            return;
+          }
+          const isWin = process.platform === "win32";
+          const child: ChildProcess = nodeSpawn(
+            isWin ? "cmd.exe" : "/bin/sh",
+            isWin ? ["/d", "/s", "/c", command] : ["-lc", command],
+            { cwd, env: process.env, windowsHide: true },
+          );
+          let out = "";
+          const killTimer = setTimeout(() => child.kill(), 120_000);
+          child.stdout?.on("data", (chunk: unknown) => { out += String(chunk); });
+          child.stderr?.on("data", (chunk: unknown) => { out += String(chunk); });
+          child.on("error", (err: unknown) => {
+            clearTimeout(killTimer);
+            out += err instanceof Error ? err.message : String(err);
+          });
+          child.on("close", (code: unknown) => {
+            clearTimeout(killTimer);
+            res.writeHead(200, { "Content-Type": "application/json; charset=utf-8", ...API_CORS_HEADERS });
+            res.end(
+              JSON.stringify({
+                success: code === 0,
+                code: code ?? null,
+                output: out.slice(-300_000),
+                cwd: this.terminalCwd,
+              }),
+            );
+          });
+          return;
+        }
         // Studio API: job/status information (GAP-RT-01 Phase C)
         if (parsedUrl === "/__nova_api/jobs" && req.method === "GET") {
           res.writeHead(200, { "Content-Type": "application/json; charset=utf-8", ...API_CORS_HEADERS });
