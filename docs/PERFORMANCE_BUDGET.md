@@ -80,6 +80,15 @@ exits non-zero if the isolated DevServer core exceeds 100 MB **or** the harness
 driver exceeds 250 MB. If the probe child cannot report a measurement, the core
 gate **fails** (it never passes on a missing sample).
 
+**Platform note (Linux CI):** the gate allows a **+40 MB Linux margin**
+(`PERFORMANCE_LIMITS.linuxRssMarginMb`, applied only when
+`process.platform === "linux"`). An idle Node 24 process floors at ~118 MB RSS
+on Linux/glibc (larger V8 arenas + mmap'd runtime pages) versus ~98 MB on
+Windows — the *product budget* gates what the editor/compiler allocate on top
+of that interpreter floor, not the floor itself. The 100 MB production figure
+(and the Studio meter's warn/danger thresholds) remain the Windows-calibrated
+budget and are unchanged on every other platform.
+
 **Language-kernel slice (measured Oct 2026, Windows, real napi addon):**
 `node bench/perf-budget.mjs --language-only` runs the language slice: the
 TypeScript engine vs the Rust kernel (`@nova/language-kernel-rs`, addon mode)
