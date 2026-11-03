@@ -70,6 +70,24 @@ path = "packages/media/package.json"
 reason = "sharp 0.33 uses its install script to verify the prebuilt binaries it ships as platform-specific optional dependencies. It is a direct, version-pinned dependency of @nova/media and its script only checks the installation."
 expires = "2027-01-31"
 
+# esbuild's postinstall is its standard release validation: it downloads no
+# code at install time and instead verifies the version-matched platform
+# binary that pnpm already fetched as an optional dependency (the same
+# mechanism, and the same reasoning, as the sharp acceptance above). Both
+# declarations are direct, version-pinned dependencies of their packages.
+
+[[suppressions]]
+code = "NOVA-DEP-1002"
+path = "packages/bundler/package.json"
+reason = "esbuild's postinstall only verifies the platform binary pnpm already installed as an optional dependency; it downloads no code. Direct, version-pinned dependency of @nova/bundler."
+expires = "2027-01-31"
+
+[[suppressions]]
+code = "NOVA-DEP-1002"
+path = "packages/web-engine/package.json"
+reason = "esbuild's postinstall only verifies the platform binary pnpm already installed as an optional dependency; it downloads no code. Direct, version-pinned dependency of @nova/web-engine."
+expires = "2027-01-31"
+
 # --- The dependency audit ------------------------------------------------------
 
 [[suppressions]]
