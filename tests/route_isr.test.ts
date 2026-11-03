@@ -99,7 +99,7 @@ describe("F-10 v3: per-route fragment reuse", () => {
     const dir = threeRoutes();
     const first = await ProjectPipeline.runAsync(dir);
     fs.writeFileSync(
-      path.join(dir, "src", "contact.nv"),
+      path.join(dir, "src", "Contact.nv"),
       'component Contact { render { view { text(content: "Contact v2") } } }',
       "utf-8"
     );
@@ -167,7 +167,7 @@ describe("F-10 v3: incremental export threads the fragments", () => {
     expect(contactBefore.length).toBe(1);
     const aboutBytesBefore = fs.readFileSync(path.join(out, "routes", aboutBefore[0]!));
     fs.writeFileSync(
-      path.join(dir, "src", "contact.nv"),
+      path.join(dir, "src", "Contact.nv"),
       'component Contact { render { view { text(content: "Contact v2") } } }',
       "utf-8"
     );

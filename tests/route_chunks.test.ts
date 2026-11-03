@@ -207,7 +207,7 @@ describe("route splitting: the deploy", () => {
     expect(publishedManifest.version).toBe(1);
 
     // The route changes: its chunk gets a new name, the rest stay identical.
-    fs.writeFileSync(path.join(dir, "src", "about.nv"), 'component About { render { view { text(content: "About v2") } } }');
+    fs.writeFileSync(path.join(dir, "src", "About.nv"), 'component About { render { view { text(content: "About v2") } } }');
     const second = await deployProjectResult(dir, { target: "local", split: true, json: true });
     expect(second.exitCode).toBe(0);
     const secondChunks = JSON.parse(second.output).chunks;

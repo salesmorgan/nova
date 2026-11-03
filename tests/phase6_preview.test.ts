@@ -1,4 +1,5 @@
 import * as fs from "node:fs";
+import * as nodeOs from "node:os";
 import * as path from "node:path";
 import { describe, it, expect, afterEach } from "vitest";
 import {
@@ -64,7 +65,10 @@ describe("branch slugs and git detection (F-63)", () => {
     const info = loadGitBranch(process.cwd() /* the repo itself has git */);
     expect(typeof info.branch).toBe("string");
     expect(info.branch.length).toBeGreaterThan(0);
-    const outside = loadGitBranch(fs.realpathSync("C:/Windows") );
+    // A directory outside this checkout: git's discovery walks up the parent
+    // chain, so the fallback needs somewhere no .git governs (the runner's
+    // temp dir is outside the cloned work tree on every platform).
+    const outside = loadGitBranch(fs.realpathSync(nodeOs.tmpdir()));
     expect(outside.branch).toBe("main");
   });
 

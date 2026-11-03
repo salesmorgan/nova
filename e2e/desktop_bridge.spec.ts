@@ -74,7 +74,7 @@ test("clicking an element in the separate preview selects it in the Studio", asy
   const preview = await context.newPage();
   preview.on("pageerror", (error) => errors.push(error.message));
 
-  await page.goto(`${BASE}/__nova_studio?desktop=1`, { waitUntil: "domcontentloaded" });
+  await page.goto(`${BASE}/__nova_studio?desktop=1&panel=0`, { waitUntil: "domcontentloaded" });
   await preview.goto(`${BASE}/`, { waitUntil: "domcontentloaded" });
 
   // Desktop mode: the embedded iframe is hidden and the note is shown.

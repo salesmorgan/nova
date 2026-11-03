@@ -70,7 +70,7 @@ test("the Studio loads and shows the project", async ({ page }) => {
   const errors: string[] = [];
   page.on("pageerror", (error) => errors.push(error.message));
 
-  await page.goto(`${BASE}/__nova_studio`, { waitUntil: "domcontentloaded" });
+  await page.goto(`${BASE}/__nova_studio?panel=0`, { waitUntil: "domcontentloaded" });
 
   // The Studio is the Nova shell.
   await expect(page.locator("#preview-frame")).toBeVisible();

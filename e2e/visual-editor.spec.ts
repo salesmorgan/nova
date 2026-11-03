@@ -68,7 +68,7 @@ test("the palette inserts an element and the inspector takes over", async ({ pag
   const errors: string[] = [];
   page.on("pageerror", (error) => errors.push(error.message));
 
-  await page.goto(`${BASE}/__nova_studio`, { waitUntil: "domcontentloaded" });
+  await page.goto(`${BASE}/__nova_studio?panel=0`, { waitUntil: "domcontentloaded" });
 
   // The document and the preview are there.
   const frame = page.frameLocator("#preview-frame");
@@ -98,7 +98,7 @@ test("the palette inserts an element and the inspector takes over", async ({ pag
 });
 
 test("the inspector edits a style and the change lands in the source", async ({ page }) => {
-  await page.goto(`${BASE}/__nova_studio`, { waitUntil: "domcontentloaded" });
+  await page.goto(`${BASE}/__nova_studio?panel=0`, { waitUntil: "domcontentloaded" });
   const frame = page.frameLocator("#preview-frame");
   await expect(frame.locator("text=Editor target")).toBeVisible({ timeout: 20_000 });
 
@@ -133,7 +133,7 @@ test("the inspector edits a style and the change lands in the source", async ({ 
 });
 
 test("a source conflict surfaces the resolution panel and Keep Mine wins", async ({ page }) => {
-  await page.goto(`${BASE}/__nova_studio`, { waitUntil: "domcontentloaded" });
+  await page.goto(`${BASE}/__nova_studio?panel=0`, { waitUntil: "domcontentloaded" });
   const frame = page.frameLocator("#preview-frame");
   await expect(frame.locator("text=Editor target")).toBeVisible({ timeout: 20_000 });
 

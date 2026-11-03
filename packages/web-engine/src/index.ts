@@ -16756,6 +16756,9 @@ export function renderStudioHtml(appName: string, entryFile: string): string {
 
 
     // ---- bottom panel / terminal (VS Code-style) ----
+    // The panel markup sits below this script, so its boot takes the
+    // DOMContentLoaded turn; the user-facing handlers stay global.
+    const panelBoot = function () {
     const panelEl = document.getElementById("nova-bottom-panel");
     const panelResizer = document.getElementById("panel-resizer");
     const panelChevron = document.getElementById("panel-chevron");
@@ -16815,6 +16818,17 @@ export function renderStudioHtml(appName: string, entryFile: string): string {
       if (termIn && !termIn.disabled) termIn.focus();
     }
 
+    // The panel is a fixed bottom overlay; it never reshapes the studio
+    // layout (the canvas geometry and the committed visual baseline are
+    // viewport-stable), it only covers the bottom strip while open.
+    let panelHeightPx = 240;
+    function applyPanelSize() {
+      if (panelEl) panelEl.style.height = panelHeightPx + "px";
+    }
+    function setPanelHeight(px) {
+      panelHeightPx = Math.min(Math.max(px, 96), Math.round(window.innerHeight * 0.7));
+      applyPanelSize();
+    }
     function togglePanel(hide) {
       if (!panelEl) return;
       const willHide = hide !== undefined ? hide : !panelEl.classList.contains("collapsed");
@@ -16861,10 +16875,7 @@ export function renderStudioHtml(appName: string, entryFile: string): string {
       });
       window.addEventListener("mousemove", function (e) {
         if (!dragging || !panelEl) return;
-        const height = Math.min(Math.max(window.innerHeight - e.clientY, 96), window.innerHeight * 0.7);
-        panelEl.style.height = height + "px";
-        panelEl.classList.remove("collapsed");
-        if (panelChevron) panelChevron.textContent = "Down";
+        setPanelHeight(window.innerHeight - e.clientY);
       });
       window.addEventListener("mouseup", function () { dragging = false; });
     }
@@ -16876,6 +16887,11 @@ export function renderStudioHtml(appName: string, entryFile: string): string {
     });
 
     appendOut("Terminal \u2014 commands run in the project directory. Ctrl+Backtick toggles, drag the top edge to resize.", "terminal-warn");
+    // The 'panel=0' URL query boots with the terminal collapsed (E2E + clean-canvas view).
+    const startHidden = new URLSearchParams(window.location.search).get("panel") === "0";
+    panelEl.classList.toggle("collapsed", startHidden);
+    if (panelChevron) panelChevron.textContent = startHidden ? "Up" : "Down";
+    applyPanelSize();
     (async function () {
       try {
         const res = await fetch("/__nova_api/terminal", {
@@ -16887,6 +16903,15 @@ export function renderStudioHtml(appName: string, entryFile: string): string {
         if (data.cwd) updatePrompt(data.cwd);
       } catch (err) {}
     })();
+    window.focusTerminal = focusTerminal;
+    window.clearTerminal = clearTerminal;
+    window.togglePanel = togglePanel;
+    };
+    if (document.readyState === "loading") {
+      document.addEventListener("DOMContentLoaded", panelBoot);
+    } else {
+      panelBoot();
+    }
 
     // Studio boots in "Code + Browser" (split): code in one bar, the preview
     // in the other; Ctrl+1/2/3 or the buttons switch any time.

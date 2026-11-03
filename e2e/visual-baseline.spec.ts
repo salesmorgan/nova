@@ -79,7 +79,13 @@ test.afterAll(async () => {
 
 test("the preview's look matches the committed baseline", async ({ page }) => {
   await page.setViewportSize({ width: 1024, height: 768 });
-  await page.goto(`${BASE}/__nova_studio`, { waitUntil: "domcontentloaded" });
+  await page.goto(`${BASE}/__nova_studio?panel=0`, { waitUntil: "domcontentloaded" });
+
+  // The baseline is the page's own look: switch to the full-browser view (the
+  // same Ctrl+2 shortcut the header button uses) so the screenshot depends on
+  // the preview only, not on the split-view share.
+  await page.keyboard.press("Control+2");
+  await expect(page.locator("#studio-stage")).toHaveClass(/stage-canvas/, { timeout: 10_000 });
 
   const frame = page.frameLocator("#preview-frame");
   await expect(frame.locator("text=Baseline page")).toBeVisible({ timeout: 20_000 });

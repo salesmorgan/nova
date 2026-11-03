@@ -67,7 +67,7 @@ test("the library inserts a snippet section into the document", async ({ page })
   const errors: string[] = [];
   page.on("pageerror", (error) => errors.push(error.message));
 
-  await page.goto(`${BASE}/__nova_studio`, { waitUntil: "domcontentloaded" });
+  await page.goto(`${BASE}/__nova_studio?panel=0`, { waitUntil: "domcontentloaded" });
   const frame = page.frameLocator("#preview-frame");
   await expect(frame.locator("text=Edit me")).toBeVisible({ timeout: 20_000 });
 

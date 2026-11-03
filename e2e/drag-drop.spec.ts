@@ -73,7 +73,7 @@ test("a palette drag inserts the element where it is dropped", async ({ page }) 
   const errors: string[] = [];
   page.on("pageerror", (error) => errors.push(error.message));
 
-  await page.goto(`${BASE}/__nova_studio`, { waitUntil: "domcontentloaded" });
+  await page.goto(`${BASE}/__nova_studio?panel=0`, { waitUntil: "domcontentloaded" });
   const frame = page.frameLocator("#preview-frame");
   await expect(frame.locator("text=LooseItem")).toBeVisible({ timeout: 20_000 });
   await expect(page.locator("#tree-container .empty-state")).toBeHidden();
