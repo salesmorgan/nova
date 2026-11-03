@@ -56,9 +56,14 @@ export function isDevServerRssUnderBudget(rssBytes: number): boolean {
   return rssBytes < DEV_SERVER_RSS_BUDGET_BYTES + margin;
 }
 
-/** True when the benchmark driver process RSS is within its smoke ceiling. */
+/** True when the benchmark driver process RSS is within its smoke ceiling.
+ *  Same interpreter-floor logic as the DevServer budget: on Linux
+ *  `linuxRssMarginMb` covers the larger Node/glibc arena floor (measured CI
+ *  variance: 163.8-266.5 MB for an identical harness across runs), so the
+ *  ceiling keeps capping the harness's own allocations rather than the OS. */
 export function isHarnessRssUnderCeiling(rssBytes: number): boolean {
-  return rssBytes < HARNESS_RSS_CEILING_BYTES;
+  const margin = process.platform === "linux" ? PERFORMANCE_LIMITS.linuxRssMarginMb * MIB : 0;
+  return rssBytes < HARNESS_RSS_CEILING_BYTES + margin;
 }
 
 /**

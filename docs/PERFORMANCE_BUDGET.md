@@ -52,7 +52,7 @@ belongs to.
 | :--- | :--- | :--- | :--- |
 | **Core runtime** — headless editor/compiler process (`DevServer`) | `benchmarks/run.js` Test 6 → `benchmarks/dev_server_probe.js` **child process**, post-GC | **< 100 MB RSS** (currently ~66 MB) | Product budget · **CI gate** |
 | **Full desktop IDE process tree** — shell + workers + preview webview | OS task manager / manual | §2 targets (idle 250–350 MB; with live preview 400–600 MB) | Product target |
-| **Benchmark harness driver** — the test script's own process (fixtures/ASTs/metrics only) | `benchmarks/run.js` final snapshot (no final GC) | < 250 MB RSS | Test-driver smoke cap (not a product budget) |
+| **Benchmark harness driver** — the test script's own process (fixtures/ASTs/metrics only) | `benchmarks/run.js` final snapshot (no final GC) | < 250 MB RSS (Linux CI: `linuxRssMarginMb` covers the interpreter floor — measured CI variance 163.8-266.5 MB on an identical harness) | Test-driver smoke cap (not a product budget) |
 | **On-demand workloads** — media/AI/encoder workers | per-worker instrumentation | see §2.2 | Lazy, bounded, evictable |
 | **Pipeline worker** — the project pipeline's own process (`pipeline.worker.js`, GAP-RT-01 Phase C) | reported by `benchmarks/dev_server_probe.js` as `pipelineWorkerRssMB` | currently ~59 MB (it holds the parse/fragment caches) | Reported **separately** from the core figure, so the 100 MB gate is never understated |
 
