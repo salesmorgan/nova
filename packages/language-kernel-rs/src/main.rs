@@ -6,17 +6,29 @@
 
 use std::io::Read;
 
-use nova_language_kernel::{parse_source, tokens_to_json_string, Tokenizer};
+use nova_language_kernel::{parse_source, render_source_html, tokens_to_json_string, Tokenizer};
 
 fn main() {
     let mode = std::env::args().nth(1).unwrap_or_else(|| "tokenize".into());
     let mut source = String::new();
     std::io::stdin().read_to_string(&mut source).expect("read stdin");
-    if mode == "parse" {
-        let result = parse_source(&source);
-        println!("{}", serde_json::to_string(&result.to_json()).expect("serialize"));
-    } else {
-        let tokens = Tokenizer::new(&source).tokenize();
-        println!("{}", tokens_to_json_string(&tokens));
+    match mode.as_str() {
+        "parse" => {
+            let result = parse_source(&source);
+            println!("{}", serde_json::to_string(&result.to_json()).expect("serialize"));
+        }
+        "render" => {
+            match render_source_html(&source) {
+                Ok(html) => println!("{{\"ok\":true,\"html\":{}}}", serde_json::to_string(&html).expect("serialize")),
+                Err((kind, why)) => println!(
+                    "{{\"ok\":false,\"kind\":{}}}",
+                    serde_json::to_string(&format!("{kind}:{why}")).expect("serialize")
+                ),
+            };
+        }
+        _ => {
+            let tokens = Tokenizer::new(&source).tokenize();
+            println!("{}", tokens_to_json_string(&tokens));
+        }
     }
 }

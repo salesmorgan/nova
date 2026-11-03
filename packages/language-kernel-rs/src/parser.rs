@@ -266,6 +266,11 @@ impl OrderedMap {
             self.entries.push((key, value));
         }
     }
+    /// Insertion order iteration (the renderer walks attributes in the order
+    /// their declarations appeared).
+    pub fn iter(&self) -> impl Iterator<Item = (&String, &AttrValue)> {
+        self.entries.iter().map(|(k, v)| (k, v))
+    }
     pub fn to_json(&self) -> Value {
         let mut map = serde_json::Map::new();
         for (k, v) in &self.entries {

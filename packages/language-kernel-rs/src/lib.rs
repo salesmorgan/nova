@@ -689,6 +689,11 @@ pub fn parse_source(source: &str) -> ParseResult {
     parser::parse_tokens(&tokens)
 }
 
+/// The render engine, slice 1: the static-subtree HTML emitter, ported from
+/// `@nova/web-engine` `WebCompiler.renderNode` (the break-away, step 2).
+pub mod render;
+pub use render::{escape_html, HtmlRenderer, RenderError, render_source_html};
+
 /// The napi-rs bridge exports (only load-bearing for the `.node` addon).
 /// Compiled only with `--features addon` (requires the msvc toolchain /
 /// `libnode.dll`; the TS loader falls back to the parity CLI otherwise).
