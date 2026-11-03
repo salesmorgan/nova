@@ -31,6 +31,12 @@ reason = "Fixture for the secret scanner: the PEM header of a private key withou
 expires = "2027-01-31"
 
 [[suppressions]]
+code = "NOVA-SEC-1002"
+path = "tests/desktop_signing.test.ts"
+reason = "Fixture for the update-signing test: a placeholder PEM envelope ('abc' payload) with no key material, used only to check that decodeSigningKey round-trips its base64 encoding."
+expires = "2027-01-31"
+
+[[suppressions]]
 code = "NOVA-SEC-1003"
 path = "tests/security_scan.test.ts"
 reason = "Fixture for the secret scanner: an example connection string with a placeholder password."
