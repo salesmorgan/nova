@@ -689,10 +689,13 @@ pub fn parse_source(source: &str) -> ParseResult {
     parser::parse_tokens(&tokens)
 }
 
-/// The render engine, slice 1: the static-subtree HTML emitter, ported from
-/// `@nova/web-engine` `WebCompiler.renderNode` (the break-away, step 2).
+/// The render engine: the static + directive (interpolation, if/for) HTML
+/// emitter, ported from `@nova/web-engine` (the break-away, step 2).
 pub mod render;
-pub use render::{escape_html, HtmlRenderer, RenderError, render_source_html};
+pub use render::{
+    escape_html, evaluate_condition, interpolate, resolve_value, HtmlRenderer, RenderError,
+    render_source_html, render_source_html_with, Scope,
+};
 
 /// The napi-rs bridge exports (only load-bearing for the `.node` addon).
 /// Compiled only with `--features addon` (requires the msvc toolchain /

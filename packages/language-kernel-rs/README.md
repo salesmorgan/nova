@@ -38,22 +38,37 @@ Not yet (the ordered remainder of the extraction):
    else). Details in `docs/PERFORMANCE_BUDGET.md`.
 2. **The flattening - ON HOLD** pending the zero-copy wire; the TS engine
    stays the default and the escape hatch.
-3. **Render engine, slice 1 - SHIPPED (the break-away, step 2).** `render.rs`
+3. **Render engine, slice 2 - SHIPPED (the break-away, step 2).** `render.rs`
    emits HTML5 from the kernel's own AST with the exact conventions of
-   `WebCompiler.renderNode` for fully static subtrees: the element catalog
+   `WebCompiler.renderNode` for static subtrees AND the directive slice: the
+   element catalog
    mapping (heading levels, header-in-table -> `th`, void tags, unknown ->
    `div`), the attribute pipeline (content/label, safe event/submit/model
    attributes, widget/stylesheet islands, table controllers), the URL and
    CSS sanitizers, inline styles, the component kit (card/field/stat/badge/
    icon/dialog with the full icon set), the motion attribute and custom
-   component fallback wrappers. Directives, interpolation, responsive keys
-   and component expansion are refuses (`dynamic:`) until later slices.
-   The gate is a **differential parity harness** (`tests/kernel_render.test.ts`,
-   20 fixtures): every source runs through BOTH ecosystems - the TS
-   `Parser` + `WebCompiler.renderNode` and the kernel's own parse + emitter -
-   and the two HTML strings must be byte-identical. The parity CLI learns
-   the `render` mode (`nova-language-kernel.exe render`, stdin source ->
+   component fallback wrappers - plus **interpolation** (`{var}` + dotted
+   paths, `data-nova-tmpl-*` / `data-nova-bind` runtime markers), the `if`
+   directive (both branches emitted, active branch inlined, `data-nova-branch`
+   templates) and the `for` directive (loop scopes with `index` /
+   `{each}_index`, numeric collections, virtualization with a 20-item slice,
+   the `tbody` variant inside tables). Documented limitation: collection
+   objects via `serde_json` lose insertion order, so object loops are
+   next; component expansion and responsive style keys are still refuses
+   (`dynamic:`). The gate is a **differential parity harness**
+   (`tests/kernel_render.test.ts`, 47 fixtures): every source runs through
+   BOTH ecosystems - the TS `Parser` + `WebCompiler.renderNode` (scope
+   threaded as the 6th arg) and the kernel's own parse + emitter - and the
+   two HTML strings must be byte-identical. The parity CLI's `render` mode
+   now takes the scope too (`nova-language-kernel.exe render`, stdin =
+   source + `\n\n\n` + a scope JSON object ->
    `{"ok":true,"html"}` / `{"ok":false,"kind":"dynamic:<why>"}`).
+
+   Slice 2 also fixed a **TS engine hang**: the kernel tokenizer splits
+   `===` into `==` + `=`, and a lone `=` in a condition sent the TS
+   `tokenizeCondition` into an infinite loop (OOM) - any `===`/`!==`
+   condition hanged the renderer. Both engines now emit the lone `=` as an
+   op token the parser ignores.
 
 The **flag ships** (the last dependency before the flattening):
 `packages/language/src/kernel.ts` routes `Tokenizer.tokenize` through this

@@ -1,4 +1,4 @@
-//! The render engine, slice 1 (the break-away, step 2): a `.nv` element tree
+//! The render engine, slices 1-2 (the break-away, step 2): a `.nv` element tree
 //! emits HTML5 with the exact conventions of the TypeScript renderer
 //! (`@nova/web-engine` `WebCompiler.renderNode`)
 //! for fully static subtrees — tags mapped through the element catalog,
@@ -361,6 +361,416 @@ fn attr_value_string(v: &AttrValue) -> String {
     }
 }
 
+// ── The scope + the expression evaluator (`resolveValue`, `evaluateCondition`,
+//    `interpolateWith` — ported 1:1; the scope carries JS-JSON values) ─────
+
+pub type Scope = Vec<(String, Value)>;
+
+// ── `evaluateCondition` (the tokenizer + the recursive descent, ported 1:1) ─
+
+#[derive(Debug, Clone, PartialEq)]
+enum CondToken {
+    Op(String),
+    Paren(char),
+    Operand(String),
+}
+
+fn tokenize_condition(expr: &str) -> Vec<CondToken> {
+    let chars: Vec<char> = expr.chars().collect();
+    let mut tokens = Vec::new();
+    let n = chars.len();
+    let two_char_ops = ["===", "!==", "==", "!=", ">=", "<=", "&&", "||"];
+    let mut i = 0usize;
+    while i < n {
+        let c = chars[i];
+        if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
+            i += 1;
+            continue;
+        }
+        if c == '(' || c == ')' {
+            tokens.push(CondToken::Paren(c));
+            i += 1;
+            continue;
+        }
+        let mut matched_op: Option<&str> = None;
+        for op in two_char_ops {
+            // expr.startsWith(op, i)
+            if i + op.chars().count() <= n
+                && chars[i..i + op.chars().count()].iter().collect::<String>() == *op
+            {
+                matched_op = Some(op);
+                break;
+            }
+        }
+        if let Some(op) = matched_op {
+            tokens.push(CondToken::Op(op.to_string()));
+            i += op.chars().count();
+            continue;
+        }
+        if c == '!' || c == '>' || c == '<' {
+            tokens.push(CondToken::Op(c.to_string()));
+            i += 1;
+            continue;
+        }
+        // A lone `=` (the kernel tokenizer splits `===` into `==` + `=`)
+        // becomes an op token the parser ignores: without this the bare
+        // operand scan below never advances and the renderer hangs.
+        if c == '=' {
+            tokens.push(CondToken::Op("=".to_string()));
+            i += 1;
+            continue;
+        }
+        if c == '"' || c == '\'' {
+            let quote = c;
+        // Bare operand (property path, number, true/false/null, identifier).
+        let start = i;
+            i += 1;
+            while i < n {
+                if chars[i] == '\\' {
+                    i += 2;
+                    continue;
+                }
+                if chars[i] == quote {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            tokens.push(CondToken::Operand(chars[start..i].iter().collect()));
+            continue;
+        }
+        let start = i;
+        while i < n
+            && !matches!(
+                chars[i],
+                '(' | ')' | '!' | '<' | '>' | '=' | '&' | '|' | ' ' | '\t' | '\n' | '\r'
+            )
+        {
+            i += 1;
+        }
+        tokens.push(CondToken::Operand(chars[start..i].iter().collect()));
+    }
+    tokens
+}
+
+struct CondParser<'a> {
+    tokens: &'a [CondToken],
+    pos: usize,
+}
+
+impl<'a> CondParser<'a> {
+    fn peek(&self) -> Option<&CondToken> {
+        self.tokens.get(self.pos)
+    }
+    fn next(&mut self) -> Option<&CondToken> {
+        self.pos += 1;
+        self.tokens.get(self.pos - 1)
+    }
+    fn parse_or(&mut self, scope: &Scope) -> bool {
+        let mut left = self.parse_and(scope);
+        while let Some(CondToken::Op(op)) = self.peek() {
+            if op != "||" {
+                break;
+            }
+            self.next();
+            let right = self.parse_and(scope);
+            left = left || right;
+        }
+        left
+    }
+    fn parse_and(&mut self, scope: &Scope) -> bool {
+        let mut left = self.parse_unary(scope);
+        while let Some(CondToken::Op(op)) = self.peek() {
+            if op != "&&" {
+                break;
+            }
+            self.next();
+            let right = self.parse_unary(scope);
+            left = left && right;
+        }
+        left
+    }
+    fn parse_unary(&mut self, scope: &Scope) -> bool {
+        if let Some(CondToken::Op(op)) = self.peek() {
+            if op == "!" {
+                self.next();
+                return !self.parse_unary(scope);
+            }
+        }
+        self.parse_primary(scope)
+    }
+    fn parse_primary(&mut self, scope: &Scope) -> bool {
+        let Some(t) = self.peek().cloned() else {
+            return false;
+        };
+        if let CondToken::Paren('(') = t {
+            self.next();
+            let value = self.parse_or(scope);
+            if let Some(CondToken::Paren(')')) = self.peek() {
+                self.next();
+            }
+            return value;
+        }
+        if let CondToken::Operand(value) = t {
+            self.next();
+            if let Some(CondToken::Op(op)) = self.peek() {
+                let compare = matches!(
+                    op.as_str(),
+                    "===" | "==" | "!==" | "!=" | ">=" | "<=" | ">" | "<"
+                );
+                if compare {
+                    let op = op.clone();
+                    self.next();
+                    let rhs_tok = self.next().cloned();
+                    let rhs = match rhs_tok {
+                        Some(CondToken::Operand(v)) => v,
+                        _ => String::new(),
+                    };
+                    let left_val = resolve_value(&value, scope);
+                    let right_val = resolve_value(&rhs, scope);
+                    let strict = op == "===" || op == "!==";
+                    return match op.as_str() {
+                        "==" | "===" | "!=" | "!==" => {
+                            let eq = match (left_val, right_val) {
+                                (Some(l), Some(r)) => {
+                                    if strict {
+                                        js_strict_eq(&l, &r)
+                                    } else {
+                                        js_loose_eq(&l, &r)
+                                    }
+                                }
+                                (None, None) => strict,
+                                (None, Some(Value::Null)) | (Some(Value::Null), None) => !strict,
+                                _ => false,
+                            };
+                            op.starts_with('!') != eq
+                        }
+                        ">" => js_to_num(left_val.as_ref().unwrap_or(&Value::Null)) > js_to_num(right_val.as_ref().unwrap_or(&Value::Null)),
+                        ">=" => js_to_num(left_val.as_ref().unwrap_or(&Value::Null)) >= js_to_num(right_val.as_ref().unwrap_or(&Value::Null)),
+                        "<" => js_to_num(left_val.as_ref().unwrap_or(&Value::Null)) < js_to_num(right_val.as_ref().unwrap_or(&Value::Null)),
+                        "<=" => js_to_num(left_val.as_ref().unwrap_or(&Value::Null)) <= js_to_num(right_val.as_ref().unwrap_or(&Value::Null)),
+                        _ => false,
+                    };
+                }
+            }
+            return resolve_value(&value, scope).map(|v| js_truthy(&v)).unwrap_or(false);
+        }
+        // Unexpected token: consume and treat as false to keep parsing.
+        self.next();
+        false
+    }
+}
+
+/// `evaluateCondition` — the documented grammar; empty -> false.
+pub fn evaluate_condition(expr: &str, scope: &Scope) -> bool {
+    let trimmed = expr.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let tokens = tokenize_condition(trimmed);
+    let mut parser = CondParser {
+        tokens: &tokens,
+        pos: 0,
+    };
+    parser.parse_or(scope)
+}
+
+fn scope_get<'a>(scope: &'a Scope, name: &str) -> Option<&'a Value> {
+    scope.iter().find(|(k, _)| k == name).map(|(_, v)| v)
+}
+
+/// JS `Number(str)` for the literals the lexer/corpus produces (no hex / no
+/// trailing-dot / no leading-plus-with-space weirdness accepted).
+fn js_number(s: &str) -> f64 {
+    let t = s.trim();
+    if t.is_empty() {
+        return 0.0; // Number("") -> 0
+    }
+    match t.parse::<f64>() {
+        Ok(n) if n.is_finite() || t.eq_ignore_ascii_case("infinity") => n,
+        _ => f64::NAN,
+    }
+}
+
+/// JS `Number(value)` over the scope value space.
+fn js_to_num(v: &Value) -> f64 {
+    match v {
+        Value::Null => 0.0,
+        Value::Bool(b) => {
+            if *b {
+                1.0
+            } else {
+                0.0
+            }
+        }
+        Value::Number(n) => n.as_f64().unwrap_or(f64::NAN),
+        Value::String(s) => js_number(s),
+        Value::Array(_) | Value::Object(_) => f64::NAN,
+    }
+}
+
+/// JS truthiness over the scope value space (objects are truthy).
+fn js_truthy(v: &Value) -> bool {
+    match v {
+        Value::Null => false,
+        Value::Bool(b) => *b,
+        Value::Number(n) => {
+            let f = n.as_f64().unwrap_or(f64::NAN);
+            f != 0.0 && !f.is_nan()
+        }
+        Value::String(s) => !s.is_empty(),
+        Value::Array(_) | Value::Object(_) => true,
+    }
+}
+
+/// The TS `String(value)` for interpolation output.
+pub fn js_string(v: &Value) -> String {
+    match v {
+        Value::Null => "null".to_string(),
+        Value::Bool(b) => b.to_string(),
+        Value::Number(n) => {
+            let f = n.as_f64().unwrap_or(f64::NAN);
+            if f.is_nan() {
+                "NaN".to_string()
+            } else if f.is_infinite() {
+                if f > 0.0 { "Infinity".to_string() } else { "-Infinity".to_string() }
+            } else {
+                num_str(f)
+            }
+        }
+        Value::String(s) => s.clone(),
+        Value::Array(arr) => arr
+            .iter()
+            .map(|x| match x {
+                Value::Null => "null".to_string(),
+                Value::String(s) => s.clone(),
+                Value::Object(_) => "[object Object]".to_string(),
+                other => js_string(other),
+            })
+            .collect::<Vec<_>>()
+            .join(","),
+        Value::Object(_) => "[object Object]".to_string(),
+    }
+}
+
+/// Loose JS equality (`==` / `===` share this for the corpus value space).
+fn js_loose_eq(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Null, Value::Null) => true,
+        (Value::Null, _) | (_, Value::Null) => false,
+        (Value::Bool(x), Value::Bool(y)) => x == y,
+        (Value::Number(x), Value::Number(y)) => x.as_f64() == y.as_f64(),
+        (Value::String(x), Value::String(y)) => x == y,
+        (Value::Bool(_), _) | (_, Value::Bool(_)) => js_to_num(a) == js_to_num(b),
+        (Value::Number(_), Value::String(_)) | (Value::String(_), Value::Number(_)) => js_to_num(a) == js_to_num(b),
+        (Value::Object(_), _) | (_, Value::Object(_)) => false, // reference equality: never equal except to themselves
+        (Value::Array(_), _) | (_, Value::Array(_)) => false,
+    }
+}
+
+/// JS `===` over the scope value space (types must agree; `None` = undefined).
+fn js_strict_eq(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Null, Value::Null) => true,
+        (Value::Bool(x), Value::Bool(y)) => x == y,
+        (Value::Number(x), Value::Number(y)) => x.as_f64() == y.as_f64(),
+        (Value::String(x), Value::String(y)) => x == y,
+        _ => false,
+    }
+}
+
+/// `resolveValue`: literals, dotted paths (with `length` on arrays/strings)
+/// and a plain scope lookup.
+pub fn resolve_value(token: &str, scope: &Scope) -> Option<Value> {
+    let trimmed = token.trim();
+    if trimmed == "true" {
+        return Some(Value::Bool(true));
+    }
+    if trimmed == "false" {
+        return Some(Value::Bool(false));
+    }
+    if trimmed == "null" {
+        return Some(Value::Null);
+    }
+    if trimmed == "undefined" {
+        return None;
+    }
+    if (trimmed.starts_with('"') && trimmed.ends_with('"') && trimmed.len() >= 2)
+        || (trimmed.starts_with('\'') && trimmed.ends_with('\'') && trimmed.len() >= 2)
+    {
+        return Some(Value::String(crate::parser::unescape_nova_string(&trimmed[1..trimmed.len() - 1])));
+    }
+    let num = js_number(trimmed);
+    if !trimmed.is_empty() && !num.is_nan() {
+        return Some(Value::from(num));
+    }
+
+    if trimmed.contains('.') {
+        let mut curr: Option<Value> = Some(Value::Object(
+            scope.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+        ));
+        for part in trimmed.split('.') {
+            match curr {
+                None => return None,
+                Some(Value::Object(map)) => {
+                    curr = map.get(part).cloned();
+                }
+                Some(Value::Array(arr)) => {
+                    if part == "length" {
+                        curr = Some(Value::from(arr.len() as f64));
+                    } else {
+                        curr = part
+                            .parse::<usize>()
+                            .ok()
+                            .and_then(|i| arr.get(i).cloned());
+                    }
+                }
+                Some(Value::String(_)) => return None, // TS: `typeof curr !== "object"` rejects strings entirely
+                Some(_) => return None,
+            }
+        }
+        return curr;
+    }
+
+    scope_get(scope, trimmed).cloned()
+}
+
+/// `interpolateWith` — replace every `{var}` whose lookup resolves.
+pub fn interpolate(text: &str, scope: &Scope) -> String {
+    let mut result = String::from(text);
+    for name in interpolation_names(text) {
+        if let Some(value) = resolve_value(&name, scope) {
+            let needle = format!("{{{}}}", name);
+            result = result.replace(&needle, &js_string(&value));
+        }
+    }
+    result
+}
+
+/// The `INTERPOLATION_RE` = /\{([a-zA-Z0-9_.]+)\}/g matches, in source order.
+pub fn interpolation_names(text: &str) -> Vec<String> {
+    let bytes = text.as_bytes();
+    let mut names = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'{' {
+            let mut j = i + 1;
+            while j < bytes.len()
+                && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'.' || bytes[j] == b'_')
+            {
+                j += 1;
+            }
+            if j < bytes.len() && bytes[j] == b'}' && j > i + 1 {
+                names.push(text[i + 1..j].to_string());
+                i = j + 1;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    names
+}
+
 // ── The emitter (slice 1: fully static subtrees) ─────────────────────────
 
 #[derive(Default)]
@@ -374,10 +784,14 @@ impl HtmlRenderer {
         Self::default()
     }
 
-    /// `WebCompiler.renderNode` for the static subset the slice supports.
-    pub fn render_node(&mut self, node: &ElementNode) -> Result<String, RenderError> {
-        if node.tag == "if" || node.tag == "for" {
-            return Err(RenderError::Dynamic(format!("<{}> directive", node.tag)));
+    /// `WebCompiler.renderNode` for the static + directive subset; `scope` is
+    /// the merged {stores, props, state} the TS renderer would hold.
+    pub fn render_node(&mut self, node: &ElementNode, scope: &Scope, table_row_loop: bool) -> Result<String, RenderError> {
+        if node.tag == "if" {
+            return self.render_if(node, scope);
+        }
+        if node.tag == "for" {
+            return self.render_for(node, scope, table_row_loop);
         }
         // Custom components (PascalCase) without a resolver: the wrapper div.
         if node
@@ -389,7 +803,7 @@ impl HtmlRenderer {
         {
             let mut inner = String::new();
             for child in &node.children {
-                inner.push_str(&self.render_node(child)?);
+                inner.push_str(&self.render_node(child, scope, table_row_loop)?);
             }
             return Ok(format!(
                 "<div data-nova-component=\"{}\">{}</div>",
@@ -426,6 +840,7 @@ impl HtmlRenderer {
         let is_script_tag = node.tag == "script";
 
         let mut attrs: Vec<String> = Vec::new();
+        let mut binding_parts: Vec<String> = Vec::new();
         let mut table_controller = false;
         if node.tag == "row" {
             attrs.push("data-nova-row".to_string());
@@ -551,19 +966,33 @@ impl HtmlRenderer {
                 }
                 continue;
             }
-            // Static slice: any interpolation makes the value dynamic.
-            if v_str.contains('{') {
-                return Err(RenderError::Dynamic(format!(
-                    "attribute `{}` interpolates",
-                    k
-                )));
-            }
             let html_name = nova_attribute_to_html_name(k);
             let safe_name = match sanitize_attribute_name(&html_name) {
                 Some(n) => n,
                 None => continue,
             };
-            let sanitized = sanitize_attribute_value(&html_name.to_lowercase(), &v_str);
+            // Interpolation: emit the runtime template attribute + the binding
+            // list, then render the initial resolved value (TS order kept).
+            let var_names = interpolation_names(&v_str);
+            if !var_names.is_empty() {
+                attrs.push(format!(
+                    "data-nova-tmpl-{}=\"{}\"",
+                    escape_html(&safe_name),
+                    escape_html(&v_str)
+                ));
+                for var_name in &var_names {
+                    binding_parts.push(format!("{}:{}", safe_name, var_name));
+                }
+            }
+            let mut raw_val = v_str.clone();
+            for var_name in &var_names {
+                if let Some(resolved) = resolve_value(var_name, scope) {
+                    let needle = format!("{{{}}}", var_name);
+                    raw_val = raw_val.replace(&needle, &js_string(&resolved));
+                }
+            }
+
+            let sanitized = sanitize_attribute_value(&html_name.to_lowercase(), &raw_val);
             if !sanitized.is_empty() {
                 attrs.push(format!("{}=\"{}\"", escape_html(&safe_name), sanitized));
             }
@@ -591,21 +1020,55 @@ impl HtmlRenderer {
         }
 
         let mut content = String::new();
+        let mut content_bound_vars: Vec<String> = Vec::new();
+        let mut content_vars: Vec<String> = Vec::new();
+        let mut raw_content_tmpl = String::new();
 
-        if table_controller {
-            attrs.push("data-nova-table".to_string());
-        }
         let raw_content = node
             .attributes
             .get("content")
             .or_else(|| node.attributes.get("label"));
         if let Some(v) = raw_content {
-            let resolved = attr_value_string(v);
-            if resolved.contains('{') {
-                return Err(RenderError::Dynamic("content interpolation".to_string()));
+            let raw_content_str = attr_value_string(v);
+            content_vars = interpolation_names(&raw_content_str);
+            raw_content_tmpl = raw_content_str.clone();
+            let mut resolved_content = raw_content_str.clone();
+            for var_name in &content_vars {
+                if !content_bound_vars.contains(var_name) {
+                    content_bound_vars.push(var_name.clone());
+                }
+                if let Some(resolved) = resolve_value(var_name, scope) {
+                    let needle = format!("{{{}}}", var_name);
+                    resolved_content = resolved_content.replace(&needle, &js_string(&resolved));
+                }
             }
-            let piece = if is_script_tag { resolved } else { escape_html(&resolved) };
+            let piece = if is_script_tag {
+                resolved_content
+            } else {
+                escape_html(&resolved_content)
+            };
             content.push_str(&piece);
+        }
+
+        if !content_bound_vars.is_empty() {
+            for v in &content_bound_vars {
+                binding_parts.push(format!("content:{}", v));
+            }
+            if !content_vars.is_empty() {
+                attrs.push(format!(
+                    "data-nova-tmpl=\"{}\"",
+                    escape_html(&raw_content_tmpl)
+                ));
+            }
+        }
+        if !binding_parts.is_empty() {
+            attrs.push(format!(
+                "data-nova-bind=\"{}\"",
+                escape_html(&binding_parts.join(","))
+            ));
+        }
+        if table_controller {
+            attrs.push("data-nova-table".to_string());
         }
 
         let attr_str = if attrs.is_empty() {
@@ -617,16 +1080,19 @@ impl HtmlRenderer {
             return Ok(format!("<{}{} />", element_html_tag, attr_str));
         }
 
-        let previous_depth = self.table_depth;
-        if node.tag == "table" {
-            self.table_depth = previous_depth + 1;
-        }
         let saved_table_depth = self.table_depth;
+        if node.tag == "table" {
+            self.table_depth = saved_table_depth + 1;
+        }
         for child in &node.children {
             if is_script_tag {
                 continue;
             }
-            content.push_str(&self.render_node(child)?);
+            content.push_str(&self.render_node(
+                child,
+                scope,
+                node.tag == "table" && child.tag == "for",
+            )?);
         }
         self.table_depth = saved_table_depth;
 
@@ -637,6 +1103,156 @@ impl HtmlRenderer {
             "<{}{}>{}</{}>",
             element_html_tag, attr_str, content, element_html_tag
         ))
+    }
+
+    /// The `if` directive: both branches are emitted; the active branch is
+    /// rendered inline inside `data-nova-if-content`, the rest becomes the
+    /// runtime's two `<template>` handles.
+    fn render_if(&mut self, node: &ElementNode, scope: &Scope) -> Result<String, RenderError> {
+        let cond_expr = node
+            .attributes
+            .get("condition")
+            .map(attr_value_string)
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        let cond_result = evaluate_condition(&cond_expr, scope);
+
+        let mut then_children: Vec<ElementNode> = Vec::new();
+        let mut else_children: Vec<ElementNode> = Vec::new();
+        for child in &node.children {
+            if child.tag == "else" {
+                else_children.extend(child.children.iter().cloned());
+            } else {
+                then_children.push(child.clone());
+            }
+        }
+
+        let mut render_branch = |children: &[ElementNode]| -> Result<String, RenderError> {
+            let mut out = String::new();
+            for child in children {
+                out.push_str(&self.render_node(child, scope, false)?);
+            }
+            Ok(out)
+        };
+        let then_inner = render_branch(&then_children)?;
+        let else_inner = render_branch(&else_children)?;
+        let active = if cond_result { &then_inner } else { &else_inner };
+        Ok(format!(
+            "<div data-nova-if=\"{}\" style=\"display: contents;\"><div data-nova-if-content>{}</div><template data-nova-branch=\"then\">{}</template><template data-nova-branch=\"else\">{}</template></div>",
+            escape_html(&cond_expr),
+            active,
+            then_inner,
+            else_inner
+        ))
+    }
+
+    /// The `for` directive: the active body + the runtime template; `virtual`
+    /// truncates the active body to the first 20 items.
+    fn render_for(
+        &mut self,
+        node: &ElementNode,
+        scope: &Scope,
+        table_row_loop: bool,
+    ) -> Result<String, RenderError> {
+        let each_var = node
+            .attributes
+            .get("each")
+            .map(attr_value_string)
+            .unwrap_or_else(|| "item".to_string())
+            .trim()
+            .to_string();
+        let each_var = if each_var.is_empty() { "item".to_string() } else { each_var };
+        let in_expr = node
+            .attributes
+            .get("in")
+            .map(attr_value_string)
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+
+        let virtual_height = node
+            .attributes
+            .get("virtual")
+            .map(|v| js_number(&attr_value_string(v)))
+            .unwrap_or(f64::NAN);
+        let is_virtual = virtual_height.is_finite() && virtual_height > 0.0;
+        let raw_overscan = node
+            .attributes
+            .get("overscan")
+            .map(|v| js_number(&attr_value_string(v)))
+            .unwrap_or(f64::NAN);
+        let virtual_overscan = if raw_overscan.is_finite() && raw_overscan >= 0.0 {
+            raw_overscan
+        } else {
+            3.0
+        };
+        let mut virtual_attrs = String::new();
+        if is_virtual {
+            virtual_attrs.push_str(&format!(
+                " data-nova-virtual=\"{}\" data-nova-virtual-overscan=\"{}\"",
+                num_str(virtual_height),
+                num_str(virtual_overscan)
+            ));
+        }
+
+        let collection: Vec<Value> = match resolve_value(&in_expr, scope) {
+            None => Vec::new(),
+            Some(Value::Number(n)) => {
+                let count = n.as_f64().unwrap_or(f64::NAN).floor().max(0.0) as usize;
+                (0..count).map(|i| Value::from((i + 1) as f64)).collect()
+            }
+            Some(Value::Array(arr)) => arr,
+            Some(Value::Object(map)) => map.values().cloned().collect(),
+            Some(_) => Vec::new(),
+        };
+
+        let mut render_body = |items: Option<&[Value]>| -> Result<String, RenderError> {
+            let count = items.map(|i| i.len()).unwrap_or(1);
+            let mut body = String::new();
+            for idx in 0..count {
+                let item = items.map(|i| i[idx].clone());
+                let mut loop_scope = scope.clone();
+                if let Some(it) = item {
+                    loop_scope.push((each_var.clone(), it));
+                }
+                // `index` stays undefined when the body is the bare template.
+                let index_key = "index";
+                if items.is_some() {
+                    loop_scope.push((index_key.to_string(), Value::from(idx as f64)));
+                    loop_scope.push((format!("{}_index", each_var), Value::from(idx as f64)));
+                }
+                for child in &node.children {
+                    body.push_str(&self.render_node(child, &loop_scope, false)?);
+                }
+            }
+            Ok(body)
+        };
+
+        let initial_items: Option<Vec<Value>> = if is_virtual {
+            Some(collection.iter().take(20).cloned().collect())
+        } else {
+            Some(collection)
+        };
+        let active_body = render_body(initial_items.as_deref())?;
+        let template_body = render_body(None)?;
+
+        if table_row_loop {
+            Ok(format!(
+                "<tbody data-nova-for=\"{}\" data-nova-each=\"{}\" data-nova-for-table-body{}>{active_body}<template data-nova-for-body>{template_body}</template></tbody>",
+                escape_html(&in_expr),
+                escape_html(&each_var),
+                virtual_attrs
+            ))
+        } else {
+            Ok(format!(
+                "<div data-nova-for=\"{}\" data-nova-each=\"{}\"{} style=\"display: {display};\"><div data-nova-for-content>{active_body}</div><template data-nova-for-body>{template_body}</template></div>",
+                escape_html(&in_expr),
+                escape_html(&each_var),
+                virtual_attrs,
+                display = if is_virtual { "block" } else { "contents" },
+            ))
+        }
     }
 }
 
@@ -942,13 +1558,22 @@ fn render_nova_component(node: &ElementNode, inner_html: &str) -> Option<String>
 /// not block the render (they never have — the TS side renders partial trees
 /// too); the dynamic slice gate is the only refusal.
 pub fn render_source_html(source: &str) -> Result<String, (String, String)> {
+    render_source_html_with(source, &Vec::new())
+}
+
+/// Like `render_source_html` but with the initial scope (props/state values,
+/// insertion-ordered; the TS `mergeScope(props, state, stores)` order).
+pub fn render_source_html_with(
+    source: &str,
+    scope: &Scope,
+) -> Result<String, (String, String)> {
     use crate::parse_source;
     let parsed = parse_source(source);
     let root = parsed
         .root
         .ok_or_else(|| ("dynamic".to_string(), "no renderable root".to_string()))?;
     let mut renderer = HtmlRenderer::new();
-    match renderer.render_node(&root) {
+    match renderer.render_node(&root, scope, false) {
         Ok(html) => Ok(html),
         Err(RenderError::Dynamic(why)) => Err(("dynamic".to_string(), why)),
     }

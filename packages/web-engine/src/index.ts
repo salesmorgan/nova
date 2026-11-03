@@ -3042,6 +3042,14 @@ function tokenizeCondition(expr: string): CondToken[] {
       i++;
       continue;
     }
+    // A lone `=` (the kernel tokenizer splits `===` into `==` + `=`) becomes
+    // an op token the parser ignores: without this the bare-operand scan
+    // below never advances and the renderer hangs.
+    if (c === "=") {
+      tokens.push({ kind: "op", value: "=" });
+      i++;
+      continue;
+    }
     if (c === '"' || c === "'") {
       const quote = c;
       const start = i;

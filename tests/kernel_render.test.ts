@@ -16,11 +16,13 @@ const EXE = path.join(
 );
 const kernelReady = fs.existsSync(EXE);
 
-/** The corpus the renderer slice supports: fully static subtrees (no
- * directives, no component expansion, no interpolation, no responsive keys).
+/** The corpus the renderer slice supports: static subtrees plus the slice-2
+ * directives (interpolation, if/for) with compile-time-resolvable scope
+ * values. Collections must be arrays: the kernel's `serde_json` object maps
+ * drop insertion order, so object loops are a documented slice limitation.
  * Every fixture must ALSO parse identically in the TS kernel - the render
  * parity across two independent ecosystems is exactly the shipped gate. */
-function corpus(): { name: string; source: string }[] {
+function corpus(): { name: string; source: string; scope?: Record<string, unknown> }[] {
   return [
     { name: "element mapping", source: 'component App { render { view { heading(level: "3", content: "Hi") text(content: "a<b & c") image(src: "/logo.png", alt: "logo") list { item(content: "one") item(content: "two") } link(href: "/docs", content: "Docs") button(label: "Save") } } }' },
     { name: "heading aliases", source: 'component App { render { view { h1(content: "Top") h4(content: "Side") } } }' },
@@ -42,17 +44,158 @@ function corpus(): { name: string; source: string }[] {
     { name: "arbitrary + aria attrs", source: 'component App { render { view { text(content: "x", aria_label: "hi", data_user_id: "u-1", title: "tt", width: "24", hidden: "true") section(tabindex: "0") {} } } }' },
     { name: "escape everything", source: 'component App { render { view { text(content: "\\"", quote: "\'") link(href: "a\\"b", content: "c<>d") } } }' },
     { name: "nested tables", source: 'component App { render { table { row { cell { table { header(content: "inner") } } } } header(content: "outer") } } }' },
+
+    // --- slice 2: interpolation ---
+    {
+      name: "interpolation resolves scope values",
+      source: 'component App { render { view { text(content: "Hello {name}!") input(value: "{name}", placeholder: "Hi {name}") } } }',
+      scope: { name: "Ada" },
+    },
+    {
+      name: "interpolation keeps unresolved refs",
+      source: 'component App { render { view { text(content: "Hello {unknown} and {name}") } } }',
+      scope: { name: "Ada" },
+    },
+    {
+      name: "interpolation stringifies js values",
+      source: 'component App { render { view { text(content: "n={count} f={flag} d={pi} nil={nothing}") } } }',
+      scope: { count: 1.5, flag: true, pi: 0.25, nothing: null },
+    },
+    {
+      name: "interpolation dotted paths",
+      source: 'component App { render { view { text(content: "{user.name} <{user.id}>") } } }',
+      scope: { user: { name: "Ada", id: 7 } },
+    },
+    {
+      name: "interpolation html-escaped in content",
+      source: 'component App { render { view { text(content: "tag: {html}") } } }',
+      scope: { html: "<b>&'\"" },
+    },
+
+    // --- slice 2: if ---
+    {
+      name: "if active then branch",
+      source: 'component App { render { if (count == 1) { text(content: "one") } else { text(content: "other") } } }',
+      scope: { count: 1 },
+    },
+    {
+      name: "if active else branch",
+      source: 'component App { render { if (count == 1) { text(content: "one") } else { text(content: "other") } } }',
+      scope: { count: 2 },
+    },
+    {
+      name: "if without else on false",
+      source: 'component App { render { if (hidden) { text(content: "gone") } } }',
+      scope: { hidden: false },
+    },
+    {
+      name: "if compound condition",
+      source: 'component App { render { if (!(hidden) && (count == 1 || count == 2)) { text(content: "yes") } else { text(content: "no") } } }',
+      scope: { hidden: false, count: 2 },
+    },
+    {
+      name: "if triple equality and not equality",
+      source: 'component App { render { if (name === "Ada" && nothing !== null) { text(content: "t") } else { text(content: "f") } } }',
+      scope: { name: "Ada", nothing: null },
+    },
+    {
+      name: "if numeric comparisons",
+      source: 'component App { render { if (n >= 2) { text(content: "big") } else { text(content: "small") } } }',
+      scope: { n: 3.5 },
+    },
+    {
+      name: "if missing operand is falsy",
+      source: 'component App { render { if (ghost || 0) { text(content: "t") } else { text(content: "f") } } }',
+      scope: {},
+    },
+    {
+      name: "if and unresolved comparison",
+      source: 'component App { render { if (ghost == null) { text(content: "t") } else { text(content: "f") } } }',
+      scope: {},
+    },
+    {
+      name: "if branch with interpolation inside",
+      source: 'component App { render { if (count == 1) { text(content: "n is {count}") } else { text(content: "n is not 1") } } }',
+      scope: { count: 1 },
+    },
+    {
+      name: "if with interpolation in condition",
+      source: 'component App { render { if (count == 2) { text(content: "two") } else { text(content: "no") } } }',
+      scope: { count: 2 },
+    },
+
+    // --- slice 2: for ---
+    {
+      name: "for array of strings",
+      source: 'component App { render { for (it in items) { text(content: "{it}") } } }',
+      scope: { items: ["a", "b", "c"] },
+    },
+    {
+      name: "for array of objects with paths",
+      source: 'component App { render { for (row in rows) { text(content: "{row.title} ({row.n})") } } }',
+      scope: { rows: [{ title: "A", n: 1 }, { title: "B", n: 2 }] },
+    },
+    {
+      name: "for numeric collection",
+      source: 'component App { render { for (n in 3) { text(content: "{n} at {index}") } } }',
+      scope: {},
+    },
+    {
+      name: "for empty collection keeps template",
+      source: 'component App { render { for (it in items) { text(content: "{it}") } } }',
+      scope: { items: [] },
+    },
+    {
+      name: "for with explicit index reference",
+      source: 'component App { render { for (it in items) { text(content: "{it}_{it_index}") } } }',
+      scope: { items: ["x", "y"] },
+    },
+    {
+      name: "for virtual truncates to 20",
+      source: 'component App { render { for (it in items, virtual: "40") { text(content: "{it}") } } }',
+      scope: { items: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25] },
+    },
+    {
+      name: "for virtual with custom overscan",
+      source: 'component App { render { for (it in items, virtual: "80", overscan: "5") { text(content: "{it}") } } }',
+      scope: { items: [1, 2] },
+    },
+    {
+      name: "for inside table emits tbody",
+      source: 'component App { render { table { for (it in items) { row { cell(content: "{it}") } } } } }',
+      scope: { items: ["a", "b"] },
+    },
+    {
+      name: "for with default each name",
+      source: 'component App { render { for (item in items) { text(content: "{item}") } } }',
+      scope: { items: ["p", "q"] },
+    },
+    {
+      name: "for body needs no attrs interpolation mask",
+      source: 'component App { render { for (it in items) { heading(level: "2", content: "{it.t}") } } }',
+      scope: { items: [{ t: "H1" }, { t: "H2" }] },
+    },
+    {
+      name: "nested if inside for body",
+      source: 'component App { render { for (it in items) { if (it >= 2) { text(content: "big {it}") } else { text(content: "small {it}") } } } }',
+      scope: { items: [1, 2] },
+    },
+    {
+      name: "missing collection renders empty active body",
+      source: 'component App { render { for (it in ghost) { text(content: "{it}") } } }',
+      scope: {},
+    },
   ];
 }
 
-describe.skipIf(!kernelReady)("the kernel renders the static slice exactly like the TS renderer", () => {
+describe.skipIf(!kernelReady)("the kernel renders the static + directive slice exactly like the TS renderer", () => {
   let compiler: WebCompiler;
 
   beforeAll(() => {
     compiler = new WebCompiler();
   });
 
-  it.each(corpus().map((f) => [f.name, f.source] as const))("renders %s identically", (name, source) => {
+  it.each(corpus().map((f) => [f.name, f.source, f.scope ?? {}] as const))("renders %s identically", (name, source, scope) => {
     const tokens = new Tokenizer(source).tokenize();
     const parsed = new Parser(tokens as never).parse() as unknown as {
       root: ElementNode | null;
@@ -66,13 +209,15 @@ describe.skipIf(!kernelReady)("the kernel renders the static slice exactly like 
           resolver?: never,
           depth?: number,
           token?: never,
-          bridge?: boolean
+          bridge?: boolean,
+          state?: unknown
         ) => string;
       }
-    ).renderNode(parsed.root!, undefined, 0, undefined, false);
+    ).renderNode(parsed.root!, undefined, 0, undefined, false, scope);
 
+    const stdin = `${source}\n\n\n${JSON.stringify(scope)}`;
     const out = JSON.parse(
-      execFileSync(EXE, ["render"], { input: source, encoding: "utf-8" })
+      execFileSync(EXE, ["render"], { input: stdin, encoding: "utf-8" })
     ) as { ok: boolean; kind?: string; html?: string };
     if (!out.ok) {
       throw new Error(`kernel refused the fixture (${out.kind}) - the corpus is ahead of the slice: ${name}`);
