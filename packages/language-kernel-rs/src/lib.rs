@@ -700,8 +700,7 @@ mod tests {
         );
         // A dangerous CSS value under a responsive key sanitizes like the base
         // path (`url(javascript:...)` -> `inherit`) and still marks responsive.
-        let mut bad = parser::ElementNode::default();
-        bad.tag = "view".to_string();
+        let mut bad = parser::ElementNode { tag: "view".to_string(), ..Default::default() };
         bad.styles.set("md_background".into(), AttrValue::Str("url(javascript:alert(1))".into()));
         let mut reg3 = ResponsiveRegistry::new();
         assert_eq!(reg3.collect(&bad).as_deref(), Some("node"));
