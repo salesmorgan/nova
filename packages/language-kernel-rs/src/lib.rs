@@ -676,6 +676,40 @@ mod tests {
             .count();
         assert_eq!(count, 1);
     }
+
+    #[test]
+    fn responsive_registry_collect_and_build() {
+        // Mirrors TS collectResponsiveStyles + buildResponsiveCss byte-for-byte:
+        // base decls route to the stylesheet, overrides group per breakpoint,
+        // base blocks first, then canonical breakpoint order.
+        let mut reg = ResponsiveRegistry::new();
+        let mut first = parser::ElementNode { id: "hero".to_string(), ..Default::default() };
+        first.tag = "view".to_string();
+        first.styles.set("color".into(), AttrValue::Str("red".into()));
+        first.styles.set("sm_padding".into(), AttrValue::Str("2rem".into()));
+        let mut second = parser::ElementNode { id: "stat".to_string(), ..Default::default() };
+        second.tag = "view".to_string();
+        second.styles.set("lg_font_size".into(), AttrValue::Str("24px".into()));
+        assert_eq!(reg.collect(&first).as_deref(), Some("hero"));
+        assert_eq!(reg.collect(&second).as_deref(), Some("stat"));
+        assert_eq!(
+            reg.build_css(),
+            "[data-nv-r=\"hero\"] { color: red }\n\
+             @media (min-width: 640px) {\n[data-nv-r=\"hero\"] { padding: 2rem }\n}\n\
+             @media (min-width: 1024px) {\n[data-nv-r=\"stat\"] { font-size: 24px }\n}"
+        );
+        // A dangerous CSS value under a responsive key sanitizes like the base
+        // path (`url(javascript:...)` -> `inherit`) and still marks responsive.
+        let mut bad = parser::ElementNode::default();
+        bad.tag = "view".to_string();
+        bad.styles.set("md_background".into(), AttrValue::Str("url(javascript:alert(1))".into()));
+        let mut reg3 = ResponsiveRegistry::new();
+        assert_eq!(reg3.collect(&bad).as_deref(), Some("node"));
+        assert_eq!(
+            reg3.build_css(),
+            "@media (min-width: 768px) {\n[data-nv-r=\"node\"] { background: inherit }\n}"
+        );
+    }
 }
 
 /// The .nv parser: the element tree, attributes, directives and the
@@ -696,6 +730,7 @@ pub use render::{
     escape_html, evaluate_condition, interpolate, resolve_value, attr_value_to_value, is_component_tag,
     ComponentInstantiation, ComponentResolution, ComponentResolver, HtmlRenderer, RenderError,
     Scope, render_source_html, render_source_html_with, render_source_html_runtime,
+    split_responsive_style_key, safe_responsive_selector, ResponsiveRegistry, RESPONSIVE_MEDIA,
 };
 
 /// The napi-rs bridge exports (only load-bearing for the `.node` addon).

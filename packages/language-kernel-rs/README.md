@@ -55,11 +55,16 @@ Not yet (the ordered remainder of the extraction):
     the `tbody` variant inside tables) - plus **component expansion**
     (`ComponentResolver`, prop defaults merged with object-spread semantics,
     `fillSlots` slot outlets, the 32-level expansion guard with the
-    `<!-- Max component expansion depth reached -->` comment). Documented
+    `<!-- Max component expansion depth reached -->` comment) - and
+    **responsive style keys** (`md_padding`-style overrides: dropped from the
+    inline `style` attribute on the renderNode-direct surface exactly like
+    the TS renderer outside `compile()`, plus the page-level
+    `ResponsiveRegistry` (`collect`/`build_css`) for the native-server
+    compile path, byte-mirroring `collectResponsiveStyles` +
+    `buildResponsiveCss`). Documented
     limitation: collection objects via `serde_json` lose insertion order,
-    so object loops are next; responsive style keys are still refused
-    (`dynamic:`). The gate is a **differential parity harness**
-    (`tests/kernel_render.test.ts`, 58 fixtures): every source runs through
+    so object loops are next. The gate is a **differential parity harness**
+    (`tests/kernel_render.test.ts`, 65 fixtures): every source runs through
     BOTH ecosystems - the TS `Parser` + `WebCompiler.renderNode` (scope
     threaded as the 6th arg, resolver from the same parsed registry) and
     the kernel's own parse + emitter - and the two HTML strings must be

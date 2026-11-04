@@ -282,6 +282,16 @@ function corpus(): {
         Card: 'component Card(title: "t", note: "n") { render { view(style_color: "teal") { text(content: "{title} / {note} / {who}") } } }',
       },
     },
+    // Slice 4: responsive style keys (renderNode-direct semantics — the
+    // override keys route to the page stylesheet, which the harness's
+    // renderNode call does not hold, so they are dropped from inline styles).
+    { name: "responsive key alone drops the style", source: 'component App { render { view(md_padding: "2rem") { } } }' },
+    { name: "responsive key with base style keeps base", source: 'component App { render { view(style_color: "red", sm_background: "blue") { } } }' },
+    { name: "uppercase breakpoint is responsive too", source: 'component App { render { view(SM_color: "hotpink") { } } }' },
+    { name: "2xl breakpoint is responsive", source: 'component App { render { view(2xl_font_size: "32px") { } } }' },
+    { name: "non-breakpoint underscore key stays base", source: 'component App { render { view(md2_color: "red") { } } }' },
+    { name: "leading underscore key stays base", source: 'component App { render { view(_color: "red") { } } }' },
+    { name: "responsive keys inside for loop scope", source: 'component App { render { for (item in things) { view(md_font_size: "18px") { } } } }', scope: { things: [1, 2] } },
   ];
 }
 

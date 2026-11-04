@@ -1,12 +1,13 @@
-//! The render engine, slices 1-2 (the break-away, step 2): a `.nv` element tree
+//! The render engine, slices 1-4 (the break-away, step 2): a `.nv` element tree
 //! emits HTML5 with the exact conventions of the TypeScript renderer
 //! (`@nova/web-engine` `WebCompiler.renderNode`)
 //! for fully static subtrees — tags mapped through the element catalog,
 //! sanitized attributes/URLs/CSS, the component kit (card/field/stat/badge/
 //! icon/dialog), the icon set, the motion attribute, and the table depth
-//! rules. Directives (`if`/`for`), custom components, interpolation and
-//! responsive breakpoints are gated (`RenderError::Dynamic`): they arrive in
-//! later slices; the reach parity test drives the corpus the slice supports.
+//! rules. Directives (`if`/`for`), custom components, interpolation
+//! (`{var}` markers), component expansion (props/slots/depth guard) and
+//! responsive style keys (`sm_padding` overrides) are all live; the reach
+//! parity test drives the corpus the slices support.
 
 use serde_json::Value;
 
@@ -232,6 +233,157 @@ pub fn split_responsive_style_key(key: &str) -> Option<(String, String)> {
         return None;
     }
     Some((bp, property.to_string()))
+}
+
+/// `safeResponsiveSelector`: non-[A-Za-z0-9_-] becomes `-`, empty falls to "node".
+pub fn safe_responsive_selector(id: &str) -> String {
+    let safe: String = id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    if safe.is_empty() {
+        "node".to_string()
+    } else {
+        safe
+    }
+}
+
+/// The page-level responsive registry — the native-server counterpart of the
+/// TS compile path (`beginRender` -> `collectResponsiveStyles` per node ->
+/// `buildResponsiveCss` into the stylesheet). `render_node` (the
+/// renderNode-direct parity surface) never holds one: like the TS renderer
+/// outside `compile()`, responsive keys are simply dropped from the inline
+/// `style` attribute. Insertion order is preserved (N-th node first in the
+/// stylesheet), and base declarations are routed into the registry too so
+/// cascade order applies cleanly.
+pub struct ResponsiveRegistry {
+    decls: Vec<(String, String, Vec<String>)>,
+    selectors: Vec<String>,
+}
+
+/// `RESPONSIVE_MEDIA` — breakpoint -> CSS media query, in canonical order.
+pub const RESPONSIVE_MEDIA: [(&str, &str); 6] = [
+    ("xs", "(max-width: 639px)"),
+    ("sm", "(min-width: 640px)"),
+    ("md", "(min-width: 768px)"),
+    ("lg", "(min-width: 1024px)"),
+    ("xl", "(min-width: 1280px)"),
+    ("2xl", "(min-width: 1536px)"),
+];
+
+impl Default for ResponsiveRegistry {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ResponsiveRegistry {
+    pub fn new() -> Self {
+        Self {
+            decls: Vec::new(),
+            selectors: Vec::new(),
+        }
+    }
+
+    /// `collectResponsiveStyles(node)`: returns the `data-nv-r` selector when
+    /// `node` carries at least one responsive override, else `None`. Invalid
+    /// properties/values are skipped identically to the TS compiler.
+    pub fn collect(&mut self, node: &ElementNode) -> Option<String> {
+        let mut base: Vec<String> = Vec::new();
+        let mut overrides: Vec<(String, Vec<String>)> = Vec::new();
+        let mut has_responsive = false;
+        for (k, v) in node.styles.iter() {
+            let resp = split_responsive_style_key(k);
+            let owned_prop = match &resp {
+                Some((_, property)) => property.clone(),
+                None => k.to_string(),
+            };
+            let safe_prop = sanitize_css_property_name(&owned_prop)?;
+            let safe_val = sanitize_css_value(&attr_value_string(v));
+            if safe_val.is_empty() {
+                continue;
+            }
+            match resp {
+                Some((bp, _)) => {
+                    has_responsive = true;
+                    match overrides.iter_mut().find(|(b, _)| *b == bp) {
+                        Some((_, arr)) => arr.push(format!("{}: {}", safe_prop, safe_val)),
+                        None => overrides.push((bp, vec![format!("{}: {}", safe_prop, safe_val)])),
+                    }
+                }
+                None => base.push(format!("{}: {}", safe_prop, safe_val)),
+            }
+        }
+        if !has_responsive {
+            return None;
+        }
+        let selector = safe_responsive_selector(&node.id);
+        if !self.selectors.contains(&selector) {
+            self.selectors.push(selector.clone());
+        }
+        if !base.is_empty() {
+            match self
+                .decls
+                .iter_mut()
+                .find(|(s, b, _)| *s == selector && b == "base")
+            {
+                Some((_, _, arr)) => {
+                    let base = base.clone();
+                    arr.extend(base);
+                }
+                None => self.decls.push((selector.clone(), "base".to_string(), base)),
+            }
+        }
+        for (bp, decls) in overrides {
+            match self
+                .decls
+                .iter_mut()
+                .find(|(s, b, _)| *s == selector && *b == bp)
+            {
+                Some((_, _, arr)) => arr.extend(decls),
+                None => self.decls.push((selector.clone(), bp, decls)),
+            }
+        }
+        Some(selector)
+    }
+
+    /// `buildResponsiveCss()`: base blocks first, then per-breakpoint
+    /// `@media` blocks in canonical breakpoint order (blocks keep the node
+    /// collection order inside each group). Empty when nothing collected.
+    pub fn build_css(&self) -> String {
+        if self.decls.is_empty() {
+            return String::new();
+        }
+        let mut base_blocks: Vec<String> = Vec::new();
+        let mut by_bp: Vec<(&str, Vec<String>)> = Vec::new();
+        for (selector, bp, list) in &self.decls {
+            let block = format!("[data-nv-r=\"{}\"] {{ {} }}", selector, list.join("; "));
+            if bp == "base" {
+                base_blocks.push(block);
+                continue;
+            }
+            match by_bp.iter_mut().find(|(b, _)| b == bp) {
+                Some((_, arr)) => arr.push(block),
+                None => by_bp.push((bp.as_str(), vec![block])),
+            }
+        }
+        let mut parts: Vec<String> = Vec::new();
+        if !base_blocks.is_empty() {
+            parts.push(base_blocks.join("\n"));
+        }
+        for (bp, mq) in RESPONSIVE_MEDIA.iter() {
+            if let Some((_, blocks)) = by_bp.iter().find(|(b, _)| *b == *bp) {
+                parts.push(format!("@media {} {{\n{}\n}}", mq, blocks.join("\n")));
+            }
+        }
+        parts.join("\n")
+    }
 }
 
 // ── Motion (1:1 with @nova/motion) ───────────────────────────────────────
@@ -1151,14 +1303,16 @@ impl HtmlRenderer {
             }
         }
 
-        // Styles: the responsive-override path is slice 2; the base path is live.
-        if node.styles.iter().any(|(k, _)| split_responsive_style_key(k).is_some()) {
-            return Err(RenderError::Dynamic("responsive style overrides".to_string()));
-        }
+        // Styles: responsive-override keys go to the page stylesheet (slice 4
+        // registry) — the renderNode-direct path here has no active page
+        // registry, so like the TS renderer they are simply dropped now.
         let valid_styles: Vec<String> = node
             .styles
             .iter()
             .filter_map(|(k, v)| {
+                if split_responsive_style_key(k).is_some() {
+                    return None;
+                }
                 let prop = sanitize_css_property_name(k)?;
                 let val = sanitize_css_value(&attr_value_string(v));
                 if val.is_empty() {
