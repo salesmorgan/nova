@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeAll } from "vitest";
+﻿import { describe, it, expect, beforeAll } from "vitest";
 import { execFileSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
@@ -22,7 +22,12 @@ const kernelReady = fs.existsSync(EXE);
  * drop insertion order, so object loops are a documented slice limitation.
  * Every fixture must ALSO parse identically in the TS kernel - the render
  * parity across two independent ecosystems is exactly the shipped gate. */
-function corpus(): { name: string; source: string; scope?: Record<string, unknown> }[] {
+function corpus(): {
+  name: string;
+  source: string;
+  scope?: Record<string, unknown>;
+  components?: Record<string, string>;
+}[] {
   return [
     { name: "element mapping", source: 'component App { render { view { heading(level: "3", content: "Hi") text(content: "a<b & c") image(src: "/logo.png", alt: "logo") list { item(content: "one") item(content: "two") } link(href: "/docs", content: "Docs") button(label: "Save") } } }' },
     { name: "heading aliases", source: 'component App { render { view { h1(content: "Top") h4(content: "Side") } } }' },
@@ -185,7 +190,122 @@ function corpus(): { name: string; source: string; scope?: Record<string, unknow
       source: 'component App { render { for (it in ghost) { text(content: "{it}") } } }',
       scope: {},
     },
+
+    // --- slice 3: component expansion (the registry is parsed .nv sources on
+    // both sides; the resolver honors prop defaults + the default slot) ---
+    {
+      name: "registered component expands",
+      source: 'component App { render { view { Card(title: "T") } } }',
+      scope: {},
+      components: {
+        Card: 'component Card(title: "t") { render { view { heading(level: "3", content: "{title}") } } }',
+      },
+    },
+    {
+      name: "instance attribute overrides the prop default",
+      source: 'component App { render { view { Card(title: "mine") } } }',
+      scope: {},
+      components: {
+        Card: 'component Card(title: "default") { render { view { text(content: "{title}") } } }',
+      },
+    },
+    {
+      name: "prop default applies without an attribute (and is interpolated as a binding)",
+      source: 'component App { render { view { Card {} } } }',
+      scope: {},
+      components: {
+        Card: 'component Card(label: "lbl") { render { view { text(content: "{label}") } } }',
+      },
+    },
+    {
+      name: "default slot receives the instantiation children",
+      source: 'component App { render { view { Card(title: "Keep") { text(content: "from parent") } } } }',
+      scope: {},
+      components: {
+        Card: 'component Card(title: "t") { render { view { text(content: "{title}") template(data_nova_slot: "default") { text(content: "replaced") } } } }',
+      },
+    },
+    {
+      name: "empty slot outlet renders no children",
+      source: 'component App { render { view { Card {} } } }',
+      scope: {},
+      components: {
+        Card: 'component Card() { render { view { template(data_nova_slot: "default") { text(content: "gone") } } } }',
+      },
+    },
+    {
+      name: "unregistered component keeps the wrapper div",
+      source: 'component App { render { view { Custom(content: "static") { text(content: "kid") } } } }',
+      scope: {},
+      components: {
+        Other: 'component Other() { render { view { text(content: "n/a") } } }',
+      },
+    },
+    {
+      name: "nested component expansion",
+      source: 'component App { render { view { Card(title: "A") } } }',
+      scope: {},
+      components: {
+        Card: 'component Card(title: "t") { render { view { Badge(text: "{title}") } } }',
+        Badge: 'component Badge(text: "b") { render { view { text(content: "badge:{text}") } } }',
+      },
+    },
+    {
+      name: "component inside a loop gets the loop scope",
+      source: 'component App { render { for (row in rows) { Card(title: "{row.name}") } } }',
+      scope: { rows: [{ name: "alpha" }, { name: "beta" }] },
+      components: {
+        Card: 'component Card(title: "t") { render { view { text(content: "card:{title}") } } }',
+      },
+    },
+    {
+      name: "component inside if (both branches render it)",
+      source: 'component App { render { if (on) { Card(title: "on") } else { Card(title: "off") } } }',
+      scope: { on: false },
+      components: {
+        Card: 'component Card(title: "t") { render { view { text(content: "state:{title}") } } }',
+      },
+    },
+    {
+      name: "component expansion depth is guarded",
+      source: 'component App { render { view { Loop {} } } }',
+      scope: {},
+      components: {
+        Loop: 'component Loop() { render { view { Loop {} } } }',
+      },
+    },
+    {
+      name: "component with attrs and content in the body",
+      source: 'component App { render { view { Card(title: "Mix", note: "N") } } }',
+      scope: { who: "site" },
+      components: {
+        Card: 'component Card(title: "t", note: "n") { render { view(style_color: "teal") { text(content: "{title} / {note} / {who}") } } }',
+      },
+    },
   ];
+}
+
+/** Prop-default resolver over a parsed `.nv` registry â€” the same shape the
+ * SDK registry supplies (defaults skipped when the instantiation provides
+ * the prop; children form the `default` slot). */
+function pasResolver(
+  registry: Record<string, string>
+): (tag: string, inst?: { attributes?: Record<string, unknown>; children?: ElementNode[] }) => unknown {
+  const parsed = new Map<string, { props: Array<{ name: string; defaultValue?: unknown }>; root: ElementNode }>();
+  for (const [tag, source] of Object.entries(registry)) {
+    parsed.set(tag, new Parser(new Tokenizer(source).tokenize() as never).parse() as never);
+  }
+  return (tag, inst) => {
+    const def = parsed.get(tag);
+    if (!def?.root) return undefined;
+    const props: Record<string, unknown> = {};
+    for (const prop of def.props ?? []) {
+      if (prop.defaultValue === undefined) continue;
+      if (inst?.attributes && prop.name in inst.attributes) continue;
+      props[prop.name] = prop.defaultValue;
+    }
+    return { root: def.root, props, slots: { default: inst?.children ?? [] } };
+  };
 }
 
 describe.skipIf(!kernelReady)("the kernel renders the static + directive slice exactly like the TS renderer", () => {
@@ -195,27 +315,33 @@ describe.skipIf(!kernelReady)("the kernel renders the static + directive slice e
     compiler = new WebCompiler();
   });
 
-  it.each(corpus().map((f) => [f.name, f.source, f.scope ?? {}] as const))("renders %s identically", (name, source, scope) => {
+  it.each(
+    corpus().map((f) => [f.name, f.source, f.scope ?? {}, f.components ?? null] as const)
+  )("renders %s identically", (name, source, scope, components) => {
     const tokens = new Tokenizer(source).tokenize();
     const parsed = new Parser(tokens as never).parse() as unknown as {
       root: ElementNode | null;
       diagnostics: unknown[];
     };
     expect(parsed.root, `${name}: the TS parser must produce a root for the corpus`).toBeTruthy();
+    const resolver = components
+      ? (pasResolver(components) as unknown as never)
+      : undefined;
     const tsHtml = (
       compiler as unknown as {
         renderNode: (
           node: ElementNode,
-          resolver?: never,
+          resolver?: unknown,
           depth?: number,
           token?: never,
           bridge?: boolean,
           state?: unknown
         ) => string;
       }
-    ).renderNode(parsed.root!, undefined, 0, undefined, false, scope);
+    ).renderNode(parsed.root!, resolver, 0, undefined, false, scope);
 
-    const stdin = `${source}\n\n\n${JSON.stringify(scope)}`;
+    const doc = components ? { scope, components } : scope;
+    const stdin = `${source}\n\n\n${JSON.stringify(doc)}`;
     const out = JSON.parse(
       execFileSync(EXE, ["render"], { input: stdin, encoding: "utf-8" })
     ) as { ok: boolean; kind?: string; html?: string };

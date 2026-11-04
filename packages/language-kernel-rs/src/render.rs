@@ -366,6 +366,122 @@ fn attr_value_string(v: &AttrValue) -> String {
 
 pub type Scope = Vec<(String, Value)>;
 
+// ── Component expansion (slice 3) — the resolver API mirrors the TS
+//    `ComponentResolver` + `ComponentResolution` shapes. ──────────────────
+
+#[derive(Clone, Copy)]
+pub struct ComponentInstantiation<'a> {
+    pub attributes: &'a crate::parser::OrderedMap,
+    pub children: &'a [ElementNode],
+}
+
+/// What a resolver returns: the component tree, optional default props and
+/// optional named slots. `None`-equivalent means "no such component".
+pub struct ComponentResolution {
+    pub root: ElementNode,
+    pub props: Option<Scope>,
+    pub slots: Option<Vec<(String, Vec<ElementNode>)>>,
+}
+
+pub type ComponentResolver = Box<dyn Fn(&str, &ComponentInstantiation) -> Option<ComponentResolution>>;
+
+/// The TS `/^[A-Z][a-zA-Z0-9_]*$/` custom-component tag test.
+pub fn is_component_tag(tag: &str) -> bool {
+    let mut chars = tag.chars();
+    match chars.next() {
+        Some(c) if c.is_ascii_uppercase() => {}
+        _ => return false,
+    }
+    chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// Insert into a `Record`-shaped scope: object-spread semantics — the value
+/// wins, the first-insertion position stays.
+fn scope_insert_or_replace(target: &mut Vec<(String, Value)>, key: &str, value: Value) {
+    if let Some(slot) = target.iter_mut().find(|(k, _)| k == key) {
+        slot.1 = value;
+    } else {
+        target.push((key.to_string(), value));
+    }
+}
+
+/// `{...stores, ...props, ...state}`: the state blob wins on collision but a
+/// colliding key keeps its first-insertion position.
+fn merged_scope(state: &Scope, props: &Scope) -> Scope {
+    let mut out = props.clone();
+    for (k, v) in state.iter() {
+        scope_insert_or_replace(&mut out, k, v.clone());
+    }
+    out
+}
+
+/// `{...componentProps, ...instanceProps, ...node.attributes}` — the same
+/// object-spread semantics over the three layers.
+fn merged_props(
+    component_props: &Scope,
+    instance_props: Option<&Scope>,
+    instantiation_attrs: &crate::parser::OrderedMap,
+) -> Scope {
+    let mut out = component_props.clone();
+    if let Some(ip) = instance_props {
+        for (k, v) in ip.iter() {
+            scope_insert_or_replace(&mut out, k, v.clone());
+        }
+    }
+    for (k, v) in instantiation_attrs.iter() {
+        scope_insert_or_replace(&mut out, k, attr_value_to_value(v));
+    }
+    out
+}
+
+/// An `.nv` attribute value as the JS scope value it would become.
+pub fn attr_value_to_value(v: &AttrValue) -> Value {
+    match v {
+        AttrValue::Str(s) => Value::String(s.clone()),
+        AttrValue::Bool(b) => Value::Bool(*b),
+        AttrValue::Num(n) => serde_json::Number::from_f64(*n)
+            .map(Value::Number)
+            .unwrap_or(Value::Null),
+    }
+}
+
+/// Replace every `data-nova-slot` outlet in a resolved tree with the
+/// instantiation's slot content (`fillSlots`).
+fn fill_slots(
+    node: &ElementNode,
+    slots: &[(String, Vec<ElementNode>)],
+) -> ElementNode {
+    let marker = node
+        .attributes
+        .get("data-nova-slot")
+        .or_else(|| node.attributes.get("data_nova_slot"));
+    if let Some(AttrValue::Str(name)) = marker {
+        let outlet = slots.iter().find(|(k, _)| k == name);
+        let mut rest = node.attributes.clone();
+        rest.remove("data-nova-slot");
+        rest.remove("data_nova_slot");
+        return ElementNode {
+            id: node.id.clone(),
+            tag: node.tag.clone(),
+            attributes: rest,
+            styles: node.styles.clone(),
+            children: outlet.map(|(_, content)| content.clone()).unwrap_or_default(),
+        };
+    }
+    ElementNode {
+        id: node.id.clone(),
+        tag: node.tag.clone(),
+        attributes: node.attributes.clone(),
+        styles: node.styles.clone(),
+        children: node
+            .children
+            .iter()
+            .map(|child| fill_slots(child, slots))
+            .collect(),
+    }
+}
+
+
 // ── `evaluateCondition` (the tokenizer + the recursive descent, ported 1:1) ─
 
 #[derive(Debug, Clone, PartialEq)]
@@ -771,11 +887,13 @@ pub fn interpolation_names(text: &str) -> Vec<String> {
     names
 }
 
-// ── The emitter (slice 1: fully static subtrees) ─────────────────────────
+// ── The emitter (slices 1-3: static subtrees + directives + components) ──
 
 #[derive(Default)]
 pub struct HtmlRenderer {
     table_depth: u32,
+    /// The custom-component resolver (`WebCompiler`'s `componentResolver`).
+    resolver: Option<ComponentResolver>,
 }
 
 
@@ -784,26 +902,58 @@ impl HtmlRenderer {
         Self::default()
     }
 
-    /// `WebCompiler.renderNode` for the static + directive subset; `scope` is
-    /// the merged {stores, props, state} the TS renderer would hold.
-    pub fn render_node(&mut self, node: &ElementNode, scope: &Scope, table_row_loop: bool) -> Result<String, RenderError> {
+    /// `WebCompiler.renderNode` for the static + directive + component subset.
+    /// `state` is the page scope the TS renderer receives as `componentState`
+    /// (the harness merges stores+props+state); `props` is the expansion's
+    /// prop overlay (`componentProps`), resolved per-node as
+    /// `{...stores, ...props, ...state}` with object-spread collision rules.
+    pub fn render_node(
+        &mut self,
+        node: &ElementNode,
+        state: &Scope,
+        props: &Scope,
+        table_row_loop: bool,
+        expansion_depth: usize,
+    ) -> Result<String, RenderError> {
         if node.tag == "if" {
-            return self.render_if(node, scope);
+            return self.render_if(node, state, props, expansion_depth);
         }
         if node.tag == "for" {
-            return self.render_for(node, scope, table_row_loop);
+            return self.render_for(node, state, props, table_row_loop, expansion_depth);
         }
-        // Custom components (PascalCase) without a resolver: the wrapper div.
-        if node
-            .tag
-            .chars()
-            .next()
-            .map(|c| c.is_ascii_uppercase())
-            .unwrap_or(false)
-        {
+        // Custom components (PascalCase): expand via the resolver when it has
+        // the tag (prop defaults + slots honored), otherwise the wrapper div.
+        if is_component_tag(&node.tag) {
+            if expansion_depth >= 32 {
+                return Ok(format!(
+                    "<!-- Max component expansion depth reached for <{}> -->",
+                    escape_html(&node.tag)
+                ));
+            }
+            if let Some(resolution) = self
+                .resolver
+                .as_ref()
+                .and_then(|resolver| {
+                    resolver(
+                        &node.tag,
+                        &ComponentInstantiation {
+                            attributes: &node.attributes,
+                            children: &node.children,
+                        },
+                    )
+                })
+            {
+                let slots = match resolution.slots {
+                    Some(named) => named,
+                    None => vec![("default".to_string(), node.children.clone())],
+                };
+                let root = fill_slots(&resolution.root, &slots);
+                let new_props = merged_props(props, resolution.props.as_ref(), &node.attributes);
+                return self.render_node(&root, state, &new_props, false, expansion_depth + 1);
+            }
             let mut inner = String::new();
             for child in &node.children {
-                inner.push_str(&self.render_node(child, scope, table_row_loop)?);
+                inner.push_str(&self.render_node(child, state, props, false, expansion_depth)?);
             }
             return Ok(format!(
                 "<div data-nova-component=\"{}\">{}</div>",
@@ -814,6 +964,9 @@ impl HtmlRenderer {
         if node.tag == "model" || node.tag == "scene3d" {
             return Err(RenderError::Dynamic(format!("<{}> scene", node.tag)));
         }
+        // `{...stores, ...props, ...state}` — the per-node memoized merge the
+        // TS renderer computes for the attribute/content interpolation.
+        let scope = merged_scope(state, props);
 
         let heading_level = if node.tag == "heading" {
             node.attributes
@@ -986,7 +1139,7 @@ impl HtmlRenderer {
             }
             let mut raw_val = v_str.clone();
             for var_name in &var_names {
-                if let Some(resolved) = resolve_value(var_name, scope) {
+                if let Some(resolved) = resolve_value(var_name, &scope) {
                     let needle = format!("{{{}}}", var_name);
                     raw_val = raw_val.replace(&needle, &js_string(&resolved));
                 }
@@ -1037,7 +1190,7 @@ impl HtmlRenderer {
                 if !content_bound_vars.contains(var_name) {
                     content_bound_vars.push(var_name.clone());
                 }
-                if let Some(resolved) = resolve_value(var_name, scope) {
+                if let Some(resolved) = resolve_value(var_name, &scope) {
                     let needle = format!("{{{}}}", var_name);
                     resolved_content = resolved_content.replace(&needle, &js_string(&resolved));
                 }
@@ -1090,8 +1243,10 @@ impl HtmlRenderer {
             }
             content.push_str(&self.render_node(
                 child,
-                scope,
+                state,
+                props,
                 node.tag == "table" && child.tag == "for",
+                expansion_depth,
             )?);
         }
         self.table_depth = saved_table_depth;
@@ -1108,7 +1263,14 @@ impl HtmlRenderer {
     /// The `if` directive: both branches are emitted; the active branch is
     /// rendered inline inside `data-nova-if-content`, the rest becomes the
     /// runtime's two `<template>` handles.
-    fn render_if(&mut self, node: &ElementNode, scope: &Scope) -> Result<String, RenderError> {
+    fn render_if(
+        &mut self,
+        node: &ElementNode,
+        state: &Scope,
+        props: &Scope,
+        expansion_depth: usize,
+    ) -> Result<String, RenderError> {
+        let scope = merged_scope(state, props);
         let cond_expr = node
             .attributes
             .get("condition")
@@ -1116,7 +1278,7 @@ impl HtmlRenderer {
             .unwrap_or_default()
             .trim()
             .to_string();
-        let cond_result = evaluate_condition(&cond_expr, scope);
+        let cond_result = evaluate_condition(&cond_expr, &scope);
 
         let mut then_children: Vec<ElementNode> = Vec::new();
         let mut else_children: Vec<ElementNode> = Vec::new();
@@ -1131,7 +1293,7 @@ impl HtmlRenderer {
         let mut render_branch = |children: &[ElementNode]| -> Result<String, RenderError> {
             let mut out = String::new();
             for child in children {
-                out.push_str(&self.render_node(child, scope, false)?);
+                out.push_str(&self.render_node(child, state, props, false, expansion_depth)?);
             }
             Ok(out)
         };
@@ -1152,8 +1314,10 @@ impl HtmlRenderer {
     fn render_for(
         &mut self,
         node: &ElementNode,
-        scope: &Scope,
+        state: &Scope,
+        props: &Scope,
         table_row_loop: bool,
+        expansion_depth: usize,
     ) -> Result<String, RenderError> {
         let each_var = node
             .attributes
@@ -1196,7 +1360,8 @@ impl HtmlRenderer {
             ));
         }
 
-        let collection: Vec<Value> = match resolve_value(&in_expr, scope) {
+        let scope = merged_scope(state, props);
+        let collection: Vec<Value> = match resolve_value(&in_expr, &scope) {
             None => Vec::new(),
             Some(Value::Number(n)) => {
                 let count = n.as_f64().unwrap_or(f64::NAN).floor().max(0.0) as usize;
@@ -1214,16 +1379,19 @@ impl HtmlRenderer {
                 let item = items.map(|i| i[idx].clone());
                 let mut loop_scope = scope.clone();
                 if let Some(it) = item {
-                    loop_scope.push((each_var.clone(), it));
+                    scope_insert_or_replace(&mut loop_scope, &each_var, it);
                 }
                 // `index` stays undefined when the body is the bare template.
-                let index_key = "index";
                 if items.is_some() {
-                    loop_scope.push((index_key.to_string(), Value::from(idx as f64)));
-                    loop_scope.push((format!("{}_index", each_var), Value::from(idx as f64)));
+                    scope_insert_or_replace(&mut loop_scope, "index", Value::from(idx as f64));
+                    scope_insert_or_replace(
+                        &mut loop_scope,
+                        &format!("{}_index", each_var),
+                        Value::from(idx as f64),
+                    );
                 }
                 for child in &node.children {
-                    body.push_str(&self.render_node(child, &loop_scope, false)?);
+                    body.push_str(&self.render_node(child, &loop_scope, props, false, expansion_depth)?);
                 }
             }
             Ok(body)
@@ -1567,13 +1735,23 @@ pub fn render_source_html_with(
     source: &str,
     scope: &Scope,
 ) -> Result<String, (String, String)> {
+    render_source_html_runtime(source, scope, None)
+}
+
+/// The full entry point: a scope plus an optional component resolver.
+pub fn render_source_html_runtime(
+    source: &str,
+    scope: &Scope,
+    resolver: Option<ComponentResolver>,
+) -> Result<String, (String, String)> {
     use crate::parse_source;
     let parsed = parse_source(source);
     let root = parsed
         .root
         .ok_or_else(|| ("dynamic".to_string(), "no renderable root".to_string()))?;
     let mut renderer = HtmlRenderer::new();
-    match renderer.render_node(&root, scope, false) {
+    renderer.resolver = resolver;
+    match renderer.render_node(&root, scope, &Vec::new(), false, 0) {
         Ok(html) => Ok(html),
         Err(RenderError::Dynamic(why)) => Err(("dynamic".to_string(), why)),
     }

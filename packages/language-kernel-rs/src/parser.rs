@@ -266,6 +266,9 @@ impl OrderedMap {
             self.entries.push((key, value));
         }
     }
+    pub fn remove(&mut self, key: &str) {
+        self.entries.retain(|(k, _)| k != key);
+    }
     /// Insertion order iteration (the renderer walks attributes in the order
     /// their declarations appeared).
     pub fn iter(&self) -> impl Iterator<Item = (&String, &AttrValue)> {

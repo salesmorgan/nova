@@ -693,8 +693,9 @@ pub fn parse_source(source: &str) -> ParseResult {
 /// emitter, ported from `@nova/web-engine` (the break-away, step 2).
 pub mod render;
 pub use render::{
-    escape_html, evaluate_condition, interpolate, resolve_value, HtmlRenderer, RenderError,
-    render_source_html, render_source_html_with, Scope,
+    escape_html, evaluate_condition, interpolate, resolve_value, attr_value_to_value, is_component_tag,
+    ComponentInstantiation, ComponentResolution, ComponentResolver, HtmlRenderer, RenderError,
+    Scope, render_source_html, render_source_html_with, render_source_html_runtime,
 };
 
 /// The napi-rs bridge exports (only load-bearing for the `.node` addon).
