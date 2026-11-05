@@ -1,7 +1,7 @@
-//! The render engine, slices 1-4 (the break-away, step 2): a `.nv` element tree
+﻿//! The render engine, slices 1-4 (the break-away, step 2): a `.nv` element tree
 //! emits HTML5 with the exact conventions of the TypeScript renderer
 //! (`@nova/web-engine` `WebCompiler.renderNode`)
-//! for fully static subtrees — tags mapped through the element catalog,
+//! for fully static subtrees â€” tags mapped through the element catalog,
 //! sanitized attributes/URLs/CSS, the component kit (card/field/stat/badge/
 //! icon/dialog), the icon set, the motion attribute, and the table depth
 //! rules. Directives (`if`/`for`), custom components, interpolation
@@ -27,7 +27,7 @@ impl std::fmt::Display for RenderError {
     }
 }
 
-// ── The element catalog is the kernel's ported one (single source) ────────
+// â”€â”€ The element catalog is the kernel's ported one (single source) â”€â”€â”€â”€â”€â”€â”€â”€
 
 fn element_spec(tag: &str) -> Option<(&'static str, bool)> {
     NOVA_ELEMENT_CATALOG
@@ -36,7 +36,7 @@ fn element_spec(tag: &str) -> Option<(&'static str, bool)> {
         .map(|(_, html, void)| (*html, *void))
 }
 
-// ── Sanitizers (1:1 with the TypeScript renderer) ─────────────────────────
+// â”€â”€ Sanitizers (1:1 with the TypeScript renderer) â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
 pub fn escape_html(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
@@ -182,7 +182,7 @@ pub fn sanitize_attribute_name(name: &str) -> Option<String> {
     Some(trimmed.to_string())
 }
 
-/// `sanitizeAttributeValue` — the lower-cased URL attribute block.
+/// `sanitizeAttributeValue` â€” the lower-cased URL attribute block.
 const URL_ATTRIBUTES: &[&str] = &[
     "href", "src", "action", "formaction", "poster", "data", "background", "cite", "xlink:href", "codebase",
 ];
@@ -209,7 +209,7 @@ pub fn sanitize_attribute_value(name_lower: &str, val: &str) -> String {
     escape_html(val)
 }
 
-/// `novaAttributeToHtmlName`: aria_/data_ prefixes underscore→hyphen.
+/// `novaAttributeToHtmlName`: aria_/data_ prefixes underscoreâ†’hyphen.
 pub fn nova_attribute_to_html_name(name: &str) -> String {
     if let Some(rest) = name.strip_prefix("aria_") {
         return format!("aria-{}", rest.replace('_', "-"));
@@ -220,7 +220,7 @@ pub fn nova_attribute_to_html_name(name: &str) -> String {
     name.to_string()
 }
 
-/// `splitResponsiveStyleKey` — `sm_padding` → Some(("sm", "padding")).
+/// `splitResponsiveStyleKey` â€” `sm_padding` â†’ Some(("sm", "padding")).
 pub fn split_responsive_style_key(key: &str) -> Option<(String, String)> {
     const BREAKPOINTS: &[&str] = &["xs", "sm", "md", "lg", "xl", "2xl"];
     let idx = key.find('_')?;
@@ -254,7 +254,7 @@ pub fn safe_responsive_selector(id: &str) -> String {
     }
 }
 
-/// The page-level responsive registry — the native-server counterpart of the
+/// The page-level responsive registry â€” the native-server counterpart of the
 /// TS compile path (`beginRender` -> `collectResponsiveStyles` per node ->
 /// `buildResponsiveCss` into the stylesheet). `render_node` (the
 /// renderNode-direct parity surface) never holds one: like the TS renderer
@@ -267,7 +267,7 @@ pub struct ResponsiveRegistry {
     selectors: Vec<String>,
 }
 
-/// `RESPONSIVE_MEDIA` — breakpoint -> CSS media query, in canonical order.
+/// `RESPONSIVE_MEDIA` â€” breakpoint -> CSS media query, in canonical order.
 pub const RESPONSIVE_MEDIA: [(&str, &str); 6] = [
     ("xs", "(max-width: 639px)"),
     ("sm", "(min-width: 640px)"),
@@ -304,7 +304,10 @@ impl ResponsiveRegistry {
                 Some((_, property)) => property.clone(),
                 None => k.to_string(),
             };
-            let safe_prop = sanitize_css_property_name(&owned_prop)?;
+            let safe_prop = match sanitize_css_property_name(&owned_prop) {
+                Some(p) => p,
+                None => continue,
+            };
             let safe_val = sanitize_css_value(&attr_value_string(v));
             if safe_val.is_empty() {
                 continue;
@@ -386,7 +389,7 @@ impl ResponsiveRegistry {
     }
 }
 
-// ── Motion (1:1 with @nova/motion) ───────────────────────────────────────
+// â”€â”€ Motion (1:1 with @nova/motion) â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
 pub const MOTION_ATTR: &str = "data-nv-anim";
 
@@ -424,7 +427,7 @@ pub fn parse_animation_names(value: &str) -> Vec<String> {
         .collect()
 }
 
-// ── The component kit + the icon set (1:1 with icons.ts) ────────────────
+// â”€â”€ The component kit + the icon set (1:1 with icons.ts) â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
 const NOVA_COMPONENT_TAGS: &[&str] = &["card", "field", "stat", "badge", "icon", "dialog"];
 const NOVA_BADGE_TONES: &[&str] = &["success", "warning", "danger", "info", "neutral"];
@@ -483,7 +486,7 @@ fn num_str(n: f64) -> String {
 }
 
 /// The TS ident check `^[A-Za-z_][A-Za-z0-9_]*$` (for `model`/`bind` values
-/// and table controllers — not the attr-name sanitizer, which is stricter).
+/// and table controllers â€” not the attr-name sanitizer, which is stricter).
 fn is_plain_ident(s: &str) -> bool {
     if s.is_empty() {
         return false;
@@ -513,13 +516,13 @@ fn attr_value_string(v: &AttrValue) -> String {
     }
 }
 
-// ── The scope + the expression evaluator (`resolveValue`, `evaluateCondition`,
-//    `interpolateWith` — ported 1:1; the scope carries JS-JSON values) ─────
+// â”€â”€ The scope + the expression evaluator (`resolveValue`, `evaluateCondition`,
+//    `interpolateWith` â€” ported 1:1; the scope carries JS-JSON values) â”€â”€â”€â”€â”€
 
 pub type Scope = Vec<(String, Value)>;
 
-// ── Component expansion (slice 3) — the resolver API mirrors the TS
-//    `ComponentResolver` + `ComponentResolution` shapes. ──────────────────
+// â”€â”€ Component expansion (slice 3) â€” the resolver API mirrors the TS
+//    `ComponentResolver` + `ComponentResolution` shapes. â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
 #[derive(Clone, Copy)]
 pub struct ComponentInstantiation<'a> {
@@ -547,7 +550,7 @@ pub fn is_component_tag(tag: &str) -> bool {
     chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
-/// Insert into a `Record`-shaped scope: object-spread semantics — the value
+/// Insert into a `Record`-shaped scope: object-spread semantics â€” the value
 /// wins, the first-insertion position stays.
 fn scope_insert_or_replace(target: &mut Vec<(String, Value)>, key: &str, value: Value) {
     if let Some(slot) = target.iter_mut().find(|(k, _)| k == key) {
@@ -567,7 +570,7 @@ fn merged_scope(state: &Scope, props: &Scope) -> Scope {
     out
 }
 
-/// `{...componentProps, ...instanceProps, ...node.attributes}` — the same
+/// `{...componentProps, ...instanceProps, ...node.attributes}` â€” the same
 /// object-spread semantics over the three layers.
 fn merged_props(
     component_props: &Scope,
@@ -634,7 +637,7 @@ fn fill_slots(
 }
 
 
-// ── `evaluateCondition` (the tokenizer + the recursive descent, ported 1:1) ─
+// â”€â”€ `evaluateCondition` (the tokenizer + the recursive descent, ported 1:1) â”€
 
 #[derive(Debug, Clone, PartialEq)]
 enum CondToken {
@@ -829,7 +832,7 @@ impl<'a> CondParser<'a> {
     }
 }
 
-/// `evaluateCondition` — the documented grammar; empty -> false.
+/// `evaluateCondition` â€” the documented grammar; empty -> false.
 pub fn evaluate_condition(expr: &str, scope: &Scope) -> bool {
     let trimmed = expr.trim();
     if trimmed.is_empty() {
@@ -1003,7 +1006,7 @@ pub fn resolve_value(token: &str, scope: &Scope) -> Option<Value> {
     scope_get(scope, trimmed).cloned()
 }
 
-/// `interpolateWith` — replace every `{var}` whose lookup resolves.
+/// `interpolateWith` â€” replace every `{var}` whose lookup resolves.
 pub fn interpolate(text: &str, scope: &Scope) -> String {
     let mut result = String::from(text);
     for name in interpolation_names(text) {
@@ -1039,13 +1042,20 @@ pub fn interpolation_names(text: &str) -> Vec<String> {
     names
 }
 
-// ── The emitter (slices 1-3: static subtrees + directives + components) ──
+// â”€â”€ The emitter (slices 1-3: static subtrees + directives + components) â”€â”€
 
 #[derive(Default)]
 pub struct HtmlRenderer {
     table_depth: u32,
     /// The custom-component resolver (`WebCompiler`'s `componentResolver`).
     resolver: Option<ComponentResolver>,
+    /// The studio-bridge id mode (`compileToHtml`'s `enableStudioBridge`):
+    /// bridges carry `data-nova-id` attributes for the overlay/inspector.
+    bridge: bool,
+    /// Document-mode page stylesheet (`compileToHtml`'s always-active
+    /// `activeResponsiveDecls`): when set, responsive overrides route into the
+    /// registry and responsive nodes switch to the `data-nv-r` attribute.
+    page_registry: Option<ResponsiveRegistry>,
 }
 
 
@@ -1107,16 +1117,22 @@ impl HtmlRenderer {
             for child in &node.children {
                 inner.push_str(&self.render_node(child, state, props, false, expansion_depth)?);
             }
+            let comp_attr = if self.bridge && !node.id.is_empty() {
+                format!(" data-nova-id=\"{}\"", escape_html(&node.id))
+            } else {
+                String::new()
+            };
             return Ok(format!(
-                "<div data-nova-component=\"{}\">{}</div>",
+                "<div data-nova-component=\"{}\"{}>{}</div>",
                 escape_html(&node.tag),
+                comp_attr,
                 inner
             ));
         }
         if node.tag == "model" || node.tag == "scene3d" {
             return Err(RenderError::Dynamic(format!("<{}> scene", node.tag)));
         }
-        // `{...stores, ...props, ...state}` — the per-node memoized merge the
+        // `{...stores, ...props, ...state}` â€” the per-node memoized merge the
         // TS renderer computes for the attribute/content interpolation.
         let scope = merged_scope(state, props);
 
@@ -1147,6 +1163,9 @@ impl HtmlRenderer {
         let mut attrs: Vec<String> = Vec::new();
         let mut binding_parts: Vec<String> = Vec::new();
         let mut table_controller = false;
+        if self.bridge && !node.id.is_empty() {
+            attrs.push(format!("data-nova-id=\"{}\"", escape_html(&node.id)));
+        }
         if node.tag == "row" {
             attrs.push("data-nova-row".to_string());
         } else if node.tag == "cell" {
@@ -1304,9 +1323,37 @@ impl HtmlRenderer {
         }
 
         // Styles: responsive-override keys go to the page stylesheet (slice 4
-        // registry) — the renderNode-direct path here has no active page
+        // registry) â€” the renderNode-direct path here has no active page
         // registry, so like the TS renderer they are simply dropped now.
-        let valid_styles: Vec<String> = node
+        // Document mode (`page_registry` set, `compileToHtml`): a node with
+        // any responsive override emits `data-nv-r` and NO inline style â€”
+        // base decls land in the stylesheet too (cascade ordering).
+        let mut inline_style_html: Option<String> = None;
+        let mut registry_selector: Option<String> = None;
+        if let Some(reg) = self.page_registry.as_mut() {
+            registry_selector = reg.collect(node);
+            if registry_selector.is_none() {
+                let valid_styles: Vec<String> = node
+                    .styles
+                    .iter()
+                    .filter_map(|(k, v)| {
+                        if split_responsive_style_key(k).is_some() {
+                            return None;
+                        }
+                        let prop = sanitize_css_property_name(k)?;
+                        let val = sanitize_css_value(&attr_value_string(v));
+                        if val.is_empty() {
+                            return None;
+                        }
+                        Some(format!("{}: {}", prop, val))
+                    })
+                    .collect();
+                if !valid_styles.is_empty() {
+                    inline_style_html = Some(format!("style=\"{}\"", valid_styles.join("; ")));
+                }
+            }
+        } else {
+            let valid_styles: Vec<String> = node
             .styles
             .iter()
             .filter_map(|(k, v)| {
@@ -1323,7 +1370,13 @@ impl HtmlRenderer {
             })
             .collect();
         if !valid_styles.is_empty() {
-            attrs.push(format!("style=\"{}\"", valid_styles.join("; ")));
+            inline_style_html = Some(format!("style=\"{}\"", valid_styles.join("; ")));
+        }
+        }
+        if let Some(sel) = registry_selector {
+            attrs.push(format!("data-nv-r=\"{}\"", escape_html(&sel)));
+        } else if let Some(style_attr) = inline_style_html {
+            attrs.push(style_attr);
         }
 
         let mut content = String::new();
@@ -1405,7 +1458,7 @@ impl HtmlRenderer {
         }
         self.table_depth = saved_table_depth;
 
-        if let Some(html) = render_nova_component(node, &content) {
+        if let Some(html) = render_nova_component(node, &content, self.bridge) {
             return Ok(html);
         }
         Ok(format!(
@@ -1454,9 +1507,15 @@ impl HtmlRenderer {
         let then_inner = render_branch(&then_children)?;
         let else_inner = render_branch(&else_children)?;
         let active = if cond_result { &then_inner } else { &else_inner };
+        let bridge_attr = if self.bridge && !node.id.is_empty() {
+            format!(" data-nova-id=\"{}\"", escape_html(&node.id))
+        } else {
+            String::new()
+        };
         Ok(format!(
-            "<div data-nova-if=\"{}\" style=\"display: contents;\"><div data-nova-if-content>{}</div><template data-nova-branch=\"then\">{}</template><template data-nova-branch=\"else\">{}</template></div>",
+            "<div data-nova-if=\"{}\"{} style=\"display: contents;\"><div data-nova-if-content>{}</div><template data-nova-branch=\"then\">{}</template><template data-nova-branch=\"else\">{}</template></div>",
             escape_html(&cond_expr),
+            bridge_attr,
             active,
             then_inner,
             else_inner
@@ -1559,18 +1618,25 @@ impl HtmlRenderer {
         let active_body = render_body(initial_items.as_deref())?;
         let template_body = render_body(None)?;
 
+        let bridge_attr = if self.bridge && !node.id.is_empty() {
+            format!(" data-nova-id=\"{}\"", escape_html(&node.id))
+        } else {
+            String::new()
+        };
         if table_row_loop {
             Ok(format!(
-                "<tbody data-nova-for=\"{}\" data-nova-each=\"{}\" data-nova-for-table-body{}>{active_body}<template data-nova-for-body>{template_body}</template></tbody>",
+                "<tbody data-nova-for=\"{}\" data-nova-each=\"{}\"{} data-nova-for-table-body{}>{active_body}<template data-nova-for-body>{template_body}</template></tbody>",
                 escape_html(&in_expr),
                 escape_html(&each_var),
+                bridge_attr,
                 virtual_attrs
             ))
         } else {
             Ok(format!(
-                "<div data-nova-for=\"{}\" data-nova-each=\"{}\"{} style=\"display: {display};\"><div data-nova-for-content>{active_body}</div><template data-nova-for-body>{template_body}</template></div>",
+                "<div data-nova-for=\"{}\" data-nova-each=\"{}\"{}{} style=\"display: {display};\"><div data-nova-for-content>{active_body}</div><template data-nova-for-body>{template_body}</template></div>",
                 escape_html(&in_expr),
                 escape_html(&each_var),
+                bridge_attr,
                 virtual_attrs,
                 display = if is_virtual { "block" } else { "contents" },
             ))
@@ -1578,9 +1644,9 @@ impl HtmlRenderer {
     }
 }
 
-/// `renderNovaComponent` for the static slice (motion names are unfiltered —
+/// `renderNovaComponent` for the static slice (motion names are unfiltered â€”
 /// the page carries no motion document in slice 1).
-fn render_nova_component(node: &ElementNode, inner_html: &str) -> Option<String> {
+fn render_nova_component(node: &ElementNode, inner_html: &str, bridge: bool) -> Option<String> {
     let tag = node.tag.to_lowercase();
     if !NOVA_COMPONENT_TAGS.contains(&tag.as_str()) {
         return None;
@@ -1617,6 +1683,11 @@ fn render_nova_component(node: &ElementNode, inner_html: &str) -> Option<String>
         }
         format!(" {}=\"{}\"", MOTION_ATTR, escape_html(&names.join(" ")))
     };
+    let bridge_attr = if bridge && !node.id.is_empty() {
+        format!(" data-nova-id=\"{}\"", escape_html(&node.id))
+    } else {
+        String::new()
+    };
 
     if tag == "dialog" {
         let dialog_id = raw("id").trim().to_string();
@@ -1627,6 +1698,7 @@ fn render_nova_component(node: &ElementNode, inner_html: &str) -> Option<String>
         let mut s = String::new();
         s.push_str("<div");
         s.push_str(&id_attr());
+        s.push_str(&bridge_attr);
         s.push_str(" class=\"");
         s.push_str(&class_attr("nova-dialog"));
         s.push_str("\" data-nova-component=\"dialog\"");
@@ -1726,6 +1798,7 @@ fn render_nova_component(node: &ElementNode, inner_html: &str) -> Option<String>
             let mut s = String::new();
             s.push_str("<svg");
             s.push_str(&id_attr());
+            s.push_str(&bridge_attr);
             s.push_str(" class=\"");
             s.push_str(&class_attr(&format!("nova-icon nova-icon--{}", icon.name)));
             s.push_str("\" width=\"");
@@ -1746,6 +1819,7 @@ fn render_nova_component(node: &ElementNode, inner_html: &str) -> Option<String>
         let mut s = String::new();
         s.push_str("<svg");
         s.push_str(&id_attr());
+        s.push_str(&bridge_attr);
         s.push_str(" class=\"");
         s.push_str(&class_attr("nova-icon nova-icon--unknown"));
         s.push_str("\" width=\"");
@@ -1776,6 +1850,7 @@ fn render_nova_component(node: &ElementNode, inner_html: &str) -> Option<String>
         let mut s = String::new();
         s.push_str("<span");
         s.push_str(&id_attr());
+        s.push_str(&bridge_attr);
         s.push_str(" class=\"");
         s.push_str(&class_attr(&format!("nova-badge nova-badge--{}", tone)));
         s.push_str("\" data-nova-component=\"badge\"");
@@ -1793,6 +1868,7 @@ fn render_nova_component(node: &ElementNode, inner_html: &str) -> Option<String>
         let mut s = String::new();
         s.push_str("<div");
         s.push_str(&id_attr());
+        s.push_str(&bridge_attr);
         s.push_str(" class=\"");
         s.push_str(&class_attr("nova-stat"));
         s.push_str("\" data-nova-component=\"stat\"");
@@ -1823,6 +1899,7 @@ fn render_nova_component(node: &ElementNode, inner_html: &str) -> Option<String>
         let mut s = String::new();
         s.push_str("<div");
         s.push_str(&id_attr());
+        s.push_str(&bridge_attr);
         s.push_str(" class=\"");
         s.push_str(&class_attr("nova-field"));
         s.push_str("\" data-nova-component=\"field\"");
@@ -1853,6 +1930,7 @@ fn render_nova_component(node: &ElementNode, inner_html: &str) -> Option<String>
     let mut s = String::new();
     s.push_str("<div");
     s.push_str(&id_attr());
+    s.push_str(&bridge_attr);
     s.push_str(" class=\"");
     s.push_str(&class_attr("nova-card"));
     s.push_str("\" data-nova-component=\"card\"");
@@ -1877,7 +1955,7 @@ fn render_nova_component(node: &ElementNode, inner_html: &str) -> Option<String>
 }
 
 /// Render a parsed `.nv` source to its static HTML fragment. Diagnostics do
-/// not block the render (they never have — the TS side renders partial trees
+/// not block the render (they never have â€” the TS side renders partial trees
 /// too); the dynamic slice gate is the only refusal.
 pub fn render_source_html(source: &str) -> Result<String, (String, String)> {
     render_source_html_with(source, &Vec::new())
@@ -1898,6 +1976,19 @@ pub fn render_source_html_runtime(
     scope: &Scope,
     resolver: Option<ComponentResolver>,
 ) -> Result<String, (String, String)> {
+    html_body_for_document(source, scope, resolver, false).map(|(html, _)| html)
+}
+
+/// `compileToHtml`'s body render with the responsive stylesheet registry
+/// active (beginRender always enables it) and the studio-bridge id mode
+/// matching `options.enableStudioBridge`. Returns the fragment plus the
+/// collected registry (`buildResponsiveCss()` source).
+pub fn html_body_for_document(
+    source: &str,
+    scope: &Scope,
+    resolver: Option<ComponentResolver>,
+    bridge: bool,
+) -> Result<(String, ResponsiveRegistry), (String, String)> {
     use crate::parse_source;
     let parsed = parse_source(source);
     let root = parsed
@@ -1905,8 +1996,11 @@ pub fn render_source_html_runtime(
         .ok_or_else(|| ("dynamic".to_string(), "no renderable root".to_string()))?;
     let mut renderer = HtmlRenderer::new();
     renderer.resolver = resolver;
+    renderer.bridge = bridge;
+    let registry = ResponsiveRegistry::new();
+    renderer.page_registry = Some(registry);
     match renderer.render_node(&root, scope, &Vec::new(), false, 0) {
-        Ok(html) => Ok(html),
+        Ok(html) => Ok((html, renderer.page_registry.take().unwrap_or_default())),
         Err(RenderError::Dynamic(why)) => Err(("dynamic".to_string(), why)),
     }
 }

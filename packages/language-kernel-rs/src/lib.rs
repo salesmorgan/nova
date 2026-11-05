@@ -729,15 +729,21 @@ pub use render::{
     escape_html, evaluate_condition, interpolate, resolve_value, attr_value_to_value, is_component_tag,
     ComponentInstantiation, ComponentResolution, ComponentResolver, HtmlRenderer, RenderError,
     Scope, render_source_html, render_source_html_with, render_source_html_runtime,
+    html_body_for_document,
     split_responsive_style_key, safe_responsive_selector, ResponsiveRegistry, RESPONSIVE_MEDIA,
 };
 
 /// The native dev server (tokio): the standalone-entry preview slice of the
-/// TS `DevServer` (see serve.rs).
+/// TS `DevServer` plus the full `compileToHtml` document shell (see serve.rs).
 pub mod serve;
 pub use serve::{
-    compose_diagnostics_page, compose_page_html, nova_serve, watch_entry, DevServerState,
+    compose_diagnostics_page, compose_document, compose_page_html, nova_serve, watch_entry,
+    DevServerState,
 };
+
+/// The embedded TS document runtime scripts, extracted byte-for-byte from
+/// `@nova/web-engine` `src/index.ts` (see generated_runtime.rs).
+pub mod generated_runtime;
 
 /// The napi-rs bridge exports (only load-bearing for the `.node` addon).
 /// Compiled only with `--features addon` (requires the msvc toolchain /

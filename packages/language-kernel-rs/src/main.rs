@@ -1,4 +1,4 @@
-//! The parity CLI: reads a `.nv` source on stdin and prints either the Rust
+﻿//! The parity CLI: reads a `.nv` source on stdin and prints either the Rust
 //! tokenizer's tokens (`tokenize` mode) or the parser's result (`parse`
 //! mode) as one JSON document - the TS-shaped subset `tests/parity.test.ts`
 //! compares against the TypeScript kernel. The napi addon (`--features
@@ -10,8 +10,9 @@ use std::io::Read;
 use std::path::PathBuf;
 
 use nova_language_kernel::{
-    attr_value_to_value, is_component_tag, parse_source, render_source_html_runtime, tokens_to_json_string,
-    ComponentResolution, ComponentResolver, DevServerState, nova_serve, Scope, Tokenizer,
+    attr_value_to_value, compose_document, html_body_for_document, is_component_tag, parse_source,
+    render_source_html_runtime, tokens_to_json_string, ComponentResolution, ComponentResolver,
+    DevServerState, nova_serve, Scope, Tokenizer,
 };
 
 use serde_json::Value;
@@ -46,6 +47,36 @@ fn cli_mode(mode: &str, _rest: &[String]) {
                     "{{\"ok\":true,\"html\":{}}}",
                     serde_json::to_string(&html).expect("serialize")
                 ),
+                Err((kind, why)) => println!(
+                    "{{\"ok\":false,\"kind\":{}}}",
+                    serde_json::to_string(&format!("{kind}:{why}")).expect("serialize")
+                ),
+            };
+        }
+        "document" => {
+            // The `compileToHtml` differential wire: the `.nv` source, a
+            // `\n\n\n` marker, then JSON
+            // `{"title": str, "enableLiveReload": bool, "enableStudioBridge": bool}`.
+            // Prints the full document body ("doc") as JSON.
+            let (nv, doc_options_raw) = match source.split_once("\n\n\n") {
+                Some((a, b)) => (a.to_string(), b.to_string()),
+                None => (source.clone(), "{}".to_string()),
+            };
+            let trimmed = doc_options_raw.trim().to_string();
+            let payload = if trimmed.is_empty() { "{}".to_string() } else { trimmed };
+            let options: Value = serde_json::from_str(&payload).unwrap_or(serde_json::json!({}));
+            let title = options.get("title").and_then(|v| v.as_str()).unwrap_or("Nova App").to_string();
+            let title = nova_language_kernel::escape_html(&title);
+            let live = options.get("enableLiveReload").and_then(|v| v.as_bool()).unwrap_or(false);
+            let studio = options.get("enableStudioBridge").and_then(|v| v.as_bool()).unwrap_or(false);
+            match html_body_for_document(&nv, &Vec::new(), None, studio) {
+                Ok((body, registry)) => {
+                    let doc = compose_document(&title, &body, live, studio, &registry);
+                    println!(
+                        "{{\"ok\":true,\"doc\":{}}}",
+                        serde_json::to_string(&doc).expect("serialize")
+                    );
+                }
                 Err((kind, why)) => println!(
                     "{{\"ok\":false,\"kind\":{}}}",
                     serde_json::to_string(&format!("{kind}:{why}")).expect("serialize")
@@ -87,7 +118,8 @@ fn serve_mode(rest: &[String]) {
     let title = std::path::Path::new(&entry)
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
-        .unwrap_or_else(|| "Nova App".to_string());
+        .unwrap_or_else(|| "Nova App".to_string())
+        .to_string();
     let state = DevServerState::new(&source, &title);
     // Slice 3: `--route /path=File.nv` (repeatable) and `--project dir`
     // (the /assets/** root).

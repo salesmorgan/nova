@@ -1,4 +1,4 @@
-//! The native dev server (the break-away, step 3, slice 1): a tokio HTTP
+﻿//! The native dev server (the break-away, step 3, slice 1): a tokio HTTP
 //! server that mirrors the preview path of the TypeScript `DevServer` for the
 //! standalone entry file (`@nova/web-engine` `DevServer.start`): every GET
 //! route renders the entry `.nv` fresh (parse + `render_node`, the kernel's
@@ -10,10 +10,13 @@
 //! `POST /__nova_api/reload` (a slice-1 extension that replaces the file
 //! watcher: slice 2 adds watching) applies new source to the running server.
 //! Refused for now (documented server slices): the Studio page and API, the
-//! project pipeline (the `routeEntryFile` manifest path), `/assets/**`
-//! static serving, islands bundling and the `compileToHtml` document wrap —
-//! the body HTML above the `<body>` is a minimal slice-1 page shell until
-//! `wrapHtml` is ported as its own differential slice.
+//! project pipeline and islands bundling. The `compileToHtml` document wrap
+//! (slice 4) is ported: `compose_document` mirrors the TS `wrapHtml` shell
+//! byte-for-byte (dark default palette, no manifest tokens/scripts/fonts/
+//! motion/replay), gated by the `tests/kernel_serve.test.ts` differential
+//! against the TypeScript `compileToHtml`; the page runtime scripts come from
+//! `generated_runtime.rs` (cooked template literals extracted from the TS
+//! source by `tools/extract-generated-runtime.js`).
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -24,7 +27,12 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::broadcast;
 
-use crate::render::render_source_html;
+use crate::render::{html_body_for_document, ResponsiveRegistry};
+use crate::generated_runtime::{
+    ACTION_DISPATCHER_SCRIPT, ANALYTICS_RUNTIME_SCRIPT, AUTH_RUNTIME_SCRIPT, DIALOG_RUNTIME_SCRIPT,
+    FLAG_RUNTIME_SCRIPT, ISLANDS_RUNTIME_SCRIPT, LIVE_RELOAD_SCRIPT, REPLAY_RUNTIME_SCRIPT,
+    STUDIO_BRIDGE_SCRIPT,
+};
 use serde_json::Value;
 
 pub const RELOAD_CHANNEL_CAPACITY: usize = 16;
@@ -66,10 +74,12 @@ impl DevServerState {
     }
 }
 
-/// Render the entry source with the kernel's own parser + emitter.
+/// Render the entry source with the kernel's own parser + emitter, wrapped in
+/// the complete `compileToHtml` document shell (the slice-4 wrap).
 fn render_entry(state: &DevServerState) -> Result<String, ()> {
     let source = state.source.read().expect("source lock").clone();
-    render_source_html(&source).map_err(|_| ())
+    let (body, registry) = html_body_for_document(&source, &Vec::new(), None, true).map_err(|_| ())?;
+    Ok(compose_document(&escape_page_text(&state.title), &body, true, true, &registry))
 }
 
 /// The minimal slice-1 page shell (the TS `compileToHtml`/`wrapHtml` document
@@ -96,6 +106,261 @@ fn escape_page_text(text: &str) -> String {
         }
     }
     out
+}
+
+/// The effective page palette (the TS `NovaThemePalette`).
+struct Palette {
+    primary_color: String,
+    secondary_color: String,
+    accent_color: String,
+    background_color: String,
+    surface_color: String,
+    text_color: String,
+    border_color: String,
+    muted_color: String,
+    on_primary_color: String,
+}
+
+/// The TS `defaultPalette(mode)` hardcoded fallbacks (`wrapHtml`).
+fn default_palette(mode: &str) -> Palette {
+    if mode == "light" {
+        Palette {
+            primary_color: "#0284c7".to_string(),
+            secondary_color: "#6366f1".to_string(),
+            accent_color: "#f59e0b".to_string(),
+            background_color: "#f8fafc".to_string(),
+            surface_color: "#ffffff".to_string(),
+            text_color: "#0f172a".to_string(),
+            border_color: "#e2e8f0".to_string(),
+            muted_color: "#64748b".to_string(),
+            on_primary_color: "#ffffff".to_string(),
+        }
+    } else {
+        Palette {
+            primary_color: "#38bdf8".to_string(),
+            secondary_color: "#818cf8".to_string(),
+            accent_color: "#ec4899".to_string(),
+            background_color: "#0f172a".to_string(),
+            surface_color: "#1e293b".to_string(),
+            text_color: "#f8fafc".to_string(),
+            border_color: "#334155".to_string(),
+            muted_color: "#94a3b8".to_string(),
+            on_primary_color: "#0f172a".to_string(),
+        }
+    }
+}
+
+/// The TS `paletteDeclarations(palette)` template literal.
+fn palette_declarations(p: &Palette) -> String {
+    format!(
+        "      --nova-primary: {};\n      --nova-secondary: {};\n      --nova-accent: {};\n      --nova-bg: {};\n      --nova-surface: {};\n      --nova-text: {};\n      --nova-border: {};\n      --nova-muted: {};\n      --nova-on-primary: {};\n",
+        p.primary_color,
+        p.secondary_color,
+        p.accent_color,
+        p.background_color,
+        p.surface_color,
+        p.text_color,
+        p.border_color,
+        p.muted_color,
+        p.on_primary_color
+    )
+}
+
+/// The complete `wrapHtml` document shell (`compileToHtml` at web-engine
+/// index.ts 6574), with the standalone dev-server inputs: no manifest theme
+/// tokens (dark palette defaults), no scripts/gradient/fonts/motion/replay,
+/// `actionDispatcher` + the module runtimes always on, live reload and the
+/// studio bridge toggleable, islands/dialog gated on body markers, and the
+/// responsive stylesheet from the render's registry.
+pub fn compose_document(
+    title: &str,
+    body_html: &str,
+    enable_live_reload: bool,
+    enable_studio_bridge: bool,
+    registry: &ResponsiveRegistry,
+) -> String {
+    let theme_mode = "dark";
+    let light = default_palette("light");
+    let dark = default_palette("dark");
+    let effective = &dark;
+    let bg_body = &effective.background_color;
+    let text_body = &effective.text_color;
+    let bg_container = &effective.surface_color;
+    let border_container = format!("border: 1px solid {};", effective.border_color);
+    let primary_color = &effective.primary_color;
+    let border_radius = "12px";
+    let btn_text = &effective.on_primary_color;
+    let font_stack = "-apple-system, BlinkMacSystemFont, \"Segoe UI\", Roboto, Helvetica, Arial, sans-serif";
+    let responsive_css = registry.build_css();
+    let responsive_css_block = if responsive_css.is_empty() {
+        String::new()
+    } else {
+        format!("\n    /* Nova Responsive Breakpoint Styles */\n    {}\n", responsive_css)
+    };
+    let dialog = if body_html.contains("data-nova-component=\"dialog\"") {
+        DIALOG_RUNTIME_SCRIPT
+    } else {
+        ""
+    };
+    let islands = if body_html.contains("data-nova-widget-src") {
+        ISLANDS_RUNTIME_SCRIPT
+    } else {
+        ""
+    };
+    let live_reload = if enable_live_reload { LIVE_RELOAD_SCRIPT } else { "" };
+    let studio_bridge = if enable_studio_bridge { STUDIO_BRIDGE_SCRIPT } else { "" };
+
+    let mut doc = String::with_capacity(
+        body_html.len() + 4096 * 2
+            + DIALOG_RUNTIME_SCRIPT.len()
+            + LIVE_RELOAD_SCRIPT.len()
+            + STUDIO_BRIDGE_SCRIPT.len(),
+    );
+    doc.push_str("<!DOCTYPE html>\n");
+    doc.push_str("<html lang=\"en\" data-nova-theme=\"");
+    doc.push_str(theme_mode);
+    doc.push_str("\">\n<head>\n");
+    doc.push_str("  <meta charset=\"UTF-8\">\n");
+    doc.push_str("  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\">\n");
+    doc.push_str("  <meta name=\"color-scheme\" content=\"dark light\">\n");
+    doc.push_str("  <title>");
+    doc.push_str(title);
+    doc.push_str("</title>\n");
+    doc.push_str("  <script id=\"__nova_theme_boot\">\n");
+    doc.push_str("try {\n");
+    doc.push_str("  var savedTheme = localStorage.getItem('nova:theme');\n");
+    doc.push_str("  if (savedTheme === 'light' || savedTheme === 'dark' || savedTheme === 'system') {\n");
+    doc.push_str("    document.documentElement.setAttribute('data-nova-theme', savedTheme);\n");
+    doc.push_str("  }\n");
+    doc.push_str("} catch (e) {}\n");
+    doc.push_str("  </script>\n");
+    doc.push_str("  <style>\n");
+    doc.push_str("        :root {\n");
+    doc.push_str(&palette_declarations(effective));
+    doc.push_str("      --nova-radius: ");
+    doc.push_str(border_radius);
+    doc.push_str(";\n");
+    doc.push_str("      --nova-font: ");
+    doc.push_str(font_stack);
+    doc.push_str(";\n");
+    doc.push_str("      --nova-gradient: none;\n");
+    doc.push_str("    }\n\n");
+    doc.push_str("    :root[data-nova-theme=\"light\"] {\n");
+    doc.push_str(&palette_declarations(&light));
+    doc.push_str("    }\n\n");
+    doc.push_str("    :root[data-nova-theme=\"dark\"] {\n");
+    doc.push_str(&palette_declarations(&dark));
+    doc.push_str("    }\n\n");
+    doc.push_str("    :root[data-nova-theme=\"system\"] {\n");
+    doc.push_str(&palette_declarations(&light));
+    doc.push_str("    }\n\n");
+    doc.push_str("    @media (prefers-color-scheme: dark) {\n");
+    doc.push_str("      :root[data-nova-theme=\"system\"] {\n");
+    doc.push_str(&palette_declarations(&dark));
+    doc.push_str("      }\n");
+    doc.push_str("    }\n\n");
+    doc.push_str("    /* Default Nova Engine Canvas CSS */\n");
+    doc.push_str("    * { box-sizing: border-box; margin: 0; padding: 0; }\n");
+    doc.push_str(&format!(
+        "    body {{ font-family: var(--nova-font, -apple-system, BlinkMacSystemFont, \"Segoe UI\", Roboto, Helvetica, Arial, sans-serif); background: {}; color: {}; padding: 2rem; min-height: 100vh; background: var(--nova-bg); color: var(--nova-text); }}\n",
+        bg_body, text_body
+    ));
+    doc.push_str(&format!(
+        "    .app-container {{ max-width: 800px; margin: 0 auto; background: {}; {} border-radius: var(--nova-radius); padding: 2rem; box-shadow: 0 4px 6px -1px rgb(0 0 0 / 0.1); backdrop-filter: blur(12px); background: var(--nova-surface); border-color: var(--nova-border); }}\n",
+        bg_container, border_container
+    ));
+    doc.push_str(&format!(
+        "    .hero-title {{ font-size: 2rem; font-weight: bold; margin-bottom: 1rem; color: {}; color: var(--nova-primary); }}\n",
+        primary_color
+    ));
+    doc.push_str(&format!(
+        "    .primary-btn {{ background: {}; color: {}; border: none; padding: 0.75rem 1.5rem; border-radius: var(--nova-radius); font-weight: 600; cursor: pointer; transition: background 0.2s, transform 0.15s; background: var(--nova-primary); color: var(--nova-on-primary); }}\n",
+        primary_color, btn_text
+    ));
+    doc.push_str("    .primary-btn:hover { opacity: 0.9; transform: translateY(-1px); }\n\n");
+    doc.push_str("    /* Low-GPU Optimization Rules */\n");
+    doc.push_str("    body.nova-paused *, body.nova-paused *::before, body.nova-paused *::after {\n");
+    doc.push_str("      animation-play-state: paused !important;\n");
+    doc.push_str("      transition: none !important;\n");
+    doc.push_str("    }\n");
+    doc.push('\n');
+    doc.push_str(&responsive_css_block);
+    doc.push_str("\n    /* The Nova component kit */\n");
+    doc.push_str("    .nova-card { background: var(--nova-surface, #ffffff); border: 1px solid var(--nova-border, #e2e8f0); border-radius: calc(var(--nova-radius) * 1.5); padding: 1.25rem; box-shadow: 0 1px 2px rgb(0 0 0 / 0.05); }\n");
+    doc.push_str("    .nova-card-header { margin-bottom: .75rem; }\n");
+    doc.push_str("    .nova-card-title { font-size: 1.05rem; font-weight: 650; color: var(--nova-text); }\n");
+    doc.push_str("    .nova-card-subtitle { font-size: .875rem; color: var(--nova-muted, #64748b); margin-top: .2rem; }\n");
+    doc.push_str("    .nova-card-body { font-size: .95rem; line-height: 1.55; }\n");
+    doc.push_str("    .nova-card-footer { margin-top: 1rem; padding-top: .75rem; border-top: 1px solid var(--nova-border, #e2e8f0); font-size: .875rem; }\n");
+    doc.push_str("    .nova-field { display: flex; flex-direction: column; gap: .35rem; margin-bottom: 1rem; }\n");
+    doc.push_str("    .nova-field-label { font-size: .8rem; font-weight: 600; color: var(--nova-text); }\n");
+    doc.push_str("    .nova-field-control input, .nova-field-control select, .nova-field-control textarea { width: 100%; padding: .5rem .65rem; border: 1px solid var(--nova-border, #cbd5e1); border-radius: var(--nova-radius); background: var(--nova-surface, #ffffff); color: var(--nova-text); font: inherit; }\n");
+    doc.push_str("    .nova-field-control input:focus, .nova-field-control select:focus, .nova-field-control textarea:focus { outline: 2px solid var(--nova-primary); outline-offset: 1px; }\n");
+    doc.push_str("    .nova-field-help { font-size: .78rem; color: var(--nova-muted, #64748b); }\n");
+    doc.push_str("    .nova-field-error { font-size: .78rem; color: #dc2626; }\n");
+    doc.push_str("    [data-nova-invalid=\"true\"] { border-color: #dc2626 !important; }\n");
+    doc.push_str("    .nova-stat { display: flex; flex-direction: column; gap: .25rem; padding: 1rem 1.15rem; border: 1px solid var(--nova-border, #e2e8f0); border-radius: calc(var(--nova-radius) * 1.25); background: var(--nova-surface, #ffffff); }\n");
+    doc.push_str("    .nova-stat-label { font-size: .72rem; text-transform: uppercase; letter-spacing: .05em; color: var(--nova-muted, #64748b); }\n");
+    doc.push_str("    .nova-stat-value { font-size: 1.6rem; font-weight: 700; line-height: 1.1; color: var(--nova-text); }\n");
+    doc.push_str("    .nova-stat-delta { font-size: .8rem; font-weight: 600; color: var(--nova-muted, #64748b); }\n");
+    doc.push_str("    .nova-stat-delta--up { color: #16a34a; }\n");
+    doc.push_str("    .nova-stat-delta--down { color: #dc2626; }\n");
+    doc.push_str("    .nova-dialog { position: fixed; inset: 0; z-index: 1000; display: flex; align-items: center; justify-content: center; }\n");
+    doc.push_str("    .nova-dialog[hidden] { display: none; }\n");
+    doc.push_str("    .nova-dialog-backdrop { position: absolute; inset: 0; background: rgba(2, 6, 23, 0.6); }\n");
+    doc.push_str("    .nova-dialog-panel { position: relative; z-index: 1; width: min(560px, 92vw); max-height: 86vh; overflow: auto; background: var(--nova-surface, #ffffff); color: var(--nova-text); border-radius: calc(var(--nova-radius) * 1.5); box-shadow: 0 24px 64px rgba(0, 0, 0, 0.45); }\n");
+    doc.push_str("    .nova-dialog-header { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 1rem 1.25rem; border-bottom: 1px solid var(--nova-border, #e2e8f0); }\n");
+    doc.push_str("    .nova-dialog-title { font-size: 1.05rem; font-weight: 650; }\n");
+    doc.push_str("    .nova-dialog-close { background: transparent; border: none; color: var(--nova-muted, #64748b); font-size: 1.35rem; line-height: 1; cursor: pointer; padding: 0 4px; }\n");
+    doc.push_str("    .nova-dialog-close:hover { color: var(--nova-text); }\n");
+    doc.push_str("    .nova-dialog-body { padding: 1.25rem; font-size: 0.95rem; line-height: 1.55; }\n");
+    doc.push_str("    .nova-icon { display: inline-block; vertical-align: middle; flex: none; }\n");
+    doc.push_str("    .nova-icon--unknown { color: #dc2626; }\n");
+    doc.push_str("    .nova-badge { display: inline-flex; align-items: center; gap: .3rem; padding: .15rem .5rem; border-radius: 999px; font-size: .75rem; font-weight: 600; background: #e2e8f0; color: #334155; }\n");
+    doc.push_str("    .nova-badge--success { background: #dcfce7; color: #166534; }\n");
+    doc.push_str("    .nova-badge--warning { background: #fef3c7; color: #92400e; }\n");
+    doc.push_str("    .nova-badge--danger { background: #fee2e2; color: #991b1b; }\n");
+    doc.push_str("    .nova-badge--info { background: #dbeafe; color: #1e40af; }\n");
+    doc.push_str("    .nova-widget { min-height: 1.5rem; }\n");
+    doc.push_str("  </style>\n");
+    doc.push_str("</head>\n");
+    doc.push_str("<body>\n");
+    doc.push_str("  ");
+    doc.push_str(body_html);
+    doc.push('\n');
+    doc.push_str("  \n");
+    doc.push_str("  ");
+    doc.push_str(ACTION_DISPATCHER_SCRIPT);
+    doc.push('\n');
+    doc.push_str("  ");
+    doc.push_str(islands);
+    doc.push('\n');
+    doc.push_str("  ");
+    doc.push_str(studio_bridge);
+    doc.push('\n');
+    doc.push_str("  \n");
+    doc.push_str("  ");
+    doc.push_str(dialog);
+    doc.push('\n');
+    doc.push_str("  ");
+    doc.push_str(live_reload);
+    doc.push('\n');
+    doc.push_str("  ");
+    doc.push_str(FLAG_RUNTIME_SCRIPT);
+    doc.push('\n');
+    doc.push_str("  ");
+    doc.push_str(ANALYTICS_RUNTIME_SCRIPT);
+    doc.push('\n');
+    doc.push_str("  \n");
+    doc.push_str("  ");
+    doc.push_str(REPLAY_RUNTIME_SCRIPT);
+    doc.push('\n');
+    doc.push_str("  ");
+    doc.push_str(AUTH_RUNTIME_SCRIPT);
+    doc.push('\n');
+    doc.push_str("</body>\n");
+    doc.push_str("</html>");
+    doc
 }
 
 /// The TS diagnostics page, byte-for-byte (`renderDiagnosticPage` fallback in
@@ -283,12 +548,11 @@ async fn serve_page(state: Arc<DevServerState>, socket: &mut TcpStream, path: &s
         .find(|(key, _)| key == path)
         .map(|(_, file)| file.clone());
     let result: Result<String, ()> = match route_file {
-        Some(file) => render_route_file(&file),
+        Some(file) => render_route_file(&file, &state),
         None => render_entry(&state),
     };
     match result {
-        Ok(body) => {
-            let html = compose_page_html(&state.title, &body);
+        Ok(html) => {
             {
                 let mut good = state.last_good.lock().expect("last_good lock");
                 *good = Some(html.clone());
@@ -350,9 +614,11 @@ async fn serve_sse(state: Arc<DevServerState>, socket: &mut TcpStream) {
 /// bumps and all SSE clients get a reload event.
 async fn apply_reload(state: Arc<DevServerState>, socket: &mut TcpStream, body: &[u8]) {
     let new_source = String::from_utf8_lossy(body).to_string();
-    let candidate = render_source_html(&new_source);
+    let candidate = html_body_for_document(&new_source, &Vec::new(), None, true).map(
+        |(body_html, registry)| compose_document(&escape_page_text(&state.title), &body_html, true, true, &registry),
+    );
     match candidate {
-        Ok(body_html) => {
+        Ok(full_doc) => {
             {
                 let mut source = state.source.write().expect("source lock");
                 *source = new_source;
@@ -360,7 +626,7 @@ async fn apply_reload(state: Arc<DevServerState>, socket: &mut TcpStream, body: 
             state.version.fetch_add(1, Ordering::Relaxed);
             {
                 let mut good = state.last_good.lock().expect("last_good lock");
-                *good = Some(compose_page_html(&state.title, &body_html));
+                *good = Some(full_doc);
             }
             let _ = state.reload_tx.send("reload");
             let version = state.version.load(Ordering::Relaxed);
@@ -430,9 +696,10 @@ pub async fn nova_serve(state: Arc<DevServerState>, port: u16) -> std::io::Resul
 }
 
 /// A route renders its `.nv` file fresh from disk, like the TS route flow.
-fn render_route_file(file: &str) -> Result<String, ()> {
+fn render_route_file(file: &str, state: &DevServerState) -> Result<String, ()> {
     let source = std::fs::read_to_string(file).map_err(|_| ())?;
-    render_source_html(&source).map_err(|_| ())
+    let (body, registry) = html_body_for_document(&source, &Vec::new(), None, true).map_err(|_| ())?;
+    Ok(compose_document(&escape_page_text(&state.title), &body, true, true, &registry))
 }
 
 /// `/assets/**` (slice 3, the AST-01 asset serving): one file under
@@ -531,7 +798,7 @@ fn asset_content_type(path: &Path) -> &'static str {
 /// `/__nova_api/analyze` (slice 3): the Studio analysis endpoint. The body is
 /// `{text, uri}`; a missing/malformed body is a 400 like the TS, over the
 /// 2 MB cap a 413. The kernel parses the document and reports its
-/// diagnostics (code + range mapped into the TS shape, severity `error` —
+/// diagnostics (code + range mapped into the TS shape, severity `error` â€”
 /// the kernel's diagnostics carry no severity yet, documented divergence),
 /// plus the component name and the parse time.
 async fn apply_analyze(_state: Arc<DevServerState>, socket: &mut TcpStream, body: &[u8]) {
@@ -739,7 +1006,7 @@ mod tests {
         assert!(head.contains("X-Nova-Status: fresh"));
         // Slice-1 semantics: a broken source is REJECTED by the reload API
         // (it never becomes current), so `stale-preview` is reached through
-        // the external-edit path the watcher (slice 2) drives — simulated
+        // the external-edit path the watcher (slice 2) drives â€” simulated
         // here by writing the source directly into the state.
         {
             let mut source = state.source.write().expect("source lock");

@@ -150,3 +150,39 @@ Build locally: `cd packages/language-kernel-rs && cargo test` (and
 `cargo build --release` (the `.cdylib` artifact is what the napi step
 will wrap).
 
+
+## The native dev server (step 3)
+
+`src/serve.rs` is a tokio HTTP server mirroring the standalone preview path of
+the TS `DevServer`:
+
+- `nova-language-kernel serve <entry.nv> [--port N] [--route /p=File.nv ...]
+  [--project dir]` binds `127.0.0.1:N`, re-reads the entry on every GET (fresh)
+  and serves the last good preview (`X-Nova-Status: stale-preview`) when the
+  render fails; with no history it serves the byte-identical TS "Nova Build
+  Diagnostics" page (`X-Nova-Status: error`).
+- `GET /__nova_live` is the SSE reload channel; `POST /__nova_api/reload`
+  applies new source to the running server (render validated first);
+  `GET /__nova_api/status` reports the server state JSON;
+  `GET /__nova_api/analyze` parses a snippet (`POST` body) like the LSP;
+  the file watcher (`watch_entry`, slice 2) polls the entry and broadcasts.
+- Manifest `--route` paths render their `.nv` file fresh per request;
+  `/assets/**` serves `<project>/assets` (path-traversal safe, content-type
+  table).
+
+## The compileToHtml document wrap (step 3, slice 4)
+
+`compose_document` (serve.rs) mirrors the TS `wrapHtml` shell byte-for-byte
+under the standalone-server defaults: dark palette (`wrapHtml` defaults), the
+page CSS kit, the always-on action dispatcher and module runtimes
+(`generated_runtime.rs` — cooked template literals extracted from
+`@nova/web-engine/index.ts` by `tools/extract-generated-runtime.js`), toggleable
+live reload / studio bridge, marker-gated dialog + islands runtimes, and the
+responsive stylesheet from the render's `ResponsiveRegistry`
+(`html_body_for_document` renders with `compileToHtml`'s semantics: responsive
+styles route into the registry as `data-nv-r` nodes, studio bridge carries
+`data-nova-id` attributes). Gate:
+`tests/kernel_serve.test.ts` compares `compileToHtml(root, {title,
+enableLiveReload, enableStudioBridge})` against
+`nova-language-kernel document` (stdin = `.nv` + `\n\n\n` + options JSON)
+byte-for-byte.
