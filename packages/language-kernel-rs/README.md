@@ -101,6 +101,16 @@ Not yet (the ordered remainder of the extraction):
    drives disk edits directly and live-verified over real HTTP: a good edit
    serves fresh new content, a broken edit keeps the last good preview.
 
+   **Server slice 3 ships (the surviving native surface):** manifest routes
+   (`--route /about=About.nv`, read fresh from disk per request, the TS
+   `routeEntryFile` flow; unmatched paths keep the standalone-entry
+   semantics), `/assets/**` served from `--project dir` with canonicalized
+   traversal defence and content-types by extension, and
+   `/__nova_api/analyze` over the kernel parser (`componentName`, the
+   diagnostic codes mapped into the TS shape - severity `error` until the
+   kernel carries severities - parseMs and the TS 400/413 body contract).
+   The socket tests cover all three surfaces.
+
    Slice 2 also fixed a **TS engine hang**: the kernel tokenizer splits
    `===` into `==` + `=`, and a lone `=` in a condition sent the TS
    `tokenizeCondition` into an infinite loop (OOM) - any `===`/`!==`

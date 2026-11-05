@@ -15,6 +15,7 @@
 //! the body HTML above the `<body>` is a minimal slice-1 page shell until
 //! `wrapHtml` is ported as its own differential slice.
 
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Instant;
@@ -24,6 +25,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::broadcast;
 
 use crate::render::render_source_html;
+use serde_json::Value;
 
 pub const RELOAD_CHANNEL_CAPACITY: usize = 16;
 
@@ -38,6 +40,13 @@ pub struct DevServerState {
     pub started_at: Instant,
     pub title: String,
     pub reload_tx: broadcast::Sender<&'static str>,
+    /// Slice 3: manifest routes (the `nova.toml` `routes` map): preview path
+    /// key -> `.nv` file, read fresh from disk on every request like the TS
+    /// route flow. Empty -> the TS standalone-entry semantics (every GET
+    /// previews the entry source).
+    pub routes: Vec<(String, String)>,
+    /// Slice 3: the project directory `/assets/**` serves `<project>/assets`.
+    pub project_dir: Option<PathBuf>,
 }
 
 impl DevServerState {
@@ -51,6 +60,8 @@ impl DevServerState {
             started_at: Instant::now(),
             title: title.to_string(),
             reload_tx,
+            routes: Vec::new(),
+            project_dir: None,
         }
     }
 }
@@ -221,6 +232,17 @@ async fn handle_request(state: Arc<DevServerState>, socket: &mut TcpStream) {
         return;
     }
 
+    // Slice 3: the Studio analysis endpoint (kernel diagnostics over one document).
+    if req.method == "POST" && decoded_path == "/__nova_api/analyze" {
+        apply_analyze(state, socket, &req.body).await;
+        return;
+    }
+
+    if decoded_path.starts_with("/assets/") {
+        serve_asset(state, socket, decoded_path.trim_start_matches("/assets/")).await;
+        return;
+    }
+
     if decoded_path.starts_with("/__nova_api/") {
         write_response(
             socket,
@@ -236,19 +258,8 @@ async fn handle_request(state: Arc<DevServerState>, socket: &mut TcpStream) {
         return;
     }
 
-    if decoded_path.starts_with("/assets/") {
-        write_response(
-            socket,
-            "404 Not Found",
-            &[("Content-Type", "text/plain; charset=utf-8")],
-            b"Not found",
-        )
-        .await;
-        return;
-    }
-
     if req.method == "GET" {
-        serve_page(state, socket).await;
+        serve_page(state, socket, &decoded_path).await;
         return;
     }
 
@@ -261,10 +272,21 @@ async fn handle_request(state: Arc<DevServerState>, socket: &mut TcpStream) {
     .await;
 }
 
-/// The preview: fresh render -> `fresh`; render failure -> the last good
-/// preview with `stale-preview`; nothing cached -> the diagnostics page.
-async fn serve_page(state: Arc<DevServerState>, socket: &mut TcpStream) {
-    match render_entry(&state) {
+/// The preview (slice 1 + 3): a manifest route renders its `.nv` file fresh
+/// from disk, otherwise the standalone-entry semantics apply (entry source,
+/// the reload API's current state). Fresh -> `fresh`; render failure -> the
+/// last good preview `stale-preview`; nothing cached -> the diagnostics page.
+async fn serve_page(state: Arc<DevServerState>, socket: &mut TcpStream, path: &str) {
+    let route_file: Option<String> = state
+        .routes
+        .iter()
+        .find(|(key, _)| key == path)
+        .map(|(_, file)| file.clone());
+    let result: Result<String, ()> = match route_file {
+        Some(file) => render_route_file(&file),
+        None => render_entry(&state),
+    };
+    match result {
         Ok(body) => {
             let html = compose_page_html(&state.title, &body);
             {
@@ -405,6 +427,183 @@ pub async fn nova_serve(state: Arc<DevServerState>, port: u16) -> std::io::Resul
         }
     });
     Ok(bound)
+}
+
+/// A route renders its `.nv` file fresh from disk, like the TS route flow.
+fn render_route_file(file: &str) -> Result<String, ()> {
+    let source = std::fs::read_to_string(file).map_err(|_| ())?;
+    render_source_html(&source).map_err(|_| ())
+}
+
+/// `/assets/**` (slice 3, the AST-01 asset serving): one file under
+/// `<project>/assets`, content-type by extension, the path must stay inside
+/// the asset root (no traversal), directories 404. Without a project
+/// directory the refuser stays 404 like the TS "Not found".
+async fn serve_asset(state: Arc<DevServerState>, socket: &mut TcpStream, rel: &str) {
+    let Some(project_dir) = state.project_dir.as_ref() else {
+        write_response(
+            socket,
+            "404 Not Found",
+            &[("Content-Type", "text/plain; charset=utf-8")],
+            b"Not found",
+        )
+        .await;
+        return;
+    };
+    // Rust canonicalize + prefix check; hidden NULs or back+-step escape -> 403.
+    let target = project_dir.join("assets").join(rel);
+    let canonical = match target.canonicalize() {
+        Ok(path) => path,
+        Err(_) => {
+            write_response(
+                socket,
+                "404 Not Found",
+                &[("Content-Type", "text/plain; charset=utf-8")],
+                b"Not found",
+            )
+            .await;
+            return;
+        }
+    };
+    let asset_root = project_dir.join("assets").canonicalize().unwrap_or_else(|_| project_dir.join("assets"));
+    if !(canonical.starts_with(&asset_root)
+        && canonical.is_file())
+    {
+        write_response(
+            socket,
+            "403 Forbidden",
+            &[("Content-Type", "text/plain; charset=utf-8")],
+            b"Forbidden",
+        )
+        .await;
+        return;
+    }
+    let content_type = asset_content_type(&canonical).to_string();
+    match std::fs::read(&canonical) {
+        Ok(bytes) => {
+            write_response(
+                socket,
+                "200 OK",
+                &[("Content-Type", content_type.as_str())],
+                &bytes,
+            )
+            .await;
+        }
+        Err(_) => {
+            write_response(
+                socket,
+                "404 Not Found",
+                &[("Content-Type", "text/plain; charset=utf-8")],
+                b"Not found",
+            )
+            .await;
+        }
+    }
+}
+
+fn asset_content_type(path: &Path) -> &'static str {
+    match path.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase()) {
+        Some(e) => match e.as_str() {
+            "png" => "image/png",
+            "jpg" | "jpeg" => "image/jpeg",
+            "webp" => "image/webp",
+            "avif" => "image/avif",
+            "gif" => "image/gif",
+            "svg" => "image/svg+xml",
+            "css" => "text/css; charset=utf-8",
+            "js" | "mjs" => "text/javascript; charset=utf-8",
+            "woff2" => "font/woff2",
+            "woff" => "font/woff",
+            "ttf" => "font/ttf",
+            "otf" => "font/otf",
+            "glb" | "gltf" => "model/gltf-binary",
+            "mp4" => "video/mp4",
+            "webm" => "video/webm",
+            "json" => "application/json; charset=utf-8",
+            "pdf" => "application/pdf",
+            "txt" => "text/plain; charset=utf-8",
+            _ => "application/octet-stream",
+        },
+        None => "application/octet-stream",
+    }
+}
+
+/// `/__nova_api/analyze` (slice 3): the Studio analysis endpoint. The body is
+/// `{text, uri}`; a missing/malformed body is a 400 like the TS, over the
+/// 2 MB cap a 413. The kernel parses the document and reports its
+/// diagnostics (code + range mapped into the TS shape, severity `error` —
+/// the kernel's diagnostics carry no severity yet, documented divergence),
+/// plus the component name and the parse time.
+async fn apply_analyze(_state: Arc<DevServerState>, socket: &mut TcpStream, body: &[u8]) {
+    let parsed_body: Value = match serde_json::from_slice(body) {
+        Ok(value) => value,
+        Err(_) => {
+            write_response(
+                socket,
+                "400 Bad Request",
+                &json_headers(),
+                b"{\"success\":false,\"error\":\"Malformed JSON body\"}",
+            )
+            .await;
+            return;
+        }
+    };
+    let text = parsed_body
+        .get("text")
+        .and_then(|value| value.as_str())
+        .map(|value| value.to_string());
+    match text {
+        None => {
+            write_response(
+                socket,
+                "400 Bad Request",
+                &json_headers(),
+                b"{\"success\":false,\"error\":\"'text' must be a string\"}",
+            )
+            .await;
+        }
+        Some(text) if text.len() > 2_000_000 => {
+            write_response(
+                socket,
+                "413 Payload Too Large",
+                &json_headers(),
+                b"{\"success\":false,\"error\":\"Document too large for analysis\"}",
+            )
+            .await;
+        }
+        Some(text) => {
+            let started = Instant::now();
+            let result = crate::parse_source(&text);
+            let parse_ms = started.elapsed().as_secs_f64() * 1000.0;
+            let parse_ms = (parse_ms * 100.0).round() / 100.0;
+            let diagnostics: Vec<Value> = result
+                .diagnostics
+                .iter()
+                .map(|d| {
+                    serde_json::json!({
+                        "code": d.code,
+                        "severity": "error",
+                        "message": d.code,
+                        "range": {"start": d.start, "end": d.end},
+                    })
+                })
+                .collect();
+            let payload = serde_json::json!({
+                "success": true,
+                "componentName": result.component_name,
+                "diagnostics": diagnostics,
+                "parseMs": parse_ms,
+                "mode": "inline",
+            });
+            write_response(
+                socket,
+                "200 OK",
+                &json_headers(),
+                serde_json::to_string(&payload).expect("json").as_bytes(),
+            )
+            .await;
+        }
+    }
 }
 
 /// The entry-file watcher (slice 2, the TS watcher -> `notifyUpdate`): poll
@@ -635,5 +834,70 @@ mod tests {
         assert!(body2.contains("<title>App.nv</title>"));
         // No temp litter.
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn manifest_routes_render_their_own_files() {
+        let dir = std::env::temp_dir();
+        let about_path = dir.join("nova-serve-test-About.nv");
+        std::fs::write(&about_path, "component About { render { view { heading(level: \"2\", content: \"About page\") } } }")
+            .expect("write about");
+        let mut config = DevServerState::new(GOOD, "App.nv");
+        config.routes = vec![(
+            "/about".to_string(),
+            about_path.to_string_lossy().to_string(),
+        )];
+        let state = Arc::new(config);
+        let port = nova_serve(state, 0).await.expect("bind");
+        let (head, body) = get(port, "/about").await;
+        assert!(head.contains("X-Nova-Status: fresh"));
+        assert!(body.contains("About page"));
+        // Unmatched paths keep the standalone-entry semantics.
+        let (_head, body2) = get(port, "/somewhere-else").await;
+        assert!(body2.contains("<title>App.nv</title>"));
+        let _ = std::fs::remove_file(&about_path);
+    }
+
+    #[tokio::test]
+    async fn assets_serve_from_the_project_dir() {
+        let dir = std::env::temp_dir().join("nova-serve-assets-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("assets/sub")).expect("assets dir");
+        std::fs::write(dir.join("assets/logo.png"), b"\x89PNG\r\n\x1a\n").expect("png");
+        std::fs::write(dir.join("assets/sub/app.css"), b"body{}").expect("css");
+        let mut config = DevServerState::new(GOOD, "App.nv");
+        config.project_dir = Some(dir.clone());
+        let state = Arc::new(config);
+        let port = nova_serve(state, 0).await.expect("bind");
+        let (head, body) = get(port, "/assets/logo.png").await;
+        assert!(head.contains("200 OK"));
+        assert!(head.contains("image/png"));
+        assert!(!body.is_empty());
+        let (head, _body) = get(port, "/assets/sub/app.css").await;
+        assert!(head.contains("text/css"));
+        // Traversal is refused.
+        let (head, _body) = get(port, "/assets/../secrets.txt").await;
+        assert!(head.contains("403") || head.contains("404"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn analyze_reports_kernel_diagnostics() {
+        let (port, _state) = start(GOOD).await;
+        let body_text = r#"{"text":"component App { render { view { } } }","uri":"App.nv"}"#;
+        let (head, body) = post(port, "/__nova_api/analyze", body_text).await;
+        assert!(head.contains("200 OK"));
+        assert!(body.contains("\"success\":true"));
+        assert!(body.contains("\"componentName\""));
+        // The TS contract: malformed body 400, missing text 400, oversize 413.
+        let (head, _body) = post(port, "/__nova_api/analyze", "not json").await;
+        assert!(head.contains("400"));
+        let (head, body) = post(port, "/__nova_api/analyze", r#"{"uri":"a.nv"}"#).await;
+        assert!(head.contains("400"));
+        assert!(body.contains("'text' must be a string"));
+        let big = format!("{{\"text\":\"{}\"}}", "x".repeat(2_000_001));
+        let (head, body) = post(port, "/__nova_api/analyze", &big).await;
+        assert!(head.contains("413"));
+        assert!(body.contains("Document too large"));
     }
 }

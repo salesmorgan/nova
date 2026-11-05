@@ -7,6 +7,8 @@
 use std::collections::BTreeMap;
 use std::io::Read;
 
+use std::path::PathBuf;
+
 use nova_language_kernel::{
     attr_value_to_value, is_component_tag, parse_source, render_source_html_runtime, tokens_to_json_string,
     ComponentResolution, ComponentResolver, DevServerState, nova_serve, Scope, Tokenizer,
@@ -86,7 +88,31 @@ fn serve_mode(rest: &[String]) {
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
         .unwrap_or_else(|| "Nova App".to_string());
-    let state = std::sync::Arc::new(DevServerState::new(&source, &title));
+    let state = DevServerState::new(&source, &title);
+    // Slice 3: `--route /path=File.nv` (repeatable) and `--project dir`
+    // (the /assets/** root).
+    let mut i = 0;
+    let mut state = state;
+    while i < rest.len() {
+        match rest[i].as_str() {
+            "--route" => {
+                let value = rest.get(i + 1);
+                i += 2;
+                if let Some(v) = value {
+                    if let Some((path, file)) = v.split_once('=') {
+                        state.routes.push((path.to_string(), file.to_string()));
+                    }
+                }
+            }
+            "--project" => {
+                let dir = rest.get(i + 1).cloned().unwrap_or_default();
+                i += 2;
+                state.project_dir = Some(PathBuf::from(dir));
+            }
+            _ => i += 1,
+        }
+    }
+    let state = std::sync::Arc::new(state);
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
