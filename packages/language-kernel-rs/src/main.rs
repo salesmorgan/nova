@@ -9,16 +9,25 @@ use std::io::Read;
 
 use nova_language_kernel::{
     attr_value_to_value, is_component_tag, parse_source, render_source_html_runtime, tokens_to_json_string,
-    ComponentResolution, ComponentResolver, Scope, Tokenizer,
+    ComponentResolution, ComponentResolver, DevServerState, nova_serve, Scope, Tokenizer,
 };
 
 use serde_json::Value;
 
 fn main() {
-    let mode = std::env::args().nth(1).unwrap_or_else(|| "tokenize".into());
+    let args: Vec<String> = std::env::args().collect();
+    let mode = args.get(1).map(|s| s.as_str()).unwrap_or("tokenize");
+    let rest: Vec<String> = if args.len() > 2 { args[2..].to_vec() } else { Vec::new() };
+    match mode {
+        "serve" => serve_mode(&rest),
+        _ => cli_mode(mode, &rest),
+    }
+}
+
+fn cli_mode(mode: &str, _rest: &[String]) {
     let mut source = String::new();
     std::io::stdin().read_to_string(&mut source).expect("read stdin");
-    match mode.as_str() {
+    match mode {
         "parse" => {
             let result = parse_source(&source);
             println!("{}", serde_json::to_string(&result.to_json()).expect("serialize"));
@@ -46,6 +55,55 @@ fn main() {
             println!("{}", tokens_to_json_string(&tokens));
         }
     }
+}
+
+/// `nova-language-kernel.exe serve <entry.nv> --port 8000`: the native dev
+/// server (slice 1). The entry source loads at startup; `GET /` previews,
+/// `/__nova_live` is the SSE reload channel and `POST /__nova_api/reload`
+/// applies new source (the file watcher is slice 2).
+fn serve_mode(rest: &[String]) {
+    let entry = match rest.iter().find(|a| !a.starts_with("--")) {
+        Some(path) => path.clone(),
+        None => {
+            eprintln!("usage: nova-language-kernel serve <entry.nv> [--port N]");
+            std::process::exit(2);
+        }
+    };
+    let port = rest
+        .iter()
+        .zip(rest.iter().skip(1))
+        .find(|(a, _)| a.as_str() == "--port")
+        .and_then(|(_, v)| v.parse::<u16>().ok())
+        .unwrap_or(8717);
+    let source = match std::fs::read_to_string(&entry) {
+        Ok(s) => s,
+        Err(err) => {
+            eprintln!("Entry file not readable: {}: {}", entry, err);
+            std::process::exit(1);
+        }
+    };
+    let title = std::path::Path::new(&entry)
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| "Nova App".to_string());
+    let state = std::sync::Arc::new(DevServerState::new(&source, &title));
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+    runtime.block_on(async move {
+        match nova_serve(state, port).await {
+            Ok(bound) => {
+                println!("Nova dev server (native kernel) on http://127.0.0.1:{} (Ctrl+C to stop)", bound);
+                let _ = tokio::signal::ctrl_c().await;
+                std::process::exit(0);
+            }
+            Err(err) => {
+                eprintln!("Bind failed: {}", err);
+                std::process::exit(1);
+            }
+        }
+    });
 }
 
 /// Split the render input into the source, the scope and the runtime (the

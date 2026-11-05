@@ -732,6 +732,11 @@ pub use render::{
     split_responsive_style_key, safe_responsive_selector, ResponsiveRegistry, RESPONSIVE_MEDIA,
 };
 
+/// The native dev server (tokio): the standalone-entry preview slice of the
+/// TS `DevServer` (see serve.rs).
+pub mod serve;
+pub use serve::{compose_diagnostics_page, compose_page_html, nova_serve, DevServerState};
+
 /// The napi-rs bridge exports (only load-bearing for the `.node` addon).
 /// Compiled only with `--features addon` (requires the msvc toolchain /
 /// `libnode.dll`; the TS loader falls back to the parity CLI otherwise).

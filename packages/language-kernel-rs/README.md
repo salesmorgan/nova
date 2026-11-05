@@ -74,6 +74,24 @@ Not yet (the ordered remainder of the extraction):
     plain scope object -> `{"ok":true,"html"}` /
     `{"ok":false,"kind":"dynamic:<why>"}`).
 
+4. **Native dev server, slice 1 - SHIPPED (the break-away, step 3).**
+   `src/serve.rs` is a tokio HTTP server on `127.0.0.1` mirroring the
+   standalone-entry preview path of the TS `DevServer`: every GET route
+   renders the entry `.nv` fresh (the kernel's own parser + emitter) with
+   `X-Nova-Status: fresh`; a failed render serves the last good preview with
+   `stale-preview`, else the byte-identical TS "Nova Build Diagnostics" page;
+   `/__nova_live` is the SSE channel (`data: connected`, then `data: reload`
+   per update); `/__nova_api/status|/__nova_status` is the status JSON;
+   `POST /__nova_api/reload` applies new source atomically (render-first, so
+   a broken source is rejected, never current). Point of the wire: the exe
+   `nova-language-kernel serve <entry.nv> --port N`. The body HTML carries a
+   minimal slice-1 page shell - the TS `compileToHtml`/`wrapHtml` document
+   is its own later differential slice. Still refused (server slices 2+):
+   the file watcher (the reload API replaces it), the Studio page/API, the
+   project-pipeline routes, `/assets/**` statics and islands bundling.
+   Six integration tests drive the real socket (fresh/stale/diag, status,
+   404s, reload round-trip, SSE reload).
+
    Slice 2 also fixed a **TS engine hang**: the kernel tokenizer splits
    `===` into `==` + `=`, and a lone `=` in a condition sent the TS
    `tokenizeCondition` into an infinite loop (OOM) - any `===`/`!==`
