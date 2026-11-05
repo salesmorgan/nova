@@ -30,7 +30,7 @@ addon = ["dep:napi", "dep:napi-derive"]
 # without it this is just an unused dependency of the rlib.
 napi = { version = "3.6.13", default-features = false, features = ["napi3", "serde-json"], optional = true }
 napi-derive = { version = "3.6.13", optional = true }
-serde_json = "1"
+serde_json = { version = "1", features = ["preserve_order"] }
 
 [build-dependencies]
 # Small and dependency-free: available to build.rs always (it only calls

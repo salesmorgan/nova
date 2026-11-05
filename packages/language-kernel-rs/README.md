@@ -186,3 +186,18 @@ styles route into the registry as `data-nv-r` nodes, studio bridge carries
 enableLiveReload, enableStudioBridge})` against
 `nova-language-kernel document` (stdin = `.nv` + `\n\n\n` + options JSON)
 byte-for-byte.
+
+**Slice 4a (the reactivity manifest stores) ships too:** the `document` wire
+decodes `enableReactivity/stores/state/contract/realtime/loads` and
+`compose_reactivity` mirrors the TS `reactivityScript` — the runtime body with
+the stores/state/contract/realtime/loads JSON blobs spliced in at the TS
+interpolation points (`safe_json_for_script` = `JSON.stringify(value ?? {})`
+with `<`,`>`,`&`,U+2028,U+2029 neutralized; the store blobs keep the exact
+`{loading,data,error}` key order through hand serialization). The render scope
+is `mergeScope(stores, state)` (`document_render_scope`: store initial values
+in scope everywhere, state wins on collision) and `serde_json` runs with
+`preserve_order` so object key order matches the TS wire. The embedded
+`validateNovaValue` is minified by the exact TS pipeline (esbuild ts strip at
+esnext with `void 0` restored, then a js minify pass — esbuild's TS loader
+rewrites `undefined` to `void 0`, which would change the minifier's
+identifier assignment). Serve mode gained `--stores <file.json>`.

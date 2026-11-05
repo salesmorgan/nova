@@ -552,7 +552,7 @@ pub fn is_component_tag(tag: &str) -> bool {
 
 /// Insert into a `Record`-shaped scope: object-spread semantics â€” the value
 /// wins, the first-insertion position stays.
-fn scope_insert_or_replace(target: &mut Vec<(String, Value)>, key: &str, value: Value) {
+pub(crate) fn scope_insert_or_replace(target: &mut Vec<(String, Value)>, key: &str, value: Value) {
     if let Some(slot) = target.iter_mut().find(|(k, _)| k == key) {
         slot.1 = value;
     } else {

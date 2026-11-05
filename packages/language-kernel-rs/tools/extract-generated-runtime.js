@@ -2,12 +2,52 @@
 // escape semantics applied (\` -> `, \\ -> \, \/ -> /, \u00a0 -> nbsp, ...)
 // while keeping `${...}` interpolations as raw text, then regenerates
 // packages/language-kernel-rs/src/generated_runtime.rs.
+// Also computes the TS `canonicalEmbeddedFnSource(validateNovaValue)` string
+// (esbuild minify of the self-contained function in project-model/contracts.ts).
 const fs = require("fs");
 const path = require("path");
 
-const TS = path.resolve("C:/Users/sudha/Downloads/my own techstack", "packages/web-engine/src/index.ts");
-const OUT = path.resolve("C:/Users/sudha/Downloads/my own techstack", "packages/language-kernel-rs/src/generated_runtime.rs");
+const ROOT = "C:/Users/sudha/Downloads/my own techstack";
+const TS = path.resolve(ROOT, "packages/web-engine/src/index.ts");
+const OUT = path.resolve(ROOT, "packages/language-kernel-rs/src/generated_runtime.rs");
 const src = fs.readFileSync(TS, "utf8");
+
+// esbuild lives inside the workspace deps (pnpm layout).
+let esbuild;
+try {
+  esbuild = require(require.resolve("esbuild", { paths: [path.join(ROOT, "packages/web-engine")] }));
+} catch {
+  esbuild = require("esbuild");
+}
+
+// `canonicalEmbeddedFnSource`: strip TS types, then minify (loader js,
+// target es2020) exactly like the TS helper does on `fn.toString()`.
+function canonicalFnSource(functionName) {
+  const contracts = fs.readFileSync(path.resolve(ROOT, "packages/project-model/src/contracts.ts"), "utf8");
+  const at = contracts.indexOf("export function " + functionName + "(");
+  if (at < 0) throw new Error("function not found: " + functionName);
+  const open = contracts.indexOf("{", at);
+  let depth = 0;
+  let end = open;
+  for (let i = open; i < contracts.length; i++) {
+    const c = contracts[i];
+    if (c === "{" || c === "(" || c === "[") depth++;
+    else if (c === "}" || c === ")" || c === "]") {
+      depth--;
+      if (depth === 0) { end = i; break; }
+    }
+  }
+  let ts = contracts.slice(at, end + 1).replace(/^export /, "");
+  // Replicate the TS runtime's canonicalEmbeddedFnSource pipeline: the fn
+  // arrives type-stripped (vite/oxc keeps `undefined` spelled out), then is
+  // minified with loader "js". esbuild's own TS loader rewrites
+  // `undefined` to `void 0`, which changes the minifier's identifier
+  // assignment — so strip types with esbuild at target esnext, restore
+  // `void 0` -> `undefined`, then minify in a second pass. The trailing
+  // newline transformSync emits is embedded by the TS runtime verbatim.
+  const stripped = esbuild.transformSync(ts, { loader: "ts", target: "esnext" }).code.replace(/void 0/g, "undefined");
+  return esbuild.transformSync(stripped, { loader: "js", minify: true, target: "es2020" }).code;
+}
 
 function findLiteralRawSlice(anchorText, fromIndex) {
   const anchor = src.indexOf(anchorText, fromIndex);
@@ -105,5 +145,15 @@ for (const [anchor, name] of specs) {
   parts.push("");
   console.log(name, "lines", text.split("\n").length);
 }
+const validateSource = canonicalFnSource("validateNovaValue");
+let validateRaw = null;
+for (let depth = 2; depth <= 64; depth++) {
+  const d = "#".repeat(depth);
+  if (!validateSource.includes('"' + d)) { validateRaw = "r" + d + '"' + validateSource + '"' + d; break; }
+}
+if (validateRaw === null) throw new Error("NOVA_VALIDATE_FN_SOURCE: no raw level");
+parts.push(`pub const NOVA_VALIDATE_FN_SOURCE: &str = ${validateRaw};`);
+parts.push("");
+console.log("NOVA_VALIDATE_FN_SOURCE chars", validateSource.length);
 fs.writeFileSync(OUT, parts.join("\n"), "utf8");
 console.log("WROTE", OUT);

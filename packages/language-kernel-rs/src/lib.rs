@@ -737,8 +737,9 @@ pub use render::{
 /// TS `DevServer` plus the full `compileToHtml` document shell (see serve.rs).
 pub mod serve;
 pub use serve::{
-    compose_diagnostics_page, compose_document, compose_page_html, nova_serve, watch_entry,
-    DevServerState,
+    compose_diagnostics_page, compose_document, compose_page_html, document_render_scope,
+    nova_serve, watch_entry,
+    DevServerState, ReactivityInputs,
 };
 
 /// The embedded TS document runtime scripts, extracted byte-for-byte from

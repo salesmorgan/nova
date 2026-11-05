@@ -69,9 +69,27 @@ fn cli_mode(mode: &str, _rest: &[String]) {
             let title = nova_language_kernel::escape_html(&title);
             let live = options.get("enableLiveReload").and_then(|v| v.as_bool()).unwrap_or(false);
             let studio = options.get("enableStudioBridge").and_then(|v| v.as_bool()).unwrap_or(false);
-            match html_body_for_document(&nv, &Vec::new(), None, studio) {
+            let react = nova_language_kernel::ReactivityInputs {
+                enable: options.get("enableReactivity").and_then(|v| v.as_bool()).unwrap_or(false),
+                stores: options.get("stores"),
+                state: options.get("state"),
+                contract: options.get("contract"),
+                realtime: options.get("realtime"),
+                loads: options.get("loads"),
+            };
+            // TS `compileToHtml` renders with mergeScope(stores, state):
+            // the store initial values are in scope for every component and
+            // the state blob wins on collision, so the doc fixtures that
+            // trigger reactivity render their interpolations too. The
+            // kernel object map preserves insertion order (serde_json
+            // preserve_order), mirroring the TS renderer's scope.
+            let scope = nova_language_kernel::document_render_scope(
+                options.get("stores"),
+                options.get("state"),
+            );
+            match html_body_for_document(&nv, &scope, None, studio) {
                 Ok((body, registry)) => {
-                    let doc = compose_document(&title, &body, live, studio, &registry);
+                    let doc = compose_document(&title, &body, live, studio, &registry, &react);
                     println!(
                         "{{\"ok\":true,\"doc\":{}}}",
                         serde_json::to_string(&doc).expect("serialize")
@@ -140,6 +158,23 @@ fn serve_mode(rest: &[String]) {
                 let dir = rest.get(i + 1).cloned().unwrap_or_default();
                 i += 2;
                 state.project_dir = Some(PathBuf::from(dir));
+            }
+            "--stores" => {
+                let file = rest.get(i + 1).cloned().unwrap_or_default();
+                i += 2;
+                match std::fs::read_to_string(&file) {
+                    Ok(text) => match serde_json::from_str::<serde_json::Value>(&text) {
+                        Ok(value) => state.stores = Some(value),
+                        Err(err) => {
+                            eprintln!("Stores file is not valid JSON: {}: {}", file, err);
+                            std::process::exit(1);
+                        }
+                    },
+                    Err(err) => {
+                        eprintln!("Stores file not readable: {}: {}", file, err);
+                        std::process::exit(1);
+                    }
+                }
             }
             _ => i += 1,
         }

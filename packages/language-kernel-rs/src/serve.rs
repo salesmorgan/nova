@@ -30,8 +30,8 @@ use tokio::sync::broadcast;
 use crate::render::{html_body_for_document, ResponsiveRegistry};
 use crate::generated_runtime::{
     ACTION_DISPATCHER_SCRIPT, ANALYTICS_RUNTIME_SCRIPT, AUTH_RUNTIME_SCRIPT, DIALOG_RUNTIME_SCRIPT,
-    FLAG_RUNTIME_SCRIPT, ISLANDS_RUNTIME_SCRIPT, LIVE_RELOAD_SCRIPT, REPLAY_RUNTIME_SCRIPT,
-    STUDIO_BRIDGE_SCRIPT,
+    FLAG_RUNTIME_SCRIPT, ISLANDS_RUNTIME_SCRIPT, LIVE_RELOAD_SCRIPT, REACTIVITY_RUNTIME_BODY,
+    REPLAY_RUNTIME_SCRIPT, STUDIO_BRIDGE_SCRIPT,
 };
 use serde_json::Value;
 
@@ -55,6 +55,10 @@ pub struct DevServerState {
     pub routes: Vec<(String, String)>,
     /// Slice 3: the project directory `/assets/**` serves `<project>/assets`.
     pub project_dir: Option<PathBuf>,
+    /// The shared manifest stores (`manifest.stores`): value stores keep
+    /// their initial value; load stores keep the {loading, data, error} shape.
+    /// None -> no reactivity runtime (like the TS standalone without stores).
+    pub stores: Option<Value>,
 }
 
 impl DevServerState {
@@ -70,6 +74,7 @@ impl DevServerState {
             reload_tx,
             routes: Vec::new(),
             project_dir: None,
+            stores: None,
         }
     }
 }
@@ -78,8 +83,10 @@ impl DevServerState {
 /// the complete `compileToHtml` document shell (the slice-4 wrap).
 fn render_entry(state: &DevServerState) -> Result<String, ()> {
     let source = state.source.read().expect("source lock").clone();
-    let (body, registry) = html_body_for_document(&source, &Vec::new(), None, true).map_err(|_| ())?;
-    Ok(compose_document(&escape_page_text(&state.title), &body, true, true, &registry))
+    let scope = document_render_scope(state.stores.as_ref(), None);
+    let (body, registry) = html_body_for_document(&source, &scope, None, true).map_err(|_| ())?;
+    let reactivity = ReactivityInputs { stores: state.stores.as_ref(), ..Default::default() };
+    Ok(compose_document(&escape_page_text(&state.title), &body, true, true, &registry, &reactivity))
 }
 
 /// The minimal slice-1 page shell (the TS `compileToHtml`/`wrapHtml` document
@@ -166,6 +173,213 @@ fn palette_declarations(p: &Palette) -> String {
     )
 }
 
+/// The reactivity inputs of `wrapHtml` (`options.stores/state/contract/
+/// realtime/loads` + `enableReactivity`). Everything optional; all-None is
+/// the no-reactivity default.
+#[derive(Default)]
+pub struct ReactivityInputs<'a> {
+    pub enable: bool,
+    pub stores: Option<&'a Value>,
+    pub state: Option<&'a Value>,
+    pub contract: Option<&'a Value>,
+    pub realtime: Option<&'a Value>,
+    pub loads: Option<&'a Value>,
+}
+
+/// `safeJsonForScript` (web-engine index.ts 10289): `JSON.stringify(value ??
+/// {})` with `<`/`>`/`&`/U+2028/U+2029 neutralized for script contexts.
+fn safe_json_for_script(value: Option<&Value>) -> String {
+    let payload = match value {
+        Some(v) => v.clone(),
+        None => serde_json::json!({}),
+    };
+    // TS: `null`/`undefined` stringify to "null"/"{}" respectively — the
+    // `value ?? {}` fallback only catches `undefined`, which serde models as
+    // the None above.
+    let base = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_string());
+    base.replace('<', "\\u003c")
+        .replace('>', "\\u003e")
+        .replace('&', "\\u0026")
+        .replace('\u{2028}', "\\u2028")
+        .replace('\u{2029}', "\\u2029")
+}
+
+/// The script-safety replacements over an already-serialized JSON blob
+/// (stores carry insertion order, so their blobs skip the serde path).
+fn safe_json_str(base: &str) -> String {
+    base.to_string()
+        .replace('<', "\\u003c")
+        .replace('>', "\\u003e")
+        .replace('&', "\\u0026")
+        .replace('\u{2028}', "\\u2028")
+        .replace('\u{2029}', "\\u2029")
+}
+/// A leaf `Value` serialized non-recursively ordered for the top object:
+/// (nested values preserve insertion order through serde_json's
+/// preserve_order map).
+fn value_json(value: &Value) -> String {
+    serde_json::to_string(value).unwrap_or_else(|_| "null".to_string())
+}
+
+/// `{ key: value, ... }` with an EXACT key order (the TS `Object.assign` /
+/// `JSON.stringify` insertion order) — serialized by hand so the
+/// {loading, data, error} shapes keep their exact key order.
+fn ordered_object_json(entries: &[(String, Value)]) -> String {
+    let mut out = String::from("{");
+    for (i, (k, v)) in entries.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str(&value_json(&Value::String(k.clone())));
+        out.push(':');
+        out.push_str(&value_json(v));
+    }
+    out.push('}');
+    out
+}
+
+/// `initialStoreValues(stores)` (web-engine index.ts 665): a store with a
+/// `load` keeps the {loading, data, error} shape; otherwise its initial
+/// value (or null). Returns the cooked JSON blob.
+fn initial_store_values(stores: Option<&Value>) -> String {
+    let mut entries: Vec<(String, Value, bool)> = Vec::new();
+    if let Some(Value::Object(map)) = stores {
+        for (name, spec) in map.iter() {
+            let Some(spec_obj) = spec.as_object() else { continue };
+            let load = spec_obj.get("load").and_then(|v| v.as_str()).unwrap_or("");
+            if !load.trim().is_empty() {
+                entries.push((name.clone(), Value::Null, true));
+            } else {
+                let value = spec_obj.get("value").cloned().unwrap_or(Value::Null);
+                entries.push((name.clone(), value, false));
+            }
+        }
+    }
+    let mut out = String::from("{");
+    for (i, (name, value, loading)) in entries.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str(&value_json(&Value::String(name.clone())));
+        out.push(':');
+        let leaf = if *loading {
+            "{\"loading\":true,\"data\":null,\"error\":null}".to_string()
+        } else {
+            value_json(value)
+        };
+        out.push_str(&leaf);
+    }
+    out.push('}');
+    out
+}
+
+/// `initialStoreLoads(stores)` (web-engine index.ts 680): only the stores
+/// that carry a `load` URL. Returns the cooked JSON blob.
+fn initial_store_loads(stores: Option<&Value>) -> String {
+    let mut entries: Vec<(String, Value)> = Vec::new();
+    if let Some(Value::Object(map)) = stores {
+        for (name, spec) in map.iter() {
+            let Some(spec_obj) = spec.as_object() else { continue };
+            let load = spec_obj.get("load").and_then(|v| v.as_str()).unwrap_or("");
+            if !load.trim().is_empty() {
+                entries.push((name.clone(), Value::String(load.to_string())));
+            }
+        }
+    }
+    ordered_object_json(&entries)
+}
+/// The render scope `compileToHtml` renders with: `{...stores, ...state}`
+/// (mergeScope, web-engine 6797/7124: the store initial values are in scope
+/// for every component and the state blob wins on collision).
+pub fn document_render_scope(
+    stores: Option<&Value>,
+    state: Option<&Value>,
+) -> crate::render::Scope {
+    use crate::render::scope_insert_or_replace;
+    let mut out: crate::render::Scope = Vec::new();
+    if let Some(Value::Object(map)) = stores {
+        for (name, spec) in map.iter() {
+            let Some(spec_obj) = spec.as_object() else { continue };
+            let load = spec_obj.get("load").and_then(|v| v.as_str()).unwrap_or("");
+            let value = if !load.trim().is_empty() {
+                serde_json::json!({ "loading": true, "data": null, "error": null })
+            } else {
+                spec_obj.get("value").cloned().unwrap_or(Value::Null)
+            };
+            scope_insert_or_replace(&mut out, name, value);
+        }
+    }
+    if let Some(Value::Object(map)) = state {
+        for (k, v) in map.iter() {
+            scope_insert_or_replace(&mut out, k, v.clone());
+        }
+    }
+    out
+}
+
+/// The reactivity runtime slot substitution (`wrapHtml`'s
+/// `reactivityScript`): empty when the page carries no reactivity at all,
+/// otherwise the runtime body with the stores/state/contract JSON blobs
+/// spliced in at the TS interpolation points.
+fn compose_reactivity(inputs: &ReactivityInputs) -> String {
+    let store_keys = inputs
+        .stores
+        .and_then(|v| v.as_object())
+        .map(|m| m.len())
+        .unwrap_or(0);
+    let state_keys = inputs
+        .state
+        .and_then(|v| v.as_object())
+        .map(|m| m.len())
+        .unwrap_or(0);
+    let has_reactivity = inputs.enable || store_keys > 0 || state_keys > 0;
+    if !has_reactivity {
+        return String::new();
+    }
+    let stores_blob = safe_json_str(&initial_store_values(inputs.stores));
+    let state_blob = safe_json_for_script(inputs.state);
+    let contract_blob = safe_json_for_script(inputs.contract);
+    let loads_blob = safe_json_str(&initial_store_loads(inputs.stores));
+    let runtime_loads_blob = safe_json_for_script(inputs.loads);
+    REACTIVITY_RUNTIME_BODY
+        .replace(
+            "${safeJsonForScript(initialStoreValues(options.stores))}",
+            &stores_blob,
+        )
+        .replace(
+            "${safeJsonForScript(options.state || {})}",
+            &state_blob,
+        )
+        .replace(
+            "${safeJsonForScript(options.contract ?? null)}",
+            &contract_blob,
+        )
+        .replace(
+            "${canonicalEmbeddedFnSource(validateNovaValue)}",
+            crate::generated_runtime::NOVA_VALIDATE_FN_SOURCE,
+        )
+        .replace("${DiagnosticCodes.RUN_CONTRACT_VIOLATION}", "NOVA-RUN-6003")
+        .replace("${DiagnosticCodes.RUN_WRITE_QUEUED}", "NOVA-RUN-6004")
+        .replace(
+            "${safeJsonForScript(options.realtime ?? null)}",
+            &safe_json_for_script(inputs.realtime_opt()),
+        )
+        .replace(
+            "${safeJsonForScript(initialStoreLoads(options.stores))}",
+            &loads_blob,
+        )
+        .replace(
+            "${safeJsonForScript(options.loads || {})}",
+            &runtime_loads_blob,
+        )
+}
+
+impl<'a> ReactivityInputs<'a> {
+    fn realtime_opt(&self) -> Option<&'a Value> {
+        self.realtime
+    }
+}
+
 /// The complete `wrapHtml` document shell (`compileToHtml` at web-engine
 /// index.ts 6574), with the standalone dev-server inputs: no manifest theme
 /// tokens (dark palette defaults), no scripts/gradient/fonts/motion/replay,
@@ -178,6 +392,7 @@ pub fn compose_document(
     enable_live_reload: bool,
     enable_studio_bridge: bool,
     registry: &ResponsiveRegistry,
+    reactivity: &ReactivityInputs,
 ) -> String {
     let theme_mode = "dark";
     let light = default_palette("light");
@@ -328,7 +543,9 @@ pub fn compose_document(
     doc.push_str("  ");
     doc.push_str(body_html);
     doc.push('\n');
-    doc.push_str("  \n");
+    doc.push_str("  ");
+    doc.push_str(&compose_reactivity(reactivity));
+    doc.push('\n');
     doc.push_str("  ");
     doc.push_str(ACTION_DISPATCHER_SCRIPT);
     doc.push('\n');
@@ -614,9 +831,12 @@ async fn serve_sse(state: Arc<DevServerState>, socket: &mut TcpStream) {
 /// bumps and all SSE clients get a reload event.
 async fn apply_reload(state: Arc<DevServerState>, socket: &mut TcpStream, body: &[u8]) {
     let new_source = String::from_utf8_lossy(body).to_string();
-    let candidate = html_body_for_document(&new_source, &Vec::new(), None, true).map(
-        |(body_html, registry)| compose_document(&escape_page_text(&state.title), &body_html, true, true, &registry),
-    );
+    let candidate = {
+        let reactivity = ReactivityInputs { stores: state.stores.as_ref(), ..Default::default() };
+        html_body_for_document(&new_source, &document_render_scope(state.stores.as_ref(), None), None, true).map(
+            |(body_html, registry)| compose_document(&escape_page_text(&state.title), &body_html, true, true, &registry, &reactivity),
+        )
+    };
     match candidate {
         Ok(full_doc) => {
             {
@@ -698,8 +918,10 @@ pub async fn nova_serve(state: Arc<DevServerState>, port: u16) -> std::io::Resul
 /// A route renders its `.nv` file fresh from disk, like the TS route flow.
 fn render_route_file(file: &str, state: &DevServerState) -> Result<String, ()> {
     let source = std::fs::read_to_string(file).map_err(|_| ())?;
-    let (body, registry) = html_body_for_document(&source, &Vec::new(), None, true).map_err(|_| ())?;
-    Ok(compose_document(&escape_page_text(&state.title), &body, true, true, &registry))
+    let scope = document_render_scope(state.stores.as_ref(), None);
+    let (body, registry) = html_body_for_document(&source, &scope, None, true).map_err(|_| ())?;
+    let reactivity = ReactivityInputs { stores: state.stores.as_ref(), ..Default::default() };
+    Ok(compose_document(&escape_page_text(&state.title), &body, true, true, &registry, &reactivity))
 }
 
 /// `/assets/**` (slice 3, the AST-01 asset serving): one file under

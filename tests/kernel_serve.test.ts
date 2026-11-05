@@ -21,7 +21,14 @@ const kernelReady = fs.existsSync(EXE);
  * `wrapHtml` port). The TS options mirror the native server: live reload and
  * the studio bridge on, everything else default (dark theme, no manifest
  * tokens, no scripts/fonts/motion/replay). */
-function corpus(): { name: string; source: string; live?: boolean; studio?: boolean; title?: string }[] {
+function corpus(): {
+  name: string;
+  source: string;
+  live?: boolean;
+  studio?: boolean;
+  title?: string;
+  options?: Record<string, unknown>;
+}[] {
   return [
     { name: "minimal view", source: 'component App { render { view { text(content: "Hello") } } }' },
     { name: "no live reload", source: 'component App { render { view { text(content: "x") } } }', live: false },
@@ -55,6 +62,38 @@ function corpus(): { name: string; source: string; live?: boolean; studio?: bool
       name: "interpolation in document",
       source: 'component App { render { view { text(content: "Hello {name}!") } } }',
     },
+
+    // --- reactivity: stores/state/contract over the full shell ---
+    {
+      name: "store with initial value",
+      source: 'component App { render { view { text(content: "{count}") } } }',
+      options: { stores: { count: { value: 5 } } },
+    },
+    {
+      name: "loading store keeps the fetch shape",
+      source: 'component App { render { view { text(content: "{orders}") } } }',
+      options: { stores: { orders: { load: "/api/orders" } } },
+    },
+    {
+      name: "stores + state merged in page scope",
+      source: 'component App { render { view { text(content: "{count} for {user}") } } }',
+      options: { stores: { count: { value: 5 } }, state: { user: "Ada" } },
+    },
+    {
+      name: "state alone triggers reactivity",
+      source: 'component App { render { view { text(content: "hi {user}") } } }',
+      options: { state: { user: "Ada" } },
+    },
+    {
+      name: "contract + loads + realtime embed as null-safe JSON",
+      source: 'component App { render { view { text(content: "x") } } }',
+      options: {
+        stores: { stuff: { value: "a & <b>" } },
+        contract: { version: 1, schemas: {} },
+        realtime: { url: "/rt" },
+        loads: { user: "/api/me" },
+      },
+    },
   ];
 }
 
@@ -66,8 +105,18 @@ describe.skipIf(!kernelReady)("the kernel composes the full compileToHtml docume
   });
 
   it.each(
-    corpus().map((f) => [f.name, f.source, f.live ?? true, f.studio ?? true, f.title ?? "App.nv"] as const)
-  )("composes %s identically", (name, source, live, studio, title) => {
+    corpus().map(
+      (f) =>
+        [
+          f.name,
+          f.source,
+          f.live ?? true,
+          f.studio ?? true,
+          f.title ?? "App.nv",
+          f.options ?? null,
+        ] as const
+    )
+  )("composes %s identically", (name, source, live, studio, title, options) => {
     const tokens = new Tokenizer(source).tokenize();
     const parsed = new Parser(tokens as never).parse() as unknown as {
       root: ElementNode | null;
@@ -78,12 +127,14 @@ describe.skipIf(!kernelReady)("the kernel composes the full compileToHtml docume
       title,
       enableLiveReload: live,
       enableStudioBridge: studio,
+      ...(options ?? {}),
     } as never);
 
     const stdin = `${source}\n\n\n${JSON.stringify({
       title,
       enableLiveReload: live,
       enableStudioBridge: studio,
+      ...(options ?? {}),
     })}`;
     const out = JSON.parse(
       execFileSync(EXE, ["document"], { input: stdin, encoding: "utf-8" })
