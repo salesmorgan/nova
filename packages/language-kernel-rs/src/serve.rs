@@ -407,6 +407,43 @@ pub async fn nova_serve(state: Arc<DevServerState>, port: u16) -> std::io::Resul
     Ok(bound)
 }
 
+/// The entry-file watcher (slice 2, the TS watcher -> `notifyUpdate`): poll
+/// the entry file's (mtime, len) signature; on change re-read the source
+/// into the state, bump the version and broadcast a reload to every SSE
+/// client. Like the TS flow the watch itself never validates: the next page
+/// GET renders the new source and either goes `fresh` or serves the last
+/// good preview `stale-preview`.
+pub async fn watch_entry(state: Arc<DevServerState>, path: String, poll_ms: u64) {
+    let mut last_sig = file_signature(&path);
+    let mut interval = tokio::time::interval(std::time::Duration::from_millis(poll_ms.max(1)));
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        interval.tick().await;
+        let sig = file_signature(&path);
+        if sig != last_sig {
+            last_sig = sig;
+            if let Ok(source) = std::fs::read_to_string(&path) {
+                {
+                    let mut current = state.source.write().expect("source lock");
+                    *current = source;
+                }
+                state.version.fetch_add(1, Ordering::Relaxed);
+                let _ = state.reload_tx.send("reload");
+            }
+        }
+    }
+}
+
+fn file_signature(path: &str) -> Option<(std::time::SystemTime, u64)> {
+    std::fs::metadata(path)
+        .ok()
+        .and_then(|meta| {
+            meta.modified()
+                .ok()
+                .map(|mtime| (mtime, meta.len()))
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -543,5 +580,60 @@ mod tests {
             .expect("reload frame")
             .expect("read");
         assert!(String::from_utf8_lossy(&buf2[..n2]).contains("data: reload"));
+    }
+
+    #[tokio::test]
+    async fn watcher_applies_disk_edits_and_stale_previews() {
+        let dir = std::env::temp_dir().join(format!(
+            "nova-watch-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let entry_path = dir.join("App.nv");
+        std::fs::write(&entry_path, GOOD).expect("seed");
+        let path = entry_path.to_string_lossy().to_string();
+        let state = Arc::new(DevServerState::new(GOOD, "App.nv"));
+        tokio::spawn(watch_entry(state.clone(), path.clone(), 10));        let port = nova_serve(state.clone(), 0).await.expect("bind");
+        // The first preview warms the cache from the good source.
+        let (head, _body) = get(port, "/").await;
+        assert!(head.contains("X-Nova-Status: fresh"));
+
+        // An external edit changes the disk content; the watcher applies it.
+        // mtime granularity can swallow a fast rewrite, so pin the signature
+        // change with a wait between writes.
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        std::fs::write(&entry_path, GOOD_V2).expect("edit");
+        let mut bumped = false;
+        for _ in 0..100 {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            if state.version.load(Ordering::Relaxed) >= 2 {
+                bumped = true;
+                break;
+            }
+        }
+        assert!(bumped, "the watcher did not pick up the edit");
+        let (_head, body) = get(port, "/").await;
+        assert!(body.contains("V2"));
+
+        // A broken edit bumps the version but keeps the last good preview.
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        std::fs::write(&entry_path, BROKEN).expect("edit");
+        let mut bumped2 = false;
+        for _ in 0..100 {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            if state.version.load(Ordering::Relaxed) >= 3 {
+                bumped2 = true;
+                break;
+            }
+        }
+        assert!(bumped2, "the watcher did not pick up the broken edit");
+        let (head2, body2) = get(port, "/").await;
+        assert!(head2.contains("X-Nova-Status: stale-preview"));
+        assert!(body2.contains("<title>App.nv</title>"));
+        // No temp litter.
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

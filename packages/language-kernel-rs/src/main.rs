@@ -92,9 +92,10 @@ fn serve_mode(rest: &[String]) {
         .build()
         .expect("tokio runtime");
     runtime.block_on(async move {
-        match nova_serve(state, port).await {
+        match nova_serve(state.clone(), port).await {
             Ok(bound) => {
                 println!("Nova dev server (native kernel) on http://127.0.0.1:{} (Ctrl+C to stop)", bound);
+                tokio::spawn(nova_language_kernel::watch_entry(state, entry.clone(), 300));
                 let _ = tokio::signal::ctrl_c().await;
                 std::process::exit(0);
             }

@@ -92,6 +92,15 @@ Not yet (the ordered remainder of the extraction):
    Six integration tests drive the real socket (fresh/stale/diag, status,
    404s, reload round-trip, SSE reload).
 
+   **Server slice 2 (the file watcher) ships too:** `watch_entry` polls the
+   entry file's `(mtime, len)` signature (300ms in the CLI) and on change
+   re-reads the source, bumps the version and broadcasts `data: reload` -
+   the TS watcher -> `notifyUpdate` behaviour (the watch never validates;
+   the next GET renders and either goes `fresh` or serves `stale-preview`).
+   The CLI wires it after `nova_serve` (`Ctrl+C` stops both); the same test
+   drives disk edits directly and live-verified over real HTTP: a good edit
+   serves fresh new content, a broken edit keeps the last good preview.
+
    Slice 2 also fixed a **TS engine hang**: the kernel tokenizer splits
    `===` into `==` + `=`, and a lone `=` in a condition sent the TS
    `tokenizeCondition` into an infinite loop (OOM) - any `===`/`!==`
