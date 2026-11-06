@@ -155,5 +155,177 @@ if (validateRaw === null) throw new Error("NOVA_VALIDATE_FN_SOURCE: no raw level
 parts.push(`pub const NOVA_VALIDATE_FN_SOURCE: &str = ${validateRaw};`);
 parts.push("");
 console.log("NOVA_VALIDATE_FN_SOURCE chars", validateSource.length);
+
+// ---------------------------------------------------------------------------
+// The Studio shell (`renderStudioHtml`, web-engine ~11072): a ~268k template.
+// Its TS is transformed with esbuild and evaluated in this script with every
+// static dependency (escapeHtml, jsStringLiteral, NOVA_THEME_PRESETS,
+// PERFORMANCE_LIMITS) bound, so the `${...}` slot map is reproduced exactly
+// without enumerating it by hand. The runtime inputs arrive as probe values
+// whose three escaping forms (HTML-escaped / JS-literal / raw) are all
+// distinct strings; the produced page is turned into a template by replacing
+// each known form with a U+0001-classified marker the Rust composer later
+// fills:
+//   \u0001APPHTML\u0001  -> escapeHtml(appName)
+//   \u0001APPJS\u0001    -> JSON.stringify(appName)   (script contexts)
+//   \u0001APPRAW\u0001   -> appName                    (plain flows)
+//   \u0001ENTRYHTML\u0001 -> escapeHtml(entryFile)
+//   \u0001ENTRYJS\u0001   -> jsStringLiteral(entryFile)
+//   \u0001ENTRYRAW\u0001  -> entryFile
+// ---------------------------------------------------------------------------
+
+function sliceTsFunction(fileText, anchor) {
+  const at = fileText.indexOf(anchor);
+  if (at < 0) throw new Error("anchor not found: " + anchor);
+  const open = fileText.indexOf("{", at);
+  let depth = 0;
+  let end = open;
+  for (let i = open; i < fileText.length; i++) {
+    const c = fileText[i];
+    if (c === "{") depth++;
+    else if (c === "}") {
+      depth--;
+      if (depth === 0) { end = i; break; }
+    }
+  }
+  return fileText.slice(at, end + 1);
+}
+
+// The function-slice scanner must be template-literal aware: inside a
+// backtick template only escaped braces count; `${...}` opens expression
+// code whose braces are tracked until it closes back into the template.
+function sliceFunctionBalanced(fileText, anchor) {
+  const at = fileText.indexOf(anchor);
+  if (at < 0) throw new Error("anchor not found: " + anchor);
+  const open = fileText.indexOf("{", at);
+  const CODE = 0, TEMPLATE = 1, TEMPLATE_EXPR = 2;
+  let mode = CODE;
+  let depth = 0;
+  let exprDepth = 0;
+  let end = -1;
+  let i = open;
+  while (i < fileText.length && end < 0) {
+    const c = fileText[i];
+    if (mode === TEMPLATE) {
+      if (c === "\\") { i += 2; continue; }
+      if (c === "`") { mode = CODE; i++; continue; }
+      if (c === "$" && fileText[i + 1] === "{") { mode = TEMPLATE_EXPR; exprDepth = 0; i += 2; continue; }
+      i++;
+      continue;
+    }
+    if (mode === TEMPLATE_EXPR) {
+      if (c === "\\") { i += 2; continue; }
+      if (c === "`") { mode = TEMPLATE; i++; continue; }
+      if (c === "{") { exprDepth++; i++; continue; }
+      if (c === "}") {
+        if (exprDepth > 0) { exprDepth--; i++; continue; }
+        mode = TEMPLATE; i++; continue;
+      }
+      i++;
+      continue;
+    }
+    if (c === "/") {
+      const n = fileText[i + 1];
+      if (n === "/") { i = fileText.indexOf("\n", i); if (i < 0) break; continue; }
+      if (n === "*") { i = fileText.indexOf("*/", i); if (i < 0) break; i += 2; continue; }
+      i++;
+      continue;
+    }
+    if (c === "'" || c === '"') {
+      i++;
+      while (i < fileText.length && fileText[i] !== c) { if (fileText[i] === "\\") i++; i++; }
+      i++;
+      continue;
+    }
+    if (c === "`") { mode = TEMPLATE; i++; continue; }
+    if (c === "{") { depth++; i++; continue; }
+    if (c === "}") {
+      depth--;
+      if (depth === 0) { end = i; break; }
+      i++;
+      continue;
+    }
+    i++;
+  }
+  if (end < open) throw new Error("unbalanced function slice: " + anchor);
+  return fileText.slice(at, end + 1);
+}
+
+
+function tsToJs(tsCode) {
+  return esbuild.transformSync(tsCode, { loader: "ts", target: "esnext" }).code;
+}
+
+function sliceArrayLiteral(fileText, anchor) {
+  const at = fileText.indexOf(anchor);
+  if (at < 0) throw new Error("array anchor not found: " + anchor);
+  // The anchor may carry a type annotation (`NovaThemePreset[]`), so the real
+  // literal starts at the first `[` that follows the initializer - either the
+  // bare `[` of an array literal or the `Object.freeze([` wrapper.
+  const freeze = fileText.indexOf("Object.freeze(", at);
+  const open = fileText.indexOf("[", freeze >= 0 ? freeze : at);
+  let depth = 0;
+  let end = open;
+  for (let i = open; i < fileText.length; i++) {
+    const c = fileText[i];
+    if (c === "[") depth++;
+    else if (c === "]") {
+      depth--;
+      if (depth === 0) { end = i; break; }
+    }
+  }
+  return fileText.slice(open, end + 1);
+}
+
+const themePresetsSrc = fs.readFileSync(path.resolve(ROOT, "packages/project-model/src/theme-presets.ts"), "utf8");
+const NOVA_THEME_PRESETS = new Function("return " + sliceArrayLiteral(themePresetsSrc, "export const NOVA_THEME_PRESETS"))();
+const PERFORMANCE_LIMITS = { devServerRssBudgetMb: 100, studioMeterWarnMb: 80 };
+
+const escapeHtmlJs = tsToJs(sliceTsFunction(src, "export function escapeHtml(").replace(/^export /, ""));
+const jsStringLiteralJs = tsToJs(sliceTsFunction(src, "export function jsStringLiteral(").replace(/^export /, ""));
+const editDeps = src.slice(src.indexOf("const HTML_ESCAPE_TEST"), src.indexOf("};", src.indexOf("const HTML_ESCAPE_MAP")) + 2);
+// `const` decls fail Function bodies; demote them.
+const escapeDepsJs = tsToJs(editDeps).replace(/const HTML_/g, "var HTML_");
+const studioJs = tsToJs(sliceFunctionBalanced(src, "export function renderStudioHtml(").replace(/^export /, ""));
+
+const APP_PROBE = "APPNAME_&<>\"'X";
+const ENTRY_PROBE = "ENTRY_&<>\"'X";
+const studioFactory = new Function(
+  "NOVA_THEME_PRESETS",
+  "PERFORMANCE_LIMITS",
+  escapeDepsJs + "\n" + escapeHtmlJs + "\n" + jsStringLiteralJs + "\n" + studioJs + "\nreturn renderStudioHtml(" + JSON.stringify(APP_PROBE) + ", " + JSON.stringify(ENTRY_PROBE) + ");",
+);
+const probed = studioFactory(NOVA_THEME_PRESETS, PERFORMANCE_LIMITS);
+
+// Turn the probed page into the marker template. Order matters: the JS-literal
+// form (JSON.stringify with \/ extracted above) is the narrowest pattern and
+// must be replaced before the HTML-escaped one, which in turn precedes the raw.
+function escapeHtml(str) {
+  return str.replace(/[&<>"']/g, (ch) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[ch]));
+}
+function jsStringLiteral(value) {
+  return JSON.stringify(value).replace(/</g, "\\u003c").replace(/>/g, "\\u003e").replace(/&/g, "\\u0026");
+}
+const studioTemplate = probed
+  .split(jsStringLiteral(APP_PROBE)).join("\u0001APPJS\u0001")
+  .split(jsStringLiteral(ENTRY_PROBE)).join("\u0001ENTRYJS\u0001")
+  .split(escapeHtml(APP_PROBE)).join("\u0001APPHTML\u0001")
+  .split(escapeHtml(ENTRY_PROBE)).join("\u0001ENTRYHTML\u0001")
+  .split(APP_PROBE).join("\u0001APPRAW\u0001")
+  .split(ENTRY_PROBE).join("\u0001ENTRYRAW\u0001");
+if (!studioTemplate.includes("\u0001ENTRYHTML\u0001")) {
+  throw new Error("studio template: probe did not classify");
+}
+
+let studioRaw = null;
+for (let depth = 2; depth <= 64; depth++) {
+  const d = "#".repeat(depth);
+  if (!studioTemplate.includes('"' + d)) { studioRaw = "r" + d + '"' + studioTemplate + '"' + d; break; }
+}
+if (studioRaw === null) throw new Error("STUDIO_SHELL_TEMPLATE: no raw level");
+parts.push(`pub const STUDIO_SHELL_TEMPLATE: &str = ${studioRaw};`);
+parts.push("");
+console.log("STUDIO_SHELL_TEMPLATE lines", studioTemplate.split("\n").length, "markers", (studioTemplate.match(/\u0001/g) || []).length);
+
 fs.writeFileSync(OUT, parts.join("\n"), "utf8");
 console.log("WROTE", OUT);

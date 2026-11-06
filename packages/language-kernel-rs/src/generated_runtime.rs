@@ -3024,3 +3024,5917 @@ pub const AUTH_RUNTIME_SCRIPT: &str = r##"
 
 pub const NOVA_VALIDATE_FN_SOURCE: &str = r##"function validateNovaValue(a,d,m,o){const t=(i,n,s)=>{if(n==null)return;if(n.$ref!==void 0){const f=n.$ref.startsWith("#/schemas/")?n.$ref.slice(10):"",e=o===void 0?void 0:o[f];return e===void 0?void 0:t(i,e,s)}const u=s===""?"the response":s;if(n.enum!==void 0&&Array.isArray(n.enum)&&!n.enum.some(e=>e===i)){const e=n.enum.map(l=>JSON.stringify(l)).join(", ");return u+" is "+JSON.stringify(i)+", which is not one of "+e}const r=n.type===void 0?[]:Array.isArray(n.type)?n.type:[n.type];if(r.length>0){let f=!1;for(const e of r)(e==="string"&&typeof i=="string"||e==="number"&&typeof i=="number"||e==="integer"&&typeof i=="number"&&Number.isInteger(i)||e==="boolean"&&typeof i=="boolean"||e==="null"&&i===null||e==="object"&&typeof i=="object"&&i!==null&&!Array.isArray(i)||e==="array"&&Array.isArray(i))&&(f=!0);if(!f){let e="null";return i!==null&&(Array.isArray(i)?e="array":typeof i=="number"?e="number":e=typeof i),u+" is "+e+", but the contract says "+r.join(" or ")}}if(Array.isArray(i)){if(n.items!==void 0)for(let f=0;f<i.length;f++){const e=t(i[f],n.items,s+"["+f+"]");if(e!==void 0)return e}return}if(i!==null&&typeof i=="object"){const f=i;for(const e of n.required??[])if(f[e]===void 0)return(s===""?e:s+"."+e)+" is missing";for(const[e,l]of Object.entries(n.properties??{})){if(f[e]===void 0)continue;const y=t(f[e],l,s===""?e:s+"."+e);if(y!==void 0)return y}}};return t(a,d,m)}
 "##;
+
+pub const STUDIO_SHELL_TEMPLATE: &str = r##"<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Nova Studio - APPHTML</title>
+  <script id="__nova_cap_fetch">
+    // F-31: prove to the dev server that mutating calls come from the Studio.
+    // The token is injected by the server only into this page; another origin
+    // cannot read it, so its drive-by copies of these calls fail with 401.
+    (function () {
+      var cap = window.__NOVA_CAPABILITY__;
+      if (!cap || typeof window.fetch !== 'function') return;
+      var orig = window.fetch;
+      window.fetch = function (input, init) {
+        try {
+          var url = typeof input === 'string' ? input : (input && input.url) || '';
+          if (url.indexOf('/__nova_api/') !== -1) {
+            if (!init) init = { method: 'GET' };
+            var existing = init.headers;
+            if (!existing) {
+              init.headers = { 'x-nova-capability': cap };
+            } else if (typeof Headers !== 'undefined' && existing instanceof Headers) {
+              try { existing.set('x-nova-capability', cap); } catch (e) {}
+            } else if (Array.isArray(existing)) {
+              var found = false;
+              for (var i = 0; i < existing.length; i++) {
+                if (existing[i][0] === 'x-nova-capability') { existing[i][1] = cap; found = true; }
+              }
+              if (!found) existing.push(['x-nova-capability', cap]);
+            } else {
+              init.headers = Object.assign({}, existing, { 'x-nova-capability': cap });
+            }
+          }
+        } catch (e) {}
+        return orig.apply(this, arguments);
+      };
+    })();
+  </script>
+  <style>
+    :root {
+      --bg-base: #090d16;
+      --bg-panel: #0f172a;
+      --bg-card: #1e293b;
+      --bg-hover: #334155;
+      --border: #334155;
+      --text-main: #f8fafc;
+      --text-muted: #94a3b8;
+      --accent: #3b82f6;
+      --accent-hover: #2563eb;
+      --danger: #ef4444;
+      --success: #10b981;
+      --warning: #f59e0b;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg-base);
+      color: var(--text-main);
+      height: 100vh;
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+      font-size: 13px;
+    }
+    header {
+      height: 48px;
+      background: var(--bg-panel);
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 0 16px;
+      gap: 16px;
+      z-index: 10;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font-weight: 700;
+      font-size: 14px;
+      letter-spacing: -0.02em;
+    }
+    .brand-badge {
+      background: var(--accent);
+      color: #fff;
+      padding: 2px 7px;
+      border-radius: 4px;
+      font-size: 11px;
+    }
+    .file-pill {
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      padding: 3px 10px;
+      border-radius: 12px;
+      color: var(--text-muted);
+      font-size: 11px;
+      font-family: monospace;
+    }
+    .toolbar-group {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .btn {
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      color: var(--text-main);
+      padding: 5px 12px;
+      border-radius: 6px;
+      font-size: 12px;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      transition: all 0.15s ease;
+    }
+    .btn:hover:not(:disabled) {
+      background: var(--bg-hover);
+      border-color: #475569;
+    }
+    .btn:disabled {
+      opacity: 0.4;
+      cursor: not-allowed;
+    }
+    .btn-primary {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: #fff;
+    }
+    .btn-primary:hover:not(:disabled) {
+      background: var(--accent-hover);
+    }
+    .mem-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 4px 10px;
+      border-radius: 6px;
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      font-size: 11px;
+      font-family: monospace;
+    }
+    .mem-indicator {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: var(--success);
+    }
+    .workspace {
+      display: flex;
+      flex: 1;
+      height: calc(100vh - 48px);
+      overflow: hidden;
+    }
+    .sidebar {
+      width: 280px;
+      background: var(--bg-panel);
+      border-right: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+    }
+    .inspector-sidebar {
+      width: 320px;
+      background: var(--bg-panel);
+      border-left: 1px solid var(--border);
+      border-right: none;
+    }
+    .panel-section {
+      padding: 12px 14px;
+      border-bottom: 1px solid var(--border);
+    }
+    .panel-section-title {
+      font-size: 11px;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      color: var(--text-muted);
+      font-weight: 700;
+      margin-bottom: 10px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+    .palette-grid {
+      display: grid;
+      grid-template-columns: repeat(2, 1fr);
+      gap: 8px;
+    }
+    /* The library grid scrolls on its own so a full catalog never pushes the
+       component tree below the fold of the sidebar. */
+    #library-grid {
+      max-height: 132px;
+      overflow-y: auto;
+      align-content: start;
+    }
+    .palette-btn {
+      padding: 8px;
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      color: var(--text-main);
+      cursor: grab;
+      user-select: none;
+      text-align: center;
+      font-size: 12px;
+      font-weight: 500;
+      transition: all 0.15s ease;
+    }
+    .palette-btn:active {
+      cursor: grabbing;
+    }
+    .palette-btn:hover {
+      background: var(--bg-hover);
+      border-color: var(--accent);
+      color: #fff;
+    }
+    .tree-scroll {
+      flex: 1;
+      overflow-y: auto;
+      padding: 8px;
+    }
+    .tree-node {
+      padding: 6px 8px;
+      border-radius: 4px;
+      cursor: pointer;
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      user-select: none;
+      font-size: 12px;
+      margin-bottom: 2px;
+      border-top: 2px solid transparent;
+      border-bottom: 2px solid transparent;
+      transition: background 0.15s ease, border-color 0.15s ease;
+    }
+    .tree-node[draggable="true"] {
+      cursor: grab;
+    }
+    .tree-node[draggable="true"]:active {
+      cursor: grabbing;
+    }
+    .tree-node.dragging {
+      opacity: 0.35;
+      background: rgba(56, 189, 248, 0.15);
+    }
+    .tree-node.drop-before {
+      border-top-color: var(--accent) !important;
+    }
+    .tree-node.drop-after {
+      border-bottom-color: var(--accent) !important;
+    }
+    .tree-node.drop-inside {
+      outline: 2px dashed var(--accent) !important;
+      outline-offset: -2px;
+      background: rgba(56, 189, 248, 0.1) !important;
+    }
+    .tree-node:hover {
+      background: var(--bg-card);
+    }
+    .tree-node.selected {
+      background: #1e3a8a;
+      color: #bfdbfe;
+      font-weight: 600;
+    }
+    .tree-node-type {
+      color: var(--accent);
+      font-weight: 600;
+    }
+    .tree-node.selected .tree-node-type {
+      color: #60a5fa;
+    }
+    .tree-node-info {
+      color: var(--text-muted);
+      font-size: 11px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      flex: 1;
+    }
+    .canvas-container {
+      flex: 1;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      background: #020617;
+      background-image: radial-gradient(#1e293b 1px, transparent 1px);
+      background-size: 20px 20px;
+      position: relative;
+      overflow: auto;
+      padding: 24px;
+    }
+    .viewport-bar {
+      margin-bottom: 12px;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      background: var(--bg-panel);
+      padding: 6px 12px;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      font-size: 11px;
+      color: var(--text-muted);
+      flex-wrap: wrap;
+    }
+    .viewport-group {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .viewport-divider {
+      width: 1px;
+      height: 16px;
+      background: var(--border);
+      margin: 0 2px;
+    }
+    .view-mode-btn {
+      background: transparent;
+      border: none;
+      color: var(--text-muted);
+      cursor: pointer;
+      padding: 3px 8px;
+      border-radius: 4px;
+      font-size: 11px;
+      font-weight: 500;
+      transition: all 0.15s ease;
+    }
+    .view-mode-btn.active {
+      background: var(--bg-card);
+      color: var(--accent);
+      font-weight: 600;
+      box-shadow: 0 1px 3px rgba(0, 0, 0, 0.2);
+    }
+    .viewport-mode-btn {
+      background: transparent;
+      border: none;
+      color: var(--text-muted);
+      cursor: pointer;
+      padding: 3px 8px;
+      border-radius: 4px;
+      font-size: 11px;
+    }
+    .viewport-mode-btn.active {
+      background: var(--bg-card);
+      color: var(--text-main);
+      font-weight: 600;
+    }
+    .viewport-select {
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      color: var(--text-main);
+      padding: 3px 8px;
+      border-radius: 4px;
+      font-size: 11px;
+      font-weight: 500;
+      outline: none;
+      cursor: pointer;
+    }
+    .viewport-select:focus {
+      border-color: var(--accent);
+    }
+    .bp-pills-group {
+      display: flex;
+      align-items: center;
+      gap: 2px;
+      background: var(--bg-base);
+      padding: 2px;
+      border-radius: 4px;
+      border: 1px solid var(--border);
+    }
+    .bp-pill {
+      background: transparent;
+      border: none;
+      color: var(--text-muted);
+      padding: 2px 7px;
+      font-size: 10px;
+      font-weight: 600;
+      border-radius: 3px;
+      cursor: pointer;
+      transition: all 0.15s ease;
+    }
+    .bp-pill:hover {
+      color: var(--text-main);
+      background: rgba(255, 255, 255, 0.05);
+    }
+    .bp-pill.active {
+      background: var(--accent);
+      color: #ffffff;
+      box-shadow: 0 1px 3px rgba(0, 0, 0, 0.3);
+    }
+    .dim-inputs-group {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+      font-family: ui-monospace, Menlo, Monaco, Consolas, monospace;
+      font-size: 11px;
+    }
+    .dim-input {
+      width: 52px;
+      padding: 2px 5px;
+      font-size: 11px;
+      font-family: ui-monospace, Menlo, Monaco, Consolas, monospace;
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: 4px;
+      color: var(--text-main);
+      text-align: center;
+      outline: none;
+    }
+    .dim-input:focus {
+      border-color: var(--accent);
+    }
+    .dim-sep {
+      color: var(--text-muted);
+      font-size: 10px;
+    }
+    .icon-toggle-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      background: transparent;
+      border: 1px solid var(--border);
+      color: var(--text-muted);
+      cursor: pointer;
+      padding: 3px 8px;
+      border-radius: 4px;
+      font-size: 11px;
+      font-weight: 500;
+      transition: all 0.15s ease;
+    }
+    .icon-toggle-btn:hover {
+      background: var(--bg-card);
+      color: var(--text-main);
+    }
+    .icon-toggle-btn.active {
+      background: var(--bg-card);
+      border-color: var(--accent);
+      color: var(--accent);
+      font-weight: 600;
+    }
+    .viewport-spec-badge {
+      font-family: ui-monospace, Menlo, Monaco, Consolas, monospace;
+      font-size: 10px;
+      font-weight: 600;
+      padding: 2px 7px;
+      background: rgba(255, 255, 255, 0.06);
+      border-radius: 4px;
+      color: var(--text-muted);
+      letter-spacing: 0.2px;
+      margin-left: auto;
+    }
+    .overflow-badge {
+      font-family: ui-monospace, Menlo, Monaco, Consolas, monospace;
+      font-size: 10px;
+      font-weight: 700;
+      padding: 2px 7px;
+      margin-left: 6px;
+      background: rgba(239, 68, 68, 0.16);
+      border: 1px solid rgba(239, 68, 68, 0.45);
+      border-radius: 4px;
+      color: #fca5a5;
+      letter-spacing: 0.2px;
+      align-items: center;
+      gap: 4px;
+    }
+    #studio-stage {
+      width: 100%;
+      height: 100%;
+      flex: 1;
+      display: flex;
+      gap: 16px;
+      overflow: hidden;
+      min-height: 0;
+      align-items: stretch;
+      justify-content: center;
+    }
+    #studio-stage.stage-canvas #canvas-wrapper {
+      display: flex;
+      flex: 1;
+      width: 100%;
+      height: 100%;
+    }
+    #studio-stage.stage-canvas #editor-wrapper {
+      display: none !important;
+    }
+    #studio-stage.stage-code #canvas-wrapper {
+      display: none !important;
+    }
+    #studio-stage.stage-code #editor-wrapper {
+      display: flex !important;
+      flex: 1;
+      width: 100%;
+      max-width: 100%;
+      height: 100%;
+    }
+    #studio-stage.stage-split #canvas-wrapper {
+      display: flex;
+      flex: 1 1 50%;
+      max-width: 50%;
+      height: 100%;
+    }
+    #studio-stage.stage-split #editor-wrapper {
+      display: flex !important;
+      flex: 1 1 50%;
+      max-width: 50%;
+      height: 100%;
+    }
+    #canvas-wrapper {
+      width: 100%;
+      height: 100%;
+      max-width: 100%;
+      background: var(--bg-workspace, #0c1017);
+      background-image: radial-gradient(rgba(255, 255, 255, 0.08) 1px, transparent 1px);
+      background-size: 20px 20px;
+      border-radius: 8px;
+      box-shadow: inset 0 0 0 1px var(--border);
+      overflow: auto;
+      display: flex;
+      align-items: flex-start;
+      justify-content: center;
+      padding: 24px;
+      box-sizing: border-box;
+      position: relative;
+    }
+    #canvas-scaler {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      transform-origin: top center;
+      transition: transform 0.18s cubic-bezier(0.16, 1, 0.3, 1);
+      margin: auto;
+    }
+    #device-shell {
+      position: relative;
+      display: flex;
+      flex-direction: column;
+      background: #ffffff;
+      box-shadow: 0 20px 40px -10px rgba(0, 0, 0, 0.6);
+      transition: width 0.22s cubic-bezier(0.16, 1, 0.3, 1), height 0.22s cubic-bezier(0.16, 1, 0.3, 1), border-radius 0.2s ease, padding 0.2s ease;
+      box-sizing: border-box;
+    }
+    #device-shell.device-frameless {
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      padding: 0;
+      overflow: hidden;
+    }
+    #device-shell.device-responsive {
+      width: 100%;
+      height: 100%;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      padding: 0;
+      overflow: hidden;
+    }
+    #device-shell.device-frame-active {
+      background: #181d27;
+      box-shadow: 0 0 0 3px #2d3442, 0 0 0 6px #0f131a, 0 25px 60px -12px rgba(0, 0, 0, 0.85);
+      border: 1px solid rgba(255, 255, 255, 0.15);
+    }
+    #device-shell.device-frame-active.device-mobile {
+      border-radius: 46px;
+      padding: 12px;
+    }
+    #device-shell.device-frame-active.device-tablet {
+      border-radius: 28px;
+      padding: 14px;
+    }
+    #device-shell.device-frame-active.device-desktop {
+      border-radius: 12px;
+      padding: 10px 10px 18px 10px;
+    }
+    #device-shell.device-frame-active #preview-frame {
+      border-radius: 36px;
+    }
+    #device-shell.device-frame-active.device-tablet #preview-frame {
+      border-radius: 18px;
+    }
+    #device-shell.device-frame-active.device-desktop #preview-frame {
+      border-radius: 6px;
+    }
+    #preview-frame {
+      width: 100%;
+      height: 100%;
+      border: none;
+      background: #ffffff;
+      flex: 1;
+      display: block;
+    }
+    .device-notch {
+      display: none;
+      position: absolute;
+      top: 18px;
+      left: 50%;
+      transform: translateX(-50%);
+      width: 90px;
+      height: 24px;
+      background: #000000;
+      border-radius: 14px;
+      z-index: 100;
+      align-items: center;
+      justify-content: space-between;
+      padding: 0 10px;
+      pointer-events: none;
+      box-shadow: 0 2px 4px rgba(0, 0, 0, 0.4);
+    }
+    .device-notch .notch-camera {
+      width: 10px;
+      height: 10px;
+      background: #0d121c;
+      border-radius: 50%;
+      border: 1px solid rgba(255, 255, 255, 0.15);
+    }
+    .device-notch .notch-speaker {
+      width: 32px;
+      height: 3px;
+      background: #1e2533;
+      border-radius: 2px;
+    }
+    .device-home-bar {
+      display: none;
+      position: absolute;
+      bottom: 18px;
+      left: 50%;
+      transform: translateX(-50%);
+      width: 110px;
+      height: 4px;
+      background: rgba(255, 255, 255, 0.5);
+      border-radius: 3px;
+      z-index: 100;
+      pointer-events: none;
+    }
+    #device-shell.device-frame-active.device-mobile .device-notch,
+    #device-shell.device-frame-active.device-mobile .device-home-bar {
+      display: flex;
+    }
+    #device-shell.device-frame-active.device-mobile.device-landscape .device-notch {
+      top: 50%;
+      left: 18px;
+      transform: translateY(-50%) rotate(90deg);
+    }
+    #device-shell.device-frame-active.device-mobile.device-landscape .device-home-bar {
+      bottom: 50%;
+      left: auto;
+      right: 18px;
+      transform: translateY(50%) rotate(90deg);
+    }
+    #editor-wrapper {
+      display: flex;
+      flex-direction: column;
+      background: #090d16;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      box-shadow: 0 20px 30px -10px rgba(0, 0, 0, 0.6);
+      overflow: hidden;
+      position: relative;
+    }
+    .editor-header {
+      height: 38px;
+      min-height: 38px;
+      background: var(--bg-panel);
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 0 12px;
+      gap: 8px;
+    }
+    .editor-title-row {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .editor-tab-pill {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 12px;
+      font-family: ui-monospace, Menlo, Monaco, Consolas, monospace;
+      color: var(--text-main);
+      padding: 3px 8px;
+      background: var(--bg-card);
+      border-radius: 4px;
+      border: 1px solid var(--border);
+    }
+    .editor-actions {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .btn-sm {
+      padding: 3px 8px;
+      font-size: 11px;
+    }
+    .btn-primary {
+      background: var(--accent);
+      color: #0f172a;
+      border-color: var(--accent);
+      font-weight: 600;
+    }
+    .btn-primary:hover {
+      opacity: 0.9;
+    }
+    .diag-badge-clean {
+      font-size: 11px;
+      color: var(--success);
+      background: rgba(16, 185, 129, 0.12);
+      border: 1px solid rgba(16, 185, 129, 0.3);
+      padding: 2px 8px;
+      border-radius: 4px;
+      font-family: monospace;
+    }
+    .diag-badge-error {
+      font-size: 11px;
+      color: var(--danger);
+      background: rgba(239, 68, 68, 0.12);
+      border: 1px solid rgba(239, 68, 68, 0.3);
+      padding: 2px 8px;
+      border-radius: 4px;
+      font-family: monospace;
+      cursor: pointer;
+    }
+    .editor-body {
+      flex: 1;
+      display: flex;
+      min-height: 0;
+      position: relative;
+      overflow: hidden;
+      background: #090d16;
+    }
+    .editor-gutter {
+      width: 44px;
+      min-width: 44px;
+      background: #0d1322;
+      border-right: 1px solid var(--border);
+      color: #475569;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: 12px;
+      line-height: 20px;
+      padding: 12px 6px;
+      text-align: right;
+      user-select: none;
+      overflow: hidden;
+      box-sizing: border-box;
+      white-space: pre;
+    }
+    .editor-content-area {
+      flex: 1;
+      position: relative;
+      height: 100%;
+      min-width: 0;
+      overflow: hidden;
+    }
+    .editor-highlight, .editor-textarea {
+      position: absolute;
+      top: 0;
+      left: 0;
+      width: 100%;
+      height: 100%;
+      margin: 0;
+      padding: 12px;
+      box-sizing: border-box;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: 13px;
+      line-height: 20px;
+      tab-size: 2;
+      white-space: pre;
+      word-wrap: normal;
+    }
+    .editor-highlight {
+      pointer-events: none;
+      overflow: hidden;
+      color: #f8fafc;
+      background: transparent;
+      border: none;
+      z-index: 1;
+    }
+    .editor-highlight code {
+      font-family: inherit;
+      font-size: inherit;
+      line-height: inherit;
+    }
+    .editor-textarea {
+      color: transparent;
+      caret-color: #38bdf8;
+      background: transparent;
+      border: none;
+      outline: none;
+      resize: none;
+      overflow: auto;
+      z-index: 2;
+    }
+    .editor-footer {
+      padding: 6px 12px;
+      background: #1e1115;
+      border-top: 1px solid #7f1d1d;
+      color: #fca5a5;
+      font-size: 11px;
+      font-family: monospace;
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .inspector-scroll {
+      flex: 1;
+      overflow-y: auto;
+    }
+    .field-row {
+      margin-bottom: 10px;
+    }
+    .field-label {
+      display: block;
+      font-size: 11px;
+      color: var(--text-muted);
+      margin-bottom: 4px;
+      font-weight: 500;
+    }
+    .field-input, .field-select {
+      width: 100%;
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      color: var(--text-main);
+      padding: 6px 8px;
+      border-radius: 4px;
+      font-size: 12px;
+      font-family: inherit;
+    }
+    .field-input:focus, .field-select:focus {
+      outline: none;
+      border-color: var(--accent);
+    }
+    .field-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 8px;
+    }
+    .danger-btn {
+      width: 100%;
+      background: #450a0a;
+      border: 1px solid #7f1d1d;
+      color: #fca5a5;
+      padding: 6px 12px;
+      border-radius: 4px;
+      cursor: pointer;
+      font-size: 12px;
+      transition: all 0.15s ease;
+    }
+    .danger-btn:hover {
+      background: #7f1d1d;
+      color: #fee2e2;
+    }
+    .empty-state {
+      padding: 24px 16px;
+      text-align: center;
+      color: var(--text-muted);
+      font-size: 12px;
+    }
+    .inspector-tab-bar {
+      display: flex;
+      border-bottom: 1px solid var(--border);
+      background: var(--bg-panel);
+    }
+    .inspector-tab-btn {
+      flex: 1;
+      padding: 8px 12px;
+      font-size: 12px;
+      font-weight: 500;
+      color: var(--text-muted);
+      background: transparent;
+      border: none;
+      cursor: pointer;
+      border-bottom: 2px solid transparent;
+      transition: all 0.15s ease;
+    }
+    .inspector-tab-btn:hover {
+      color: var(--text-main);
+    }
+    .inspector-tab-btn.active {
+      color: var(--accent);
+      border-bottom-color: var(--accent);
+      font-weight: 600;
+      background: rgba(56, 189, 248, 0.05);
+    }
+    .state-item-card {
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 10px;
+      margin-bottom: 8px;
+    }
+    .state-item-header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      margin-bottom: 6px;
+    }
+    .state-key-name {
+      font-size: 12px;
+      font-weight: 600;
+      font-family: monospace;
+      color: var(--accent);
+    }
+    .state-type-badge {
+      font-size: 10px;
+      padding: 1px 6px;
+      border-radius: 4px;
+      background: rgba(148, 163, 184, 0.1);
+      color: var(--text-muted);
+    }
+    .action-presets-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      margin-top: 6px;
+    }
+    .action-preset-btn {
+      background: rgba(56, 189, 248, 0.1);
+      border: 1px solid rgba(56, 189, 248, 0.25);
+      color: var(--accent);
+      padding: 3px 8px;
+      border-radius: 4px;
+      font-size: 11px;
+      cursor: pointer;
+      font-family: monospace;
+      transition: all 0.15s ease;
+    }
+    .action-preset-btn:hover {
+      background: var(--accent);
+      color: #0f172a;
+      border-color: var(--accent);
+    }
+    .color-picker-row {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .color-picker-input {
+      -webkit-appearance: none;
+      -moz-appearance: none;
+      appearance: none;
+      width: 32px;
+      height: 32px;
+      padding: 0;
+      border: 1px solid var(--border);
+      border-radius: 4px;
+      cursor: pointer;
+      background: transparent;
+    }
+    .color-picker-input::-webkit-color-swatch-wrapper {
+      padding: 0;
+    }
+    .color-picker-input::-webkit-color-swatch {
+      border: none;
+      border-radius: 3px;
+    }
+    .color-picker-input::-moz-color-swatch {
+      border: none;
+      border-radius: 3px;
+    }
+    .theme-save-btn {
+      width: 100%;
+      background: var(--accent);
+      color: #0f172a;
+      border: none;
+      padding: 8px 12px;
+      border-radius: 6px;
+      font-weight: 600;
+      font-size: 12px;
+      cursor: pointer;
+      transition: all 0.15s ease;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+    }
+    .theme-save-btn:hover {
+      opacity: 0.9;
+      transform: translateY(-1px);
+    }
+    .range-slider-row {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .range-slider-input {
+      flex: 1;
+      accent-color: var(--accent);
+    }
+    .range-val-badge {
+      font-size: 11px;
+      font-family: monospace;
+      color: var(--accent);
+      min-width: 36px;
+      text-align: right;
+    /* Multi-Page Route Navigation */
+    .route-nav-bar {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      margin-bottom: 8px;
+      font-size: 11px;
+      overflow-x: auto;
+      padding: 2px 0;
+      width: 100%;
+    }
+    .route-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      background: var(--bg-panel);
+      border: 1px solid var(--border);
+      border-radius: 4px;
+      padding: 3px 8px;
+      font-size: 11px;
+      color: var(--text-muted);
+      cursor: pointer;
+      transition: all 0.15s ease;
+      font-family: ui-monospace, Menlo, Monaco, Consolas, monospace;
+      white-space: nowrap;
+    }
+    .route-pill:hover {
+      color: var(--text-main);
+      border-color: var(--text-muted);
+    }
+    .route-pill.active {
+      background: var(--bg-card);
+      border-color: var(--accent);
+      color: var(--accent);
+      font-weight: 600;
+    }
+    .route-add-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 3px;
+      background: transparent;
+      border: 1px dashed var(--border);
+      border-radius: 4px;
+      padding: 3px 8px;
+      font-size: 11px;
+      color: var(--text-muted);
+      cursor: pointer;
+      transition: all 0.15s ease;
+      white-space: nowrap;
+    }
+    .route-add-btn:hover {
+      border-color: var(--accent);
+      color: var(--accent);
+    }
+
+    /* State Timeline & Time-Travel Debugger */
+    .timeline-controls-bar {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      padding: 8px 10px;
+      background: var(--bg-card);
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      margin-bottom: 12px;
+    }
+    .timeline-ctrl-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+    }
+    .timeline-btn {
+      background: transparent;
+      border: 1px solid var(--border);
+      color: var(--text-muted);
+      border-radius: 4px;
+      padding: 3px 8px;
+      font-size: 11px;
+      font-weight: 500;
+      cursor: pointer;
+      transition: all 0.15s ease;
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+    }
+    .timeline-btn:hover {
+      color: var(--text-main);
+      background: rgba(255, 255, 255, 0.05);
+      border-color: var(--text-muted);
+    }
+    .timeline-btn.active {
+      background: var(--accent);
+      color: #0f172a;
+      border-color: var(--accent);
+      font-weight: 600;
+    }
+    .timeline-btn:disabled {
+      opacity: 0.4;
+      cursor: not-allowed;
+    }
+    .timeline-scrubber {
+      width: 100%;
+      accent-color: var(--accent);
+      cursor: pointer;
+      height: 4px;
+    }
+    .rec-indicator {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      font-size: 10px;
+      font-weight: 700;
+      color: #ef4444;
+      letter-spacing: 0.5px;
+    }
+    .rec-dot {
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      background: #ef4444;
+      display: inline-block;
+      animation: pulse-rec 1.2s infinite ease-in-out;
+    }
+    @keyframes pulse-rec {
+      0% { transform: scale(0.9); opacity: 0.6; }
+      50% { transform: scale(1.3); opacity: 1; }
+      100% { transform: scale(0.9); opacity: 0.6; }
+    }
+
+    /* Motion timeline editor (GAP-MOT-02) */
+    .panel-group { margin-bottom: 14px; }
+    .panel-group-title {
+      font-size: 10px;
+      text-transform: uppercase;
+      letter-spacing: 0.6px;
+      color: var(--text-muted);
+      margin-bottom: 6px;
+      font-weight: 700;
+    }
+    .pb-btn {
+      background: transparent;
+      border: 1px solid var(--border);
+      color: var(--text-muted);
+      border-radius: 4px;
+      padding: 3px 9px;
+      font-size: 11px;
+      cursor: pointer;
+    }
+    .pb-btn:hover { color: var(--text-main); border-color: var(--text-muted); }
+    .pb-btn.primary { background: var(--accent); color: #0f172a; border-color: var(--accent); font-weight: 600; }
+    .motion-playhead-row { padding: 6px 0; }
+    .motion-playhead-row input[type="range"] { accent-color: var(--accent); }
+    .motion-kf-card {
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 6px 8px;
+      margin-bottom: 6px;
+      background: var(--bg-card);
+    }
+    .motion-kf-prop { display: flex; gap: 6px; margin-top: 4px; }
+    .motion-kf-prop .field-input { flex: 1; }
+    .motion-preview-code {
+      background: #0b1220;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 8px;
+      font-size: 10px;
+      color: #93c5fd;
+      white-space: pre-wrap;
+      max-height: 160px;
+      overflow: auto;
+    }
+    .timeline-stream {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      margin-top: 8px;
+    }
+    .timeline-card {
+      padding: 8px 10px;
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      cursor: pointer;
+      transition: all 0.15s ease;
+      position: relative;
+    }
+    .timeline-card:hover {
+      border-color: var(--text-muted);
+      transform: translateX(2px);
+    }
+    .timeline-card.active {
+      border-color: var(--accent);
+      background: rgba(56, 189, 248, 0.08);
+      box-shadow: 0 0 0 1px var(--accent);
+    }
+    .timeline-card.active::before {
+      content: '';
+      position: absolute;
+      left: 0;
+      top: 0;
+      bottom: 0;
+      width: 3px;
+      background: var(--accent);
+      border-radius: 6px 0 0 6px;
+    }
+    .timeline-card-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 4px;
+    }
+    .timeline-step-badge {
+      font-size: 10px;
+      font-weight: 700;
+      font-family: ui-monospace, Menlo, Monaco, Consolas, monospace;
+      padding: 1px 5px;
+      border-radius: 3px;
+      background: rgba(255, 255, 255, 0.08);
+      color: var(--text-main);
+    }
+    .timeline-time {
+      font-size: 10px;
+      color: var(--text-muted);
+      font-family: ui-monospace, Menlo, Monaco, Consolas, monospace;
+    }
+    .timeline-action {
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--accent);
+      font-family: ui-monospace, Menlo, Monaco, Consolas, monospace;
+      word-break: break-all;
+    }
+    .timeline-diff-tag {
+      font-size: 10px;
+      font-family: ui-monospace, Menlo, Monaco, Consolas, monospace;
+      color: #4ade80;
+      background: rgba(74, 222, 128, 0.1);
+      padding: 2px 6px;
+      border-radius: 3px;
+      display: inline-block;
+      margin-top: 4px;
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <span>Nova Studio</span>
+      <span class="brand-badge">Visual Engine</span>
+      <span class="file-pill">ENTRYHTML</span>
+    </div>
+
+    <div class="toolbar-group">
+      <button class="btn" id="btn-undo" title="Undo (Ctrl+Z)" disabled>Undo</button>
+      <button class="btn" id="btn-redo" title="Redo (Ctrl+Y)" disabled>Redo</button>
+      <button class="btn" id="btn-refresh" title="Reload Canvas">Reload</button>
+      <button class="btn" id="btn-assets" onclick="openAssetsPanel()" title="Project assets — import, insert, remove">Assets</button>
+  <button class="btn" id="btn-design" onclick="openDesignPanel()" title="Design — fonts, palette, gradient">Design</button>
+      <button class="btn" id="btn-lqip" onclick="toggleLqip()" title="Blur-up placeholders in the preview (LQIP)">LQIP: on</button>
+    </div>
+
+    <div class="toolbar-group">
+      <div class="mem-badge" id="mem-badge" title="Process RSS Memory vs 100 MB Budget">
+        <span class="mem-indicator" id="mem-indicator"></span>
+        <span id="mem-text">RSS: -- MB / 100 MB</span>
+      </div>
+      <div class="mem-badge" id="job-badge" title="Pipeline worker status (GAP-RT-01 Phase C)">
+        <span class="mem-indicator" id="job-indicator"></span>
+        <span id="job-text">pipeline: idle</span>
+      </div>
+      <div class="mem-badge" id="gov-badge" title="Memory governor (RT-02) — thins caches under pressure">
+        <span class="mem-indicator" id="gov-indicator"></span>
+        <span id="gov-text">memory: normal</span>
+      </div>
+    </div>
+  </header>
+
+  <div class="workspace">
+    <aside class="sidebar">
+      <div class="panel-section">
+        <div class="panel-section-title">Element Palette</div>
+        <div class="palette-grid">
+          <button class="palette-btn" draggable="true" ondragstart="startPaletteDrag(event, 'View')" ondragend="endDrag(event)" onclick="insertElement('View')">+ View</button>
+          <button class="palette-btn" draggable="true" ondragstart="startPaletteDrag(event, 'Text')" ondragend="endDrag(event)" onclick="insertElement('Text')">+ Text</button>
+          <button class="palette-btn" draggable="true" ondragstart="startPaletteDrag(event, 'Button')" ondragend="endDrag(event)" onclick="insertElement('Button')">+ Button</button>
+          <button class="palette-btn" draggable="true" ondragstart="startPaletteDrag(event, 'Image')" ondragend="endDrag(event)" onclick="insertElement('Image')">+ Image</button>
+          <button class="palette-btn" draggable="true" ondragstart="startPaletteDrag(event, 'If')" ondragend="endDrag(event)" onclick="insertElement('If')">+ If</button>
+          <button class="palette-btn" draggable="true" ondragstart="startPaletteDrag(event, 'For')" ondragend="endDrag(event)" onclick="insertElement('For')">+ For</button>
+          <button class="palette-btn" draggable="true" ondragstart="startPaletteDrag(event, 'Container')" ondragend="endDrag(event)" onclick="insertElement('Container')">+ Container</button>
+          <button class="palette-btn" draggable="true" ondragstart="startPaletteDrag(event, 'Card')" ondragend="endDrag(event)" onclick="insertElement('Card')">+ Card</button>
+          <button class="palette-btn" draggable="true" ondragstart="startPaletteDrag(event, 'Grid')" ondragend="endDrag(event)" onclick="insertElement('Grid')">+ Grid</button>
+          <button class="palette-btn" draggable="true" ondragstart="startPaletteDrag(event, 'Section')" ondragend="endDrag(event)" onclick="insertElement('Section')">+ Section</button>
+          <button class="palette-btn" draggable="true" ondragstart="startPaletteDrag(event, 'Nav')" ondragend="endDrag(event)" onclick="insertElement('Nav')">+ Nav</button>
+          <button class="palette-btn" draggable="true" ondragstart="startPaletteDrag(event, 'Heading')" ondragend="endDrag(event)" onclick="insertElement('Heading')">+ Heading</button>
+          <button class="palette-btn" draggable="true" ondragstart="startPaletteDrag(event, 'Link')" ondragend="endDrag(event)" onclick="insertElement('Link')">+ Link</button>
+          <button class="palette-btn" draggable="true" ondragstart="startPaletteDrag(event, 'List')" ondragend="endDrag(event)" onclick="insertElement('List')">+ List</button>
+          <button class="palette-btn" draggable="true" ondragstart="startPaletteDrag(event, 'Item')" ondragend="endDrag(event)" onclick="insertElement('Item')">+ Item</button>
+          <button class="palette-btn" draggable="true" ondragstart="startPaletteDrag(event, 'Form')" ondragend="endDrag(event)" onclick="insertElement('Form')">+ Form</button>
+          <button class="palette-btn" draggable="true" ondragstart="startPaletteDrag(event, 'Label')" ondragend="endDrag(event)" onclick="insertElement('Label')">+ Label</button>
+          <button class="palette-btn" draggable="true" ondragstart="startPaletteDrag(event, 'Input')" ondragend="endDrag(event)" onclick="insertElement('Input')">+ Input</button>
+          <button class="palette-btn" draggable="true" ondragstart="startPaletteDrag(event, 'Textarea')" ondragend="endDrag(event)" onclick="insertElement('Textarea')">+ Textarea</button>
+          <button class="palette-btn" draggable="true" ondragstart="startPaletteDrag(event, 'Select')" ondragend="endDrag(event)" onclick="insertElement('Select')">+ Select</button>
+          <button class="palette-btn" draggable="true" ondragstart="startPaletteDrag(event, 'Table')" ondragend="endDrag(event)" onclick="insertElement('Table')">+ Table</button>
+<button class="palette-btn" draggable="true" ondragstart="startPaletteDrag(event, 'Video')" ondragend="endDrag(event)" onclick="insertElement('Video')">+ Video</button>
+<button class="palette-btn" draggable="true" ondragstart="startPaletteDrag(event, 'Audio')" ondragend="endDrag(event)" onclick="insertElement('Audio')">+ Audio</button>
+<button class="palette-btn" draggable="true" ondragstart="startPaletteDrag(event, 'Svg')" ondragend="endDrag(event)" onclick="insertElement('Svg')">+ Svg</button>
+        </div>
+      </div>
+
+      <div class="panel-section" id="library-section" style="display: none;">
+        <div class="panel-section-title">
+          <label class="btn" style="padding:2px 8px; font-size:11px; cursor:pointer; gap:4px;" onclick="toggleLibrarySection()" id="library-toggle">▸ Library</label>
+          <span></span>
+        </div>
+        <div id="library-content" style="display: none;">
+          <input id="library-search" type="search" placeholder="Search library..." oninput="renderLibraryGrid(this.value)" style="width:100%; padding:6px 10px; margin-bottom:8px; border-radius:6px; border:1px solid var(--border); background:var(--bg-card); color:var(--text-main); font-size:12px; box-sizing:border-box;" />
+          <div class="palette-grid" id="library-grid"></div>
+        </div>
+      </div>
+
+      <div class="panel-section" id="custom-palette-section" style="display: none;">
+        <div class="panel-section-title">Custom Components</div>
+        <div class="palette-grid" id="custom-palette-grid"></div>
+      </div>
+
+      <div class="panel-section" style="padding-bottom: 4px;">
+        <div class="panel-section-title">Component Tree</div>
+      </div>
+      <div class="tree-scroll" id="tree-container">
+        <div class="empty-state">Loading document hierarchy...</div>
+      </div>
+    </aside>
+
+    <main class="canvas-container">
+      <div class="route-nav-bar" id="route-nav-bar">
+        <span style="font-size:11px; color:var(--text-muted); font-weight:600; margin-right:4px;">Route:</span>
+        <div id="route-pills-container" style="display:flex; align-items:center; gap:4px; flex-wrap:wrap;">
+          <button class="route-pill active" onclick="switchRoute('/')" data-route="/">/ (ENTRYHTML)</button>
+        </div>
+        <button class="route-add-btn" onclick="promptNewRoute()" title="Create new page route">+ Page</button>
+      </div>
+
+      <div class="viewport-bar">
+        <div class="viewport-group">
+          <span>View:</span>
+          <button class="view-mode-btn" id="btn-view-canvas" onclick="setViewMode('canvas', this)" title="Preview canvas only (Ctrl+2)">Browser (Ctrl+2)</button>
+          <button class="view-mode-btn active" id="btn-view-split" onclick="setViewMode('split', this)" title="Code in one bar, browser in the other (Ctrl+3)">Code + Browser (Ctrl+3)</button>
+          <button class="view-mode-btn" id="btn-view-code" onclick="setViewMode('code', this)" title="Full in-studio code editor (Ctrl+1)">Code (Ctrl+1)</button>
+        </div>
+        <div class="viewport-divider"></div>
+        <div class="viewport-group" id="viewport-size-group">
+          <select id="device-preset-select" class="viewport-select" onchange="setDevicePreset(this.value)" title="Choose Device Preset">
+            <option value="responsive">Responsive (100%)</option>
+            <option value="desktop-1440">Desktop (1440 × 900)</option>
+            <option value="ipad-pro">iPad Pro (1024 × 1366)</option>
+            <option value="ipad-air">iPad Air (768 × 1024)</option>
+            <option value="iphone-16-pro">iPhone 16 Pro (393 × 852)</option>
+            <option value="iphone-se">iPhone SE (375 × 667)</option>
+            <option value="pixel-8">Pixel 8 (412 × 915)</option>
+            <option value="custom">Custom...</option>
+          </select>
+
+          <div class="bp-pills-group" id="bp-pills-group">
+            <button class="bp-pill" data-bp="xs" onclick="setBreakpoint('xs')" title="Extra Small (&lt;640px)">XS</button>
+            <button class="bp-pill" data-bp="sm" onclick="setBreakpoint('sm')" title="Small (640px)">SM</button>
+            <button class="bp-pill" data-bp="md" onclick="setBreakpoint('md')" title="Medium (768px)">MD</button>
+            <button class="bp-pill" data-bp="lg" onclick="setBreakpoint('lg')" title="Large (1024px)">LG</button>
+            <button class="bp-pill" data-bp="xl" onclick="setBreakpoint('xl')" title="Extra Large (1280px)">XL</button>
+            <button class="bp-pill" data-bp="2xl" onclick="setBreakpoint('2xl')" title="2X Large (1536px)">2XL</button>
+          </div>
+
+          <div class="dim-inputs-group">
+            <input type="number" id="dim-w" class="dim-input" value="100" min="200" max="3840" onchange="onCustomDimensionChange()" oninput="onCustomDimensionInput()" title="Width (px)">
+            <span class="dim-sep">×</span>
+            <input type="number" id="dim-h" class="dim-input" value="100" min="200" max="2560" onchange="onCustomDimensionChange()" oninput="onCustomDimensionInput()" title="Height (px)">
+          </div>
+
+          <button class="icon-toggle-btn" id="btn-orientation-toggle" onclick="toggleOrientation()" title="Rotate (Portrait / Landscape)">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21.5 2v6h-6M21.34 15.57a10 10 0 1 1-.57-8.38l5.67-5.67"/></svg>
+          </button>
+
+          <button class="icon-toggle-btn active" id="btn-device-frame-toggle" onclick="toggleDeviceFrame()" title="Toggle Realistic Device Hardware Frame">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="5" y="2" width="14" height="20" rx="2" ry="2"></rect><line x1="12" y1="18" x2="12.01" y2="18"></line></svg>
+            <span>Frame</span>
+          </button>
+
+          <div class="viewport-divider"></div>
+
+          <div class="zoom-group">
+            <select id="canvas-zoom-select" class="viewport-select" onchange="setZoom(this.value)" title="Canvas Zoom Level">
+              <option value="fit" selected>Fit</option>
+              <option value="0.5">50%</option>
+              <option value="0.75">75%</option>
+              <option value="1">100%</option>
+              <option value="1.25">125%</option>
+            </select>
+          </div>
+
+          <span id="viewport-spec-badge" class="viewport-spec-badge">Responsive • 100%</span>
+          <span id="overflow-badge" class="overflow-badge" style="display:none;" title="Preview content overflows the simulated viewport">Overflow</span>
+        </div>
+      </div>
+
+      <div id="studio-stage" class="stage-split">
+        <div id="canvas-wrapper">
+          <div id="canvas-scaler">
+            <div id="device-shell" class="device-frameless device-responsive">
+              <div id="device-hardware-notch" class="device-notch">
+                <span class="notch-camera"></span>
+                <span class="notch-speaker"></span>
+              </div>
+              <iframe id="preview-frame" src="/" title="Nova Preview Canvas" sandbox="allow-scripts allow-same-origin allow-forms"></iframe>
+              <div id="device-hardware-home-bar" class="device-home-bar"></div>
+            </div>
+          </div>
+        </div>
+
+        <div id="editor-wrapper">
+          <div class="editor-header">
+            <div class="editor-title-row">
+              <span class="editor-tab-pill">
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path><polyline points="14 2 14 8 20 8"></polyline></svg>
+                <span id="editor-filename">ENTRYHTML</span>
+                <span id="editor-dirty-indicator" style="display: none; color: var(--accent); margin-left: 2px;">*</span>
+              </span>
+              <select id="editor-component-select" class="field-select" style="width: auto; padding: 2px 6px; font-size: 11px; height: 24px;" onchange="switchEditorComponent(this.value)">
+                <option value="APPHTML">ENTRYHTML</option>
+              </select>
+            </div>
+            <div class="editor-actions">
+              <span id="editor-diagnostics-badge" class="diag-badge-clean">0 Errors</span>
+              <button class="btn btn-sm" id="btn-revert-code" onclick="revertEditorSource()" title="Discard changes and reload from disk">Revert</button>
+              <button class="btn btn-sm btn-primary" id="btn-save-code" onclick="saveEditorSource()" title="Compile, Validate & Hot-Reload (Ctrl+S)">
+                <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="20 6 9 17 4 12"></polyline></svg>
+                Apply Code
+              </button>
+            </div>
+          </div>
+
+          <div class="editor-body">
+            <div class="editor-gutter" id="editor-gutter">1</div>
+            <div class="editor-content-area">
+              <pre class="editor-highlight" id="editor-highlight" aria-hidden="true"><code id="editor-code-display"></code></pre>
+              <textarea class="editor-textarea" id="editor-textarea" spellcheck="false" autocomplete="off" autocapitalize="off" placeholder="Write Nova DSL code here..."></textarea>
+            </div>
+          </div>
+
+          <div class="editor-footer" id="editor-footer" style="display: none;">
+            <div class="editor-error-msg" id="editor-error-msg"></div>
+          </div>
+
+          <div id="editor-conflict" style="display:none; border-top:1px solid var(--border); background: var(--bg-panel, #1e293b); padding:10px 12px;">
+            <div style="display:flex; align-items:center; gap:8px; margin-bottom:8px;">
+              <strong style="color: var(--accent, #f43f5e);">Source conflict</strong>
+              <span style="font-size:11px; color: var(--text-muted);">This file changed on disk while you were editing. Choose how to resolve it — nothing is overwritten silently.</span>
+            </div>
+            <div style="display:grid; grid-template-columns: 1fr 1fr 1fr; gap:8px; max-height:220px;">
+              <div>
+                <div style="font-size:10px; text-transform:uppercase; color:var(--text-muted); margin-bottom:4px;">Base (loaded)</div>
+                <pre id="conflict-base" style="margin:0; max-height:180px; overflow:auto; font-size:11px; background:#0f172a; padding:6px; border-radius:4px; white-space:pre-wrap;"></pre>
+              </div>
+              <div>
+                <div style="font-size:10px; text-transform:uppercase; color:var(--text-muted); margin-bottom:4px;">Yours (editor)</div>
+                <pre id="conflict-ours" style="margin:0; max-height:180px; overflow:auto; font-size:11px; background:#0f172a; padding:6px; border-radius:4px; white-space:pre-wrap;"></pre>
+              </div>
+              <div>
+                <div style="font-size:10px; text-transform:uppercase; color:var(--text-muted); margin-bottom:4px;">Disk (current)</div>
+                <pre id="conflict-theirs" style="margin:0; max-height:180px; overflow:auto; font-size:11px; background:#0f172a; padding:6px; border-radius:4px; white-space:pre-wrap;"></pre>
+              </div>
+            </div>
+            <div style="display:flex; gap:8px; margin-top:10px; justify-content:flex-end;">
+              <button class="btn btn-sm" id="btn-conflict-theirs" onclick="resolveSourceConflict('theirs')">Take Disk</button>
+              <button class="btn btn-sm" id="btn-conflict-merged" onclick="resolveSourceConflict('merged')">Use Merged</button>
+              <button class="btn btn-sm btn-primary" id="btn-conflict-mine" onclick="resolveSourceConflict('mine')">Keep Mine</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </main>
+
+    <aside class="sidebar inspector-sidebar">
+      <div class="inspector-tab-bar">
+        <button class="inspector-tab-btn active" id="tab-btn-properties" onclick="switchInspectorTab('properties')">Properties</button>
+        <button class="inspector-tab-btn" id="tab-btn-state" onclick="switchInspectorTab('state')">State & Props</button>
+        <button class="inspector-tab-btn" id="tab-btn-timeline" onclick="switchInspectorTab('timeline')">Timeline ⏱</button>
+        <button class="inspector-tab-btn" id="tab-btn-motion" onclick="switchInspectorTab('motion')">Motion ▶</button>
+        <button class="inspector-tab-btn" id="tab-btn-theme" onclick="switchInspectorTab('theme')">Theme & Tokens</button>
+      </div>
+
+      <div class="panel-section">
+        <div class="panel-section-title" id="inspector-section-title">Element Inspector</div>
+        <div id="inspector-header" style="font-size: 12px; color: var(--text-muted); font-family: monospace;">No element selected</div>
+      </div>
+
+      <div class="inspector-scroll" id="inspector-body">
+        <div class="empty-state">Select an element on canvas or tree to edit its properties & styles.</div>
+      </div>
+    </aside>
+  </div>
+
+  <script>
+    let activeDoc = null;
+    let selectedId = null;
+    let canUndo = false;
+    let canRedo = false;
+
+    let activeInspectorTab = 'properties';
+    let liveState = {};
+    let projectStateDefs = [];
+    let projectPropsDefs = [];
+
+    let customComponents = [];
+    const THEME_PRESETS = [{"name":"midnight","label":"Midnight","description":"The Nova default: deep navy with a cyan accent.","light":{"primaryColor":"#0284c7","secondaryColor":"#6366f1","accentColor":"#f59e0b","backgroundColor":"#f8fafc","surfaceColor":"#ffffff","textColor":"#0f172a","borderColor":"#e2e8f0","mutedColor":"#64748b","onPrimaryColor":"#ffffff"},"dark":{"primaryColor":"#38bdf8","secondaryColor":"#818cf8","accentColor":"#ec4899","backgroundColor":"#0f172a","surfaceColor":"#1e293b","textColor":"#f8fafc","borderColor":"#334155","mutedColor":"#94a3b8","onPrimaryColor":"#0f172a"}},{"name":"ocean","label":"Ocean","description":"Cool cyan and teal on a deep sea-blue background.","light":{"primaryColor":"#0369a1","secondaryColor":"#0284c7","accentColor":"#0d9488","backgroundColor":"#f0f9ff","surfaceColor":"#ffffff","textColor":"#0c4a6e","borderColor":"#bae6fd","mutedColor":"#0369a1","onPrimaryColor":"#ffffff"},"dark":{"primaryColor":"#22d3ee","secondaryColor":"#38bdf8","accentColor":"#2dd4bf","backgroundColor":"#082f49","surfaceColor":"#0c4a6e","textColor":"#ecfeff","borderColor":"#155e75","mutedColor":"#7dd3fc","onPrimaryColor":"#082f49"}},{"name":"forest","label":"Forest","description":"Emerald and lime on a quiet, natural dark green.","light":{"primaryColor":"#047857","secondaryColor":"#4d7c0f","accentColor":"#b45309","backgroundColor":"#f0fdf4","surfaceColor":"#ffffff","textColor":"#14532d","borderColor":"#bbf7d0","mutedColor":"#3f6212","onPrimaryColor":"#ffffff"},"dark":{"primaryColor":"#34d399","secondaryColor":"#a3e635","accentColor":"#fbbf24","backgroundColor":"#0b1f16","surfaceColor":"#132e22","textColor":"#ecfdf5","borderColor":"#1f4d38","mutedColor":"#86efac","onPrimaryColor":"#0b1f16"}},{"name":"sunset","label":"Sunset","description":"Warm orange and rose, with a gold accent.","light":{"primaryColor":"#c2410c","secondaryColor":"#be185d","accentColor":"#a16207","backgroundColor":"#fff7ed","surfaceColor":"#ffffff","textColor":"#431407","borderColor":"#fed7aa","mutedColor":"#9a3412","onPrimaryColor":"#ffffff"},"dark":{"primaryColor":"#fb923c","secondaryColor":"#f472b6","accentColor":"#facc15","backgroundColor":"#1c1017","surfaceColor":"#2b1a24","textColor":"#fff7ed","borderColor":"#5b2d3e","mutedColor":"#fdba74","onPrimaryColor":"#1c1017"}},{"name":"mono","label":"Mono","description":"A neutral greyscale preset for content-first pages.","light":{"primaryColor":"#171717","secondaryColor":"#525252","accentColor":"#737373","backgroundColor":"#fafafa","surfaceColor":"#ffffff","textColor":"#171717","borderColor":"#e5e5e5","mutedColor":"#737373","onPrimaryColor":"#ffffff"},"dark":{"primaryColor":"#e5e5e5","secondaryColor":"#a3a3a3","accentColor":"#737373","backgroundColor":"#0a0a0a","surfaceColor":"#171717","textColor":"#fafafa","borderColor":"#262626","mutedColor":"#a3a3a3","onPrimaryColor":"#0a0a0a"}}];
+    let currentTheme = 'dark';
+    let currentThemePreset = '';
+    let currentThemeTokens = {
+      primaryColor: '#38bdf8',
+      secondaryColor: '#818cf8',
+      accentColor: '#ec4899',
+      backgroundColor: '#0f172a',
+      borderRadius: '8px',
+      animation: {
+        enabled: false,
+        type: 'liquid-mesh',
+        speed: 12,
+        fluidity: 40
+      }
+    };
+
+    let activeDrag = null;
+
+    function themePresetByName(name) {
+      for (var i = 0; i < THEME_PRESETS.length; i++) {
+        if (THEME_PRESETS[i].name === name) return THEME_PRESETS[i];
+      }
+      return null;
+    }
+
+    function themePreviewMode() {
+      if (currentTheme === 'light') return 'light';
+      if (currentTheme === 'dark') return 'dark';
+      try {
+        return window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+      } catch (e) {
+        return 'dark';
+      }
+    }
+
+    function setThemeMode(mode) {
+      currentTheme = mode;
+      var preset = themePresetByName(currentThemePreset);
+      if (preset) {
+        currentThemeTokens = Object.assign({}, currentThemeTokens, preset[themePreviewMode()], {
+          animation: currentThemeTokens.animation
+        });
+      }
+      renderThemeInspector();
+    }
+
+    function applyThemePreset(name) {
+      var preset = themePresetByName(name);
+      if (!preset) return;
+      currentThemePreset = preset.name;
+      currentThemeTokens = Object.assign({}, currentThemeTokens, preset[themePreviewMode()], {
+        animation: currentThemeTokens.animation
+      });
+      renderThemeInspector();
+    }
+
+    function startPaletteDrag(e, elementType) {
+      activeDrag = { type: 'palette_insert', elementType };
+      if (e && e.dataTransfer) {
+        e.dataTransfer.setData('text/plain', elementType);
+        e.dataTransfer.effectAllowed = 'copy';
+      }
+      sendToPreview({ type: 'nova:parent_drag_start', drag: activeDrag });
+    }
+
+    function startNodeDrag(e, nodeId) {
+      activeDrag = { type: 'node_move', nodeId };
+      if (e && e.dataTransfer) {
+        e.dataTransfer.setData('text/plain', nodeId);
+        e.dataTransfer.effectAllowed = 'move';
+      }
+      sendToPreview({ type: 'nova:parent_drag_start', drag: activeDrag });
+    }
+
+    function endDrag(e) {
+      activeDrag = null;
+      document.querySelectorAll('.tree-node').forEach(n => {
+        n.classList.remove('dragging', 'drop-before', 'drop-after', 'drop-inside');
+      });
+      sendToPreview({ type: 'nova:parent_drag_end' });
+    }
+
+    const treeContainer = document.getElementById('tree-container');
+    const customPaletteSection = document.getElementById('custom-palette-section');
+    const customPaletteGrid = document.getElementById('custom-palette-grid');
+    const inspectorBody = document.getElementById('inspector-body');
+    const inspectorHeader = document.getElementById('inspector-header');
+    const inspectorSectionTitle = document.getElementById('inspector-section-title');
+    const tabBtnProperties = document.getElementById('tab-btn-properties');
+    const tabBtnState = document.getElementById('tab-btn-state');
+    const tabBtnTimeline = document.getElementById('tab-btn-timeline');
+    const tabBtnMotion = document.getElementById('tab-btn-motion');
+    const tabBtnTheme = document.getElementById('tab-btn-theme');
+    const routePillsContainer = document.getElementById('route-pills-container');
+    const previewFrame = document.getElementById('preview-frame');
+    // GAP-SEC-04 Phase B: with ?desktop=1 (the Tauri shell) the preview runs
+    // in its own window and origin; the Studio talks to it through the
+    // server relay instead of the embedded iframe.
+    const desktopPreview = /(?:\?|&)desktop=1(?:&|$)/.test(window.location.search);
+    if (desktopPreview) {
+      previewFrame.style.display = 'none';
+      const note = document.createElement('div');
+      note.id = 'desktop-preview-note';
+      note.style.cssText = 'position:absolute;inset:0;display:flex;align-items:center;justify-content:center;color:#94a3b8;font-size:0.9rem;text-align:center;padding:2rem;pointer-events:none;';
+      note.textContent = 'The preview is open in its own window. Click elements there to edit them here.';
+      if (previewFrame.parentElement) previewFrame.parentElement.appendChild(note);
+    }
+    function sendToPreview(msg) {
+      if (desktopPreview) {
+        fetch('/__nova_preview/send', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ role: 'studio', message: msg })
+        }).catch(function () {});
+        return;
+      }
+      if (previewFrame && previewFrame.contentWindow) {
+        previewFrame.contentWindow.postMessage(msg, '*');
+      }
+    }
+    if (desktopPreview) {
+      try {
+        const relay = new EventSource('/__nova_preview/events?role=studio');
+        relay.onmessage = function (event) {
+          let msg;
+          try { msg = JSON.parse(event.data); } catch (err) { return; }
+          if (msg.type === 'nova:overflow_result') {
+            applyOverflowBadge(!!msg.overX, !!msg.overY);
+            return;
+          }
+          // Reuse the iframe message handler verbatim: relay messages are
+          // dispatched as if they came from the embedded preview.
+          try {
+            window.dispatchEvent(new MessageEvent('message', {
+              data: msg,
+              origin: window.location.origin,
+              source: previewFrame.contentWindow
+            }));
+          } catch (err) {}
+        };
+      } catch (err) {}
+    }
+
+    function reloadPreview() {
+      if (desktopPreview) {
+        sendToPreview({ type: 'nova:reload' });
+        return;
+      }
+      if (previewFrame) previewFrame.src = previewFrame.src;
+    }
+
+    // Blur-up placeholders in the preview (LQIP): every local image of the
+    // preview asks the server for a tiny placeholder and shows it, on top of
+    // the dominant colour, until the real image has loaded.
+    const lqipSeen = new WeakSet();
+    let lqipEnabled = true;
+
+    function toggleLqip() {
+      lqipEnabled = !lqipEnabled;
+      const btn = document.getElementById('btn-lqip');
+      if (btn) btn.textContent = 'LQIP: ' + (lqipEnabled ? 'on' : 'off');
+      if (lqipEnabled) {
+        scanPreviewImages();
+      } else {
+        resetPreviewImages();
+      }
+    }
+
+    function resetPreviewImages() {
+      const frame = document.getElementById('preview-frame');
+      const doc = frame && frame.contentDocument;
+      if (!doc) return;
+      const images = doc.querySelectorAll('img');
+      for (let i = 0; i < images.length; i++) {
+        const img = images[i];
+        img.style.backgroundImage = '';
+        img.style.backgroundSize = '';
+        img.style.backgroundPosition = '';
+        img.style.backgroundRepeat = '';
+        img.style.backgroundColor = '';
+        img.style.opacity = '';
+        img.style.transition = '';
+        lqipSeen.delete(img);
+      }
+    }
+
+    function isRemoteImageSrc(src) {
+      return (
+        src.indexOf('http://') === 0 ||
+        src.indexOf('https://') === 0 ||
+        src.indexOf('//') === 0 ||
+        src.indexOf('data:') === 0 ||
+        src.indexOf('blob:') === 0
+      );
+    }
+
+    function applyBlurUp(img) {
+      if (!img || !lqipEnabled || lqipSeen.has(img)) return;
+      const src = img.getAttribute('src');
+      if (!src || isRemoteImageSrc(src)) return;
+      lqipSeen.add(img);
+      const projectPath = src.charAt(0) === '/' ? src.slice(1) : src;
+      fetch('/__nova_api/media/lqip', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ sourcePath: projectPath }),
+      })
+        .then(function (res) { return res.ok ? res.json() : null; })
+        .then(function (data) {
+          if (!data || !data.success || !data.lqip) return;
+          img.style.backgroundImage = 'url(' + data.lqip + ')';
+          img.style.backgroundSize = 'cover';
+          img.style.backgroundPosition = 'center';
+          img.style.backgroundRepeat = 'no-repeat';
+          img.style.backgroundColor = data.dominantColor || 'transparent';
+          img.style.transition = 'opacity 200ms ease-out';
+          if (img.complete) {
+            // Already loaded (or already failed): the placeholder must not
+            // hide it, otherwise a broken image would stay invisible.
+            img.style.opacity = '1';
+            return;
+          }
+          img.style.opacity = '0';
+          img.addEventListener('load', function () { img.style.opacity = '1'; }, { once: true });
+          img.addEventListener('error', function () { img.style.opacity = '1'; }, { once: true });
+        })
+        .catch(function () {
+          // The preview keeps the plain image when no placeholder is available.
+        });
+    }
+
+    function scanPreviewImages() {
+      const frame = document.getElementById('preview-frame');
+      const doc = frame && frame.contentDocument;
+      if (!doc) return;
+      const images = doc.querySelectorAll('img');
+      for (let i = 0; i < images.length; i++) applyBlurUp(images[i]);
+    }
+
+    if (previewFrame) {
+      previewFrame.addEventListener('load', () => {
+        setTimeout(() => { if (typeof detectPreviewOverflow === 'function') detectPreviewOverflow(); }, 60);
+        scanPreviewImages();
+        const doc = previewFrame.contentDocument;
+        if (doc && doc.body && !doc.body.__novaLqipObserver) {
+          // Images that are added while the preview is running get a
+          // placeholder as well.
+          const observer = new MutationObserver(function () { scanPreviewImages(); });
+          observer.observe(doc.body, { childList: true, subtree: true });
+          doc.body.__novaLqipObserver = true;
+        }
+      });
+      // The frame may already be loaded when the Studio is initialised.
+      scanPreviewImages();
+    }
+    const btnUndo = document.getElementById('btn-undo');
+    const btnRedo = document.getElementById('btn-redo');
+    const btnRefresh = document.getElementById('btn-refresh');
+    const memText = document.getElementById('mem-text');
+    const memIndicator = document.getElementById('mem-indicator');
+    const jobText = document.getElementById('job-text');
+    const jobIndicator = document.getElementById('job-indicator');
+    const govText = document.getElementById('gov-text');
+    const govIndicator = document.getElementById('gov-indicator');
+
+    let stateTimeline = [];
+    let currentTimeTravelIndex = -1;
+    let isTimelineRecording = true;
+    let isTimelinePlaying = false;
+    let timelinePlaybackTimer = null;
+
+    let projectRoutes = { '/': ENTRYJS };
+    let currentActiveRoute = '/';
+
+    let motionDoc = { animations: [] };
+  let currentFonts = [];
+    let selectedAnimIndex = -1;
+    let motionPreviewTimer = null;
+
+    let currentViewMode = 'split';
+    let activeEditorComponent = '';
+    let isEditorDirty = false;
+    let editorRawSource = '';
+    let editorBaseHash = '';
+    let pendingConflict = null;
+
+    const studioStage = document.getElementById('studio-stage');
+    const editorWrapper = document.getElementById('editor-wrapper');
+    const canvasWrapper = document.getElementById('canvas-wrapper');
+    const editorTextarea = document.getElementById('editor-textarea');
+    const editorHighlight = document.getElementById('editor-highlight');
+    const editorCodeDisplay = document.getElementById('editor-code-display');
+    const editorGutter = document.getElementById('editor-gutter');
+    const editorFilename = document.getElementById('editor-filename');
+    const editorDirtyIndicator = document.getElementById('editor-dirty-indicator');
+    const editorComponentSelect = document.getElementById('editor-component-select');
+    const editorDiagnosticsBadge = document.getElementById('editor-diagnostics-badge');
+    const editorFooter = document.getElementById('editor-footer');
+    const editorErrorMsg = document.getElementById('editor-error-msg');
+    const btnViewCanvas = document.getElementById('btn-view-canvas');
+    const btnViewSplit = document.getElementById('btn-view-split');
+    const btnViewCode = document.getElementById('btn-view-code');
+    const viewportSizeGroup = document.getElementById('viewport-size-group');
+
+    function setViewMode(mode, btn) {
+      currentViewMode = mode;
+      document.querySelectorAll('.view-mode-btn').forEach(b => b.classList.remove('active'));
+      if (btn) {
+        btn.classList.add('active');
+      } else {
+        if (mode === 'canvas') btnViewCanvas?.classList.add('active');
+        else if (mode === 'split') btnViewSplit?.classList.add('active');
+        else if (mode === 'code') btnViewCode?.classList.add('active');
+      }
+
+      if (studioStage) {
+        studioStage.className = 'stage-' + mode;
+      }
+      if (viewportSizeGroup) {
+        viewportSizeGroup.style.display = mode === 'code' ? 'none' : 'flex';
+      }
+
+      const canvasWrap = document.getElementById('canvas-wrapper');
+      if (canvasWrap) {
+        if (mode === 'split') {
+          canvasWrap.style.maxWidth = '50%';
+        } else if (mode === 'canvas') {
+          canvasWrap.style.maxWidth = '100%';
+        }
+      }
+
+      if (typeof updateCanvasSimulator === 'function') {
+        setTimeout(updateCanvasSimulator, 50);
+      }
+
+      if (mode === 'split' || mode === 'code') {
+        if (!editorRawSource) {
+          loadEditorSource();
+        }
+      }
+    }
+
+    function highlightNovaCode(rawCode) {
+      if (!rawCode) return '';
+      const escaped = rawCode
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;');
+
+      const tokenRegex = /(\/\/[^\n]*|\/\*[\s\S]*?\*\/)|("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')|(\b(?:component|render|state|props|if|else|for|in)\b)|(\b(?:view|container|card|grid|section|nav|header|footer|main|aside|article|text|heading|link|button|label|input|textarea|select|option|list|item|form|image|video|audio|svg|table|row|cell|[A-Z][a-zA-Z0-9_]*)\b)|(\b[a-zA-Z_][a-zA-Z0-9_]*(?=\s*:))|(\b(?:true|false)\b)|(\b\d+(?:\.\d+)?(?:px|%|vh|vw|s|ms)?\b)|(\{)([a-zA-Z0-9_.]+)(\})|([{}(),;:])/g;
+
+      return escaped.replace(tokenRegex, (match, comment, str, kw, tag, attr, bool, num, bOpen, varName, bClose, punct) => {
+        if (comment) return '<span style="color:#64748b;font-style:italic;">' + comment + '</span>';
+        if (str) return '<span style="color:#34d399;">' + str + '</span>';
+        if (kw) return '<span style="color:#c084fc;font-weight:600;">' + kw + '</span>';
+        if (tag) return '<span style="color:#38bdf8;font-weight:600;">' + tag + '</span>';
+        if (attr) return '<span style="color:#fbbf24;">' + attr + '</span>';
+        if (bool) return '<span style="color:#f43f5e;font-weight:600;">' + bool + '</span>';
+        if (num) return '<span style="color:#fb923c;">' + num + '</span>';
+        if (varName) return '<span style="color:#94a3b8;">{</span><span style="color:#60a5fa;font-weight:500;">' + varName + '</span><span style="color:#94a3b8;">}</span>';
+        if (punct) return '<span style="color:#94a3b8;">' + punct + '</span>';
+        return match;
+      });
+    }
+
+    function updateEditorLineNumbers(text) {
+      if (!editorGutter) return;
+      const count = text.split('\n').length;
+      let s = '';
+      for (let i = 1; i <= count; i++) {
+        s += i + '\n';
+      }
+      editorGutter.textContent = s;
+    }
+
+    function setEditorDirty(dirty) {
+      isEditorDirty = dirty;
+      if (editorDirtyIndicator) {
+        editorDirtyIndicator.style.display = dirty ? 'inline' : 'none';
+      }
+    }
+
+    let analyzeTimer = null;
+    async function runEditorLiveAnalysis(source) {
+      try {
+        const res = await fetch('/__nova_api/analyze', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ text: source })
+        });
+        if (!res.ok || res.status === 413) return;
+        const data = await res.json();
+        if (data && data.success) {
+          showEditorDiagnostics(data.diagnostics || []);
+        }
+      } catch {
+        // analysis is best-effort; never disturb typing
+      }
+    }
+
+    function scheduleEditorLiveAnalysis(source) {
+      if (analyzeTimer) clearTimeout(analyzeTimer);
+      analyzeTimer = setTimeout(() => {
+        analyzeTimer = 0;
+        runEditorLiveAnalysis(source);
+      }, 300);
+    }
+
+    function showEditorDiagnostics(diags) {
+      if (!editorDiagnosticsBadge || !editorFooter || !editorErrorMsg) return;
+      const errors = (diags || []).filter(d => d.severity === 'error' || !d.severity);
+      if (errors.length === 0) {
+        editorDiagnosticsBadge.className = 'diag-badge-clean';
+        editorDiagnosticsBadge.textContent = '0 Errors';
+        editorFooter.style.display = 'none';
+        editorErrorMsg.textContent = '';
+      } else {
+        editorDiagnosticsBadge.className = 'diag-badge-error';
+        const first = errors[0];
+        editorDiagnosticsBadge.textContent = errors.length + ' Error' + (errors.length > 1 ? 's' : '');
+        editorFooter.style.display = 'flex';
+        editorErrorMsg.innerHTML = '<strong>' + escapeHtml(first.code || 'Syntax Error') + '</strong>: ' + escapeHtml(first.message || 'Compilation failed');
+      }
+    }
+
+    async function loadEditorSource(comp) {
+      try {
+        const targetComp = comp || activeEditorComponent;
+        const url = '/__nova_api/source' + (targetComp ? '?component=' + encodeURIComponent(targetComp) : '');
+        const res = await fetch(url);
+        if (!res.ok) return;
+        const data = await res.json();
+        if (data.success && typeof data.source === 'string') {
+          editorRawSource = data.source;
+          editorBaseHash = typeof data.hash === 'string' ? data.hash : '';
+          activeEditorComponent = data.componentName || '';
+          if (editorFilename) editorFilename.textContent = data.fileName || 'App.nv';
+          if (editorComponentSelect) editorComponentSelect.value = activeEditorComponent;
+          if (editorTextarea) editorTextarea.value = data.source;
+          if (editorCodeDisplay) editorCodeDisplay.innerHTML = highlightNovaCode(data.source) + '\n';
+          updateEditorLineNumbers(data.source);
+          setEditorDirty(false);
+          showEditorDiagnostics([]);
+          hideSourceConflict();
+        }
+      } catch (err) {
+        console.error('Failed to load source:', err);
+      }
+    }
+
+    async function saveEditorSource() {
+      if (!editorTextarea) return;
+      const source = editorTextarea.value;
+      const btn = document.getElementById('btn-save-code');
+      if (btn) btn.textContent = 'Applying...';
+      try {
+        const res = await fetch('/__nova_api/source', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            source,
+            component: activeEditorComponent,
+            baseHash: editorBaseHash
+          })
+        });
+        const data = await res.json();
+        if (res.status === 409 || data.conflict) {
+          showSourceConflict(data);
+          if (btn) btn.textContent = 'Resolve Conflict';
+          return;
+        }
+        if (data.success) {
+          if (typeof data.source === 'string' && data.source !== source) {
+            editorTextarea.value = data.source;
+            if (editorCodeDisplay) editorCodeDisplay.innerHTML = highlightNovaCode(data.source) + '\n';
+            updateEditorLineNumbers(data.source);
+          }
+          editorRawSource = typeof data.source === 'string' ? data.source : source;
+          editorBaseHash = typeof data.hash === 'string' ? data.hash : '';
+          setEditorDirty(false);
+          showEditorDiagnostics([]);
+          hideSourceConflict();
+          if (btn) {
+            const label = data.adopted ? 'Adopted Disk' : 'Applied!';
+            btn.innerHTML = '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="20 6 9 17 4 12"></polyline></svg> ' + label;
+            setTimeout(() => {
+              if (btn) btn.innerHTML = '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="20 6 9 17 4 12"></polyline></svg> Apply Code';
+            }, 1500);
+          }
+          loadProject();
+          reloadPreview();
+        } else {
+          showEditorDiagnostics(data.diagnostics || [{ message: data.error || 'Syntax error' }]);
+          if (btn) btn.textContent = 'Fix Error';
+        }
+      } catch (err) {
+        console.error('Failed to apply source:', err);
+        if (btn) btn.textContent = 'Apply Code';
+      }
+    }
+
+    function showSourceConflict(data) {
+      pendingConflict = data;
+      const panel = document.getElementById('editor-conflict');
+      if (!panel) return;
+      const base = document.getElementById('conflict-base');
+      const ours = document.getElementById('conflict-ours');
+      const theirs = document.getElementById('conflict-theirs');
+      if (base) base.textContent = data.base || '';
+      if (ours) ours.textContent = data.ours || '';
+      if (theirs) theirs.textContent = data.theirs || '';
+      const mergedBtn = document.getElementById('btn-conflict-merged');
+      if (mergedBtn) {
+        const hasMerge = data.merge && typeof data.merge.text === 'string';
+        mergedBtn.style.display = hasMerge ? '' : 'none';
+        mergedBtn.textContent = data.merge && data.merge.clean ? 'Use Merged (clean)' : 'Use Merged (markers)';
+      }
+      panel.style.display = 'block';
+      const badge = document.getElementById('editor-diagnostics-badge');
+      if (badge) {
+        badge.className = 'diag-badge-error';
+        badge.textContent = 'Conflict';
+      }
+      const footer = document.getElementById('editor-footer');
+      if (footer) footer.style.display = 'none';
+    }
+
+    function hideSourceConflict() {
+      pendingConflict = null;
+      const panel = document.getElementById('editor-conflict');
+      if (panel) panel.style.display = 'none';
+    }
+
+    async function resolveSourceConflict(mode) {
+      if (!pendingConflict) return;
+      let source;
+      if (mode === 'mine') {
+        source = editorTextarea ? editorTextarea.value : (pendingConflict.ours || '');
+      } else if (mode === 'theirs') {
+        source = pendingConflict.theirs || '';
+      } else {
+        source = (pendingConflict.merge && pendingConflict.merge.text) || (editorTextarea ? editorTextarea.value : '');
+      }
+      try {
+        const res = await fetch('/__nova_api/source', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            source,
+            component: pendingConflict.componentName || activeEditorComponent,
+            resolution: mode
+          })
+        });
+        const data = await res.json();
+        if (data.success) {
+          if (editorTextarea && typeof data.source === 'string') {
+            editorTextarea.value = data.source;
+            if (editorCodeDisplay) editorCodeDisplay.innerHTML = highlightNovaCode(data.source) + '\n';
+            updateEditorLineNumbers(data.source);
+          }
+          editorRawSource = typeof data.source === 'string' ? data.source : source;
+          editorBaseHash = typeof data.hash === 'string' ? data.hash : '';
+          setEditorDirty(false);
+          showEditorDiagnostics(data.diagnostics || []);
+          hideSourceConflict();
+          loadProject();
+          reloadPreview();
+        } else if (data.conflict) {
+          showSourceConflict(data);
+        } else {
+          showEditorDiagnostics(data.diagnostics || [{ message: data.error || 'Conflict resolution failed' }]);
+        }
+      } catch (err) {
+        console.error('Failed to resolve conflict:', err);
+      }
+    }
+
+    function revertEditorSource() {
+      if (editorTextarea && editorRawSource !== undefined) {
+        editorTextarea.value = editorRawSource;
+        if (editorCodeDisplay) editorCodeDisplay.innerHTML = highlightNovaCode(editorRawSource) + '\n';
+        updateEditorLineNumbers(editorRawSource);
+        setEditorDirty(false);
+        showEditorDiagnostics([]);
+        hideSourceConflict();
+      }
+    }
+
+    function switchEditorComponent(comp) {
+      if (isEditorDirty) {
+        if (!confirm('You have unsaved changes in ' + (editorFilename?.textContent || 'the current file') + '. Discard and switch?')) {
+          if (editorComponentSelect) editorComponentSelect.value = activeEditorComponent;
+          return;
+        }
+      }
+      loadEditorSource(comp);
+    }
+
+    function renderCustomPalette() {
+      if (!customPaletteSection || !customPaletteGrid) return;
+      if (customComponents.length === 0) {
+        customPaletteSection.style.display = 'none';
+        customPaletteGrid.innerHTML = '';
+        return;
+      }
+      customPaletteSection.style.display = 'block';
+      let html = '';
+      for (const comp of customComponents) {
+        html += '<button class="palette-btn" draggable="true" ondragstart="startPaletteDrag(event, \'' + escapeHtml(comp) + '\')" ondragend="endDrag(event)" style="border-color: rgba(56, 189, 248, 0.3); color: var(--accent);" onclick="insertElement(\'' + escapeHtml(comp) + '\')">+ ' + escapeHtml(comp) + '</button>';
+      }
+      customPaletteGrid.innerHTML = html;
+    }
+
+    function switchInspectorTab(tab) {
+      activeInspectorTab = tab;
+      tabBtnProperties.classList.toggle('active', tab === 'properties');
+      tabBtnState.classList.toggle('active', tab === 'state');
+      if (tabBtnTimeline) tabBtnTimeline.classList.toggle('active', tab === 'timeline');
+      if (tabBtnMotion) tabBtnMotion.classList.toggle('active', tab === 'motion');
+      if (tabBtnTheme) tabBtnTheme.classList.toggle('active', tab === 'theme');
+
+      if (tab === 'state') {
+        if (inspectorSectionTitle) inspectorSectionTitle.textContent = 'Live State & Props Inspector';
+        renderStateInspector();
+      } else if (tab === 'timeline') {
+        if (inspectorSectionTitle) inspectorSectionTitle.textContent = 'State Timeline & Time-Travel Debugger';
+        renderTimelineInspector();
+      } else if (tab === 'motion') {
+        if (inspectorSectionTitle) inspectorSectionTitle.textContent = 'Motion Timeline & Keyframe Editor';
+        loadMotion().then(renderMotionInspector);
+      } else if (tab === 'theme') {
+        if (inspectorSectionTitle) inspectorSectionTitle.textContent = 'Theme Tokens & Fluid Animation';
+        renderThemeInspector();
+      } else {
+        if (inspectorSectionTitle) inspectorSectionTitle.textContent = 'Element Inspector';
+        renderInspector();
+      }
+    }
+
+    async function loadProject() {
+      try {
+        const res = await fetch('/__nova_api/project');
+        if (!res.ok) return;
+        const data = await res.json();
+        activeDoc = data.document;
+        canUndo = data.canUndo;
+        canRedo = data.canRedo;
+        projectStateDefs = data.state || [];
+        projectPropsDefs = data.props || [];
+        customComponents = data.customComponents || [];
+        currentTheme = data.theme || 'dark';
+        currentThemePreset = typeof data.themePreset === 'string' ? data.themePreset : '';
+        currentFonts = Array.isArray(data.fonts) ? data.fonts : [];
+        var loadedPreset = themePresetByName(currentThemePreset);
+        if (loadedPreset) {
+          currentThemeTokens = {
+            ...currentThemeTokens,
+            ...loadedPreset[themePreviewMode()],
+            animation: {
+              ...(currentThemeTokens.animation || {}),
+              ...((data.themeTokens && data.themeTokens.animation) || {})
+            }
+          };
+        }
+        if (data.themeTokens && typeof data.themeTokens === 'object') {
+          currentThemeTokens = {
+            ...currentThemeTokens,
+            ...data.themeTokens,
+            animation: {
+              ...(currentThemeTokens.animation || {}),
+              ...(data.themeTokens.animation || {})
+            }
+          };
+        }
+
+        // Initialize liveState from project state definitions
+        for (const st of projectStateDefs) {
+          if (liveState[st.name] === undefined) {
+            liveState[st.name] = st.initialValue;
+          }
+        }
+
+        // Initialize baseline state snapshot for timeline
+        if (stateTimeline.length === 0) {
+          stateTimeline.push({
+            id: 'init_' + Date.now(),
+            step: 0,
+            key: '*',
+            value: 'initial',
+            oldValue: null,
+            action: 'Initial State',
+            snapshot: Object.assign({}, liveState),
+            timestamp: Date.now()
+          });
+        }
+
+        await loadRoutes();
+
+        updateToolbar();
+        updateMemoryBadge(data.memory);
+        renderTree();
+        renderCustomPalette();
+
+        if (editorComponentSelect) {
+          const prevVal = editorComponentSelect.value;
+          let opts = '<option value="APPHTML">ENTRYHTML</option>';
+          for (const c of customComponents) {
+            opts += '<option value="' + escapeHtml(c) + '">' + escapeHtml(c) + '.nv</option>';
+          }
+          editorComponentSelect.innerHTML = opts;
+          if (prevVal) {
+            editorComponentSelect.value = prevVal;
+          }
+        }
+
+        if (!isEditorDirty && (currentViewMode === 'split' || currentViewMode === 'code')) {
+          loadEditorSource();
+        }
+
+        if (activeInspectorTab === 'state') {
+          renderStateInspector();
+        } else if (activeInspectorTab === 'timeline') {
+          renderTimelineInspector();
+        } else if (activeInspectorTab === 'motion') {
+          loadMotion().then(renderMotionInspector);
+        } else if (activeInspectorTab === 'theme') {
+          renderThemeInspector();
+        } else if (selectedId) {
+          renderInspector();
+        }
+
+        // Query preview frame for its live state snapshot
+        sendToPreview({ type: 'nova:get_state' });
+      } catch (err) {
+        console.error('Failed to load project:', err);
+      }
+    }
+
+    async function pollStatus() {
+      try {
+        const res = await fetch('/__nova_api/status');
+        if (!res.ok) return;
+        const data = await res.json();
+        updateMemoryBadge(data.memory);
+        updateJobBadge(data.pipeline);
+        updateGovernorBadge(data.governor);
+      } catch {}
+    }
+
+    function updateJobBadge(pipeline) {
+      if (!jobText || !jobIndicator) return;
+      if (!pipeline) {
+        jobText.textContent = 'pipeline: idle';
+        jobIndicator.style.background = 'var(--success)';
+        return;
+      }
+      const running = Number(pipeline.running || 0);
+      const queued = Number(pipeline.queued || 0);
+      const mode = pipeline.mode === 'child' ? 'worker' : 'inline';
+      if (running > 0) {
+        jobText.textContent = 'pipeline: compiling';
+        jobIndicator.style.background = 'var(--warning)';
+      } else if (queued > 0) {
+        jobText.textContent = 'pipeline: queued';
+        jobIndicator.style.background = 'var(--warning)';
+      } else {
+        const last = Number(pipeline.lastMs || 0);
+        jobText.textContent = 'pipeline: idle (' + mode + ', ' + last.toFixed(0) + ' ms)';
+        jobIndicator.style.background = 'var(--success)';
+      }
+    }
+
+    function updateGovernorBadge(governor) {
+      if (!governor) return;
+      const mode = governor.mode || 'normal';
+      if (mode === 'normal') {
+        if (govIndicator) govIndicator.style.background = 'var(--success)';
+        if (govText) govText.textContent = 'memory: normal';
+        return;
+      }
+      if (govIndicator) govIndicator.style.background = mode === 'critical' ? 'var(--danger)' : 'var(--warning)';
+      if (govText) {
+        const released = Number(governor.releasedBytes || 0) / (1024 * 1024);
+        govText.textContent = 'memory: ' + mode + ' (-' + released.toFixed(0) + ' MB)';
+      }
+    }
+
+    function updateMemoryBadge(mem) {
+      if (!mem) return;
+      const rssMB = parseFloat(mem.rssMB || (mem.rss / (1024 * 1024)).toFixed(2));
+      const budgetMB = 100;
+      memText.textContent = 'RSS: ' + rssMB.toFixed(1) + ' MB / ' + budgetMB + ' MB';
+      if (rssMB < 80) {
+        memIndicator.style.background = 'var(--success)';
+      } else if (rssMB < budgetMB) {
+        memIndicator.style.background = 'var(--warning)';
+      } else {
+        memIndicator.style.background = 'var(--danger)';
+      }
+    }
+
+    function updateToolbar() {
+      btnUndo.disabled = !canUndo;
+      btnRedo.disabled = !canRedo;
+    }
+
+    function findNode(node, id) {
+      if (!node || typeof node === 'string') return null;
+      if (node.id === id) return node;
+      if (node.children) {
+        for (const child of node.children) {
+          if (child && typeof child !== 'string') {
+            const found = findNode(child, id);
+            if (found) return found;
+          }
+        }
+      }
+      return null;
+    }
+
+    function renderTree() {
+      if (!activeDoc) {
+        treeContainer.innerHTML = '<div class="empty-state">No active document</div>';
+        return;
+      }
+      treeContainer.innerHTML = '';
+      function walk(node, depth) {
+        if (!node || typeof node === 'string') return;
+        const div = document.createElement('div');
+        div.className = 'tree-node' + (node.id === selectedId ? ' selected' : '');
+        div.style.paddingLeft = (depth * 14 + 8) + 'px';
+
+        let info = '';
+        if (node.attributes) {
+          if (node.tag === 'if') info = '(' + (node.attributes.condition || '') + ')';
+          else if (node.tag === 'for') info = '(' + (node.attributes.each || 'item') + ' in ' + (node.attributes.in || '') + ')';
+          else if (node.attributes.content !== undefined) info = '"' + node.attributes.content + '"';
+          else if (node.attributes.label !== undefined) info = '"' + node.attributes.label + '"';
+          else if (node.attributes.src !== undefined) info = node.attributes.src;
+        }
+
+        const tagDisplay = node.tag || node.type || 'element';
+        div.innerHTML = '<span class="tree-node-type">' + escapeHtml(tagDisplay) + '</span>' +
+          (info ? '<span class="tree-node-info">' + escapeHtml(info) + '</span>' : '');
+
+        div.onclick = (e) => {
+          e.stopPropagation();
+          selectNode(node.id);
+        };
+
+        if (node.id !== activeDoc.id) {
+          div.setAttribute('draggable', 'true');
+          div.ondragstart = (e) => {
+            e.stopPropagation();
+            div.classList.add('dragging');
+            startNodeDrag(e, node.id);
+          };
+          div.ondragend = (e) => {
+            e.stopPropagation();
+            div.classList.remove('dragging');
+            endDrag(e);
+          };
+        }
+
+        div.ondragover = (e) => {
+          if (!activeDrag) return;
+          if (activeDrag.type === 'node_move' && activeDrag.nodeId === node.id) return;
+          e.preventDefault();
+          e.stopPropagation();
+          const rect = div.getBoundingClientRect();
+          const relY = e.clientY - rect.top;
+          const ratio = rect.height > 0 ? relY / rect.height : 0.5;
+          const tag = (node.tag || node.type || '').toLowerCase();
+          const isContainer = node.id === activeDoc.id || ['view', 'container', 'card', 'component'].includes(tag) || /^[A-Z]/.test(node.tag || '');
+
+          div.classList.remove('drop-before', 'drop-after', 'drop-inside');
+          if (isContainer && ratio > 0.25 && ratio < 0.75) {
+            div.classList.add('drop-inside');
+            div.setAttribute('data-drop-pos', 'inside');
+          } else if (ratio < 0.5 && node.id !== activeDoc.id) {
+            div.classList.add('drop-before');
+            div.setAttribute('data-drop-pos', 'before');
+          } else {
+            div.classList.add('drop-after');
+            div.setAttribute('data-drop-pos', 'after');
+          }
+        };
+
+        div.ondragleave = (e) => {
+          e.stopPropagation();
+          div.classList.remove('drop-before', 'drop-after', 'drop-inside');
+          div.removeAttribute('data-drop-pos');
+        };
+
+        div.ondrop = (e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          const pos = div.getAttribute('data-drop-pos') || 'after';
+          div.classList.remove('drop-before', 'drop-after', 'drop-inside');
+          div.removeAttribute('data-drop-pos');
+          if (activeDrag) {
+            handleDropAction(activeDrag, node.id, pos);
+          }
+          endDrag(e);
+        };
+
+        treeContainer.appendChild(div);
+
+        if (node.children) {
+          for (const child of node.children) {
+            if (child && typeof child !== 'string') {
+              walk(child, depth + 1);
+            }
+          }
+        }
+      }
+      walk(activeDoc, 0);
+    }
+
+    function selectNode(id) {
+      selectedId = id;
+      renderTree();
+      renderInspector();
+      sendToPreview({ type: 'nova:highlight', id: id });
+    }
+
+    function renderInspector() {
+      if (activeInspectorTab === 'state') {
+        renderStateInspector();
+        return;
+      }
+      if (activeInspectorTab === 'theme') {
+        renderThemeInspector();
+        return;
+      }
+      const node = findNode(activeDoc, selectedId);
+      if (!node) {
+        inspectorHeader.textContent = 'No element selected';
+        inspectorBody.innerHTML = '<div class="empty-state">Select an element to inspect.</div>';
+        return;
+      }
+
+      const rawTag = node.tag || node.type || 'element';
+      const tag = rawTag.toLowerCase();
+      inspectorHeader.textContent = rawTag + ' (' + node.id + ')';
+      const attrs = node.attributes || {};
+      const rawStyles = node.styles || {};
+      let styles = rawStyles;
+      const editingBreakpoint = activeEditBreakpoint && activeEditBreakpoint !== 'base';
+      if (editingBreakpoint) {
+        const prefix = activeEditBreakpoint + '_';
+        styles = { ...rawStyles };
+        for (const k of Object.keys(rawStyles)) {
+          if (k.length > prefix.length && k.indexOf(prefix) === 0) {
+            styles[k.slice(prefix.length)] = rawStyles[k];
+          }
+        }
+      }
+
+      let html = '<div class="panel-section">';
+      html += '<div class="panel-section-title">Responsive</div>';
+      html += '<div class="field-row"><label class="field-label">Editing</label>' +
+        '<select class="field-select" onchange="setEditBreakpoint(this.value)">' +
+        '<option value="base"' + (editingBreakpoint ? '' : ' selected') + '>Base (all sizes)</option>' +
+        BREAKPOINTS.slice().reverse().map(b => '<option value="' + b.id + '"' + (activeEditBreakpoint === b.id ? ' selected' : '') + '>' + b.label + ' (\u2265' + b.min + 'px)</option>').join('') +
+        '</select></div>';
+      html += '<div style="font-size:11px; color:var(--text-muted); margin-top:4px;">' +
+        (editingBreakpoint
+          ? 'Style edits below apply to <b>' + activeEditBreakpoint.toUpperCase() + '</b>. Clear a field to remove the override.'
+          : 'Style edits below are the base (all sizes). Pick a breakpoint to author overrides.') +
+        '</div>';
+      html += '</div>';
+
+      html += '<div class="panel-section">';
+      html += '<div class="panel-section-title">Attributes</div>';
+
+      if (tag === 'text') {
+        html += '<div class="field-row"><label class="field-label">Content</label>' +
+          '<input class="field-input" id="attr-content" value="' + escapeHtml(attrs.content !== undefined ? String(attrs.content) : '') + '" onchange="updateAttr(\'content\', this.value)" onkeydown="if(event.key===\'Enter\') this.blur()" /></div>';
+      } else if (tag === 'button') {
+        html += '<div class="field-row"><label class="field-label">Label</label>' +
+          '<input class="field-input" id="attr-label" value="' + escapeHtml(attrs.label !== undefined ? String(attrs.label) : '') + '" onchange="updateAttr(\'label\', this.value)" onkeydown="if(event.key===\'Enter\') this.blur()" /></div>';
+      } else if (tag === 'image') {
+        html += '<div class="field-row"><label class="field-label">Image URL (src)</label>' +
+          '<input class="field-input" id="attr-src" value="' + escapeHtml(attrs.src !== undefined ? String(attrs.src) : '') + '" onchange="updateAttr(\'src\', this.value)" onkeydown="if(event.key===\'Enter\') this.blur()" /></div>';
+        html += '<div class="field-row"><label class="field-label">Alt Text</label>' +
+          '<input class="field-input" id="attr-alt" value="' + escapeHtml(attrs.alt !== undefined ? String(attrs.alt) : '') + '" onchange="updateAttr(\'alt\', this.value)" onkeydown="if(event.key===\'Enter\') this.blur()" /></div>';
+      } else if (tag === 'if') {
+        html += '<div class="field-row"><label class="field-label">Condition</label>' +
+          '<input class="field-input" id="attr-condition" value="' + escapeHtml(attrs.condition !== undefined ? String(attrs.condition) : '') + '" placeholder="e.g. isActive or count > 0" onchange="updateAttr(\'condition\', this.value)" onkeydown="if(event.key===\'Enter\') this.blur()" /></div>';
+      } else if (tag === 'for') {
+        html += '<div class="field-row"><label class="field-label">Variable (each)</label>' +
+          '<input class="field-input" id="attr-each" value="' + escapeHtml(attrs.each !== undefined ? String(attrs.each) : 'item') + '" placeholder="item" onchange="updateAttr(\'each\', this.value)" onkeydown="if(event.key===\'Enter\') this.blur()" /></div>';
+        html += '<div class="field-row"><label class="field-label">Collection (in)</label>' +
+          '<input class="field-input" id="attr-in" value="' + escapeHtml(attrs.in !== undefined ? String(attrs.in) : '') + '" placeholder="items" onchange="updateAttr(\'in\', this.value)" onkeydown="if(event.key===\'Enter\') this.blur()" /></div>';
+      } else {
+        html += '<div style="font-size:11px; color:var(--text-muted); margin-bottom: 8px;">No built-in attributes for ' + escapeHtml(rawTag) + '</div>';
+      }
+
+      // Render custom attributes if present
+      const knownAttrs = new Set(['content', 'label', 'src', 'alt', 'condition', 'each', 'in', 'style', 'onclick']);
+      const customAttrKeys = Object.keys(attrs).filter(k => !knownAttrs.has(k.toLowerCase()));
+      if (customAttrKeys.length > 0) {
+        html += '<div style="font-size:11px; font-weight:600; color:var(--text-muted); margin: 8px 0 4px 0;">Custom Attributes</div>';
+        for (const k of customAttrKeys) {
+          html += '<div class="field-row"><label class="field-label">' + escapeHtml(k) + '</label>' +
+            '<input class="field-input" data-attr-key="' + escapeHtml(k) + '" value="' + escapeHtml(attrs[k] !== undefined ? String(attrs[k]) : '') + '" onchange="updateAttr(this.dataset.attrKey, this.value)" onkeydown="if(event.key===\'Enter\') this.blur()" /></div>';
+        }
+      }
+      html += '</div>';
+
+      // Styles Section
+      html += '<div class="panel-section">';
+      html += '<div class="panel-section-title">Layout & Display</div>';
+      html += '<div class="field-grid">';
+      html += '<div class="field-row"><label class="field-label">Display</label>' +
+        renderSelect('style-display', styles['display'], ['flex', 'block', 'inline-block', 'none'], "updateStyle('display', this.value)") + '</div>';
+      html += '<div class="field-row"><label class="field-label">Direction</label>' +
+        renderSelect('style-flex-direction', styles['flex-direction'], ['column', 'row'], "updateStyle('flex-direction', this.value)") + '</div>';
+      html += '</div>';
+
+      html += '<div class="field-grid">';
+      html += '<div class="field-row"><label class="field-label">Justify</label>' +
+        renderSelect('style-justify-content', styles['justify-content'], ['flex-start', 'center', 'flex-end', 'space-between'], "updateStyle('justify-content', this.value)") + '</div>';
+      html += '<div class="field-row"><label class="field-label">Align Items</label>' +
+        renderSelect('style-align-items', styles['align-items'], ['stretch', 'center', 'flex-start', 'flex-end'], "updateStyle('align-items', this.value)") + '</div>';
+      html += '</div>';
+
+      html += '<div class="field-grid">';
+      html += '<div class="field-row"><label class="field-label">Wrap</label>' +
+        renderSelect('style-flex-wrap', styles['flex-wrap'], ['nowrap', 'wrap', 'wrap-reverse'], "updateStyle('flex-wrap', this.value)") + '</div>';
+      html += '<div class="field-row"><label class="field-label">Gap</label>' +
+        '<input class="field-input" value="' + escapeHtml(styles['gap'] !== undefined && styles['gap'] !== null ? String(styles['gap']) : '') + '" placeholder="8px" onchange="updateStyle(\'gap\', this.value)" onkeydown="if(event.key===\'Enter\') this.blur()" /></div>';
+      html += '</div>';
+
+      html += '<div class="field-grid">';
+      html += '<div class="field-row"><label class="field-label">Position</label>' +
+        renderSelect('style-position', styles['position'], ['static', 'relative', 'absolute', 'fixed', 'sticky'], "updateStyle('position', this.value)") + '</div>';
+      html += '<div class="field-row"><label class="field-label">Overflow</label>' +
+        renderSelect('style-overflow', styles['overflow'], ['visible', 'hidden', 'auto', 'scroll'], "updateStyle('overflow', this.value)") + '</div>';
+      html += '</div>';
+      html += '</div>';
+
+      // Spacing & Sizing
+      html += '<div class="panel-section">';
+      html += '<div class="panel-section-title">Spacing & Sizing</div>';
+      html += '<div class="field-grid">';
+      html += '<div class="field-row"><label class="field-label">Padding</label>' +
+        '<input class="field-input" value="' + escapeHtml(styles['padding'] !== undefined && styles['padding'] !== null ? String(styles['padding']) : '') + '" placeholder="16px" onchange="updateStyle(\'padding\', this.value)" onkeydown="if(event.key===\'Enter\') this.blur()" /></div>';
+      html += '<div class="field-row"><label class="field-label">Margin</label>' +
+        '<input class="field-input" value="' + escapeHtml(styles['margin'] !== undefined && styles['margin'] !== null ? String(styles['margin']) : '') + '" placeholder="0px" onchange="updateStyle(\'margin\', this.value)" onkeydown="if(event.key===\'Enter\') this.blur()" /></div>';
+      html += '</div>';
+
+      html += '<div class="field-grid">';
+      html += '<div class="field-row"><label class="field-label">Width</label>' +
+        '<input class="field-input" value="' + escapeHtml(styles['width'] !== undefined && styles['width'] !== null ? String(styles['width']) : '') + '" placeholder="auto" onchange="updateStyle(\'width\', this.value)" onkeydown="if(event.key===\'Enter\') this.blur()" /></div>';
+      html += '<div class="field-row"><label class="field-label">Height</label>' +
+        '<input class="field-input" value="' + escapeHtml(styles['height'] !== undefined && styles['height'] !== null ? String(styles['height']) : '') + '" placeholder="auto" onchange="updateStyle(\'height\', this.value)" onkeydown="if(event.key===\'Enter\') this.blur()" /></div>';
+      html += '</div>';
+      html += '</div>';
+
+      // Appearance
+      html += '<div class="panel-section">';
+      html += '<div class="panel-section-title">Appearance</div>';
+      html += '<div class="field-grid">';
+      html += '<div class="field-row"><label class="field-label">Background</label>' +
+        '<input class="field-input" value="' + escapeHtml(styles['background'] !== undefined && styles['background'] !== null ? String(styles['background']) : '') + '" placeholder="#ffffff" onchange="updateStyle(\'background\', this.value)" onkeydown="if(event.key===\'Enter\') this.blur()" /></div>';
+      html += '<div class="field-row"><label class="field-label">Text Color</label>' +
+        '<input class="field-input" value="' + escapeHtml(styles['color'] !== undefined && styles['color'] !== null ? String(styles['color']) : '') + '" placeholder="#000000" onchange="updateStyle(\'color\', this.value)" onkeydown="if(event.key===\'Enter\') this.blur()" /></div>';
+      html += '</div>';
+
+      html += '<div class="field-grid">';
+      html += '<div class="field-row"><label class="field-label">Font Size</label>' +
+        '<input class="field-input" value="' + escapeHtml(styles['font-size'] !== undefined && styles['font-size'] !== null ? String(styles['font-size']) : '') + '" placeholder="14px" onchange="updateStyle(\'font-size\', this.value)" onkeydown="if(event.key===\'Enter\') this.blur()" /></div>';
+      html += '<div class="field-row"><label class="field-label">Border Radius</label>' +
+        '<input class="field-input" value="' + escapeHtml(styles['border-radius'] !== undefined && styles['border-radius'] !== null ? String(styles['border-radius']) : '') + '" placeholder="4px" onchange="updateStyle(\'border-radius\', this.value)" onkeydown="if(event.key===\'Enter\') this.blur()" /></div>';
+      html += '</div>';
+      html += '</div>';
+
+      // Typography
+      html += '<div class="panel-section">';
+      html += '<div class="panel-section-title">Typography</div>';
+      html += '<div class="field-row"><label class="field-label">Font Family</label>' +
+        renderSelect('style-font-family', styles['font-family'], ['system-ui', 'serif', 'monospace', 'Georgia', 'Inter'], "updateStyle('font-family', this.value)") + '</div>';
+      html += '<div class="field-grid">';
+      html += '<div class="field-row"><label class="field-label">Weight</label>' +
+        renderSelect('style-font-weight', styles['font-weight'], ['300', '400', '500', '600', '700', '800'], "updateStyle('font-weight', this.value)") + '</div>';
+      html += '<div class="field-row"><label class="field-label">Text Align</label>' +
+        renderSelect('style-text-align', styles['text-align'], ['left', 'center', 'right', 'justify'], "updateStyle('text-align', this.value)") + '</div>';
+      html += '</div>';
+      html += '<div class="field-grid">';
+      html += '<div class="field-row"><label class="field-label">Line Height</label>' +
+        '<input class="field-input" value="' + escapeHtml(styles['line-height'] !== undefined && styles['line-height'] !== null ? String(styles['line-height']) : '') + '" placeholder="1.5" onchange="updateStyle(\'line-height\', this.value)" onkeydown="if(event.key===\'Enter\') this.blur()" /></div>';
+      html += '<div class="field-row"><label class="field-label">Letter Spacing</label>' +
+        '<input class="field-input" value="' + escapeHtml(styles['letter-spacing'] !== undefined && styles['letter-spacing'] !== null ? String(styles['letter-spacing']) : '') + '" placeholder="0.02em" onchange="updateStyle(\'letter-spacing\', this.value)" onkeydown="if(event.key===\'Enter\') this.blur()" /></div>';
+      html += '</div>';
+      html += '</div>';
+
+      // Borders
+      html += '<div class="panel-section">';
+      html += '<div class="panel-section-title">Borders</div>';
+      html += '<div class="field-grid">';
+      html += '<div class="field-row"><label class="field-label">Width</label>' +
+        '<input class="field-input" value="' + escapeHtml(styles['border-width'] !== undefined && styles['border-width'] !== null ? String(styles['border-width']) : '') + '" placeholder="1px" onchange="updateStyle(\'border-width\', this.value)" onkeydown="if(event.key===\'Enter\') this.blur()" /></div>';
+      html += '<div class="field-row"><label class="field-label">Style</label>' +
+        renderSelect('style-border-style', styles['border-style'], ['none', 'solid', 'dashed', 'dotted'], "updateStyle('border-style', this.value)") + '</div>';
+      html += '</div>';
+      html += '<div class="field-grid">';
+      html += '<div class="field-row"><label class="field-label">Color</label>' +
+        '<input class="field-input" value="' + escapeHtml(styles['border-color'] !== undefined && styles['border-color'] !== null ? String(styles['border-color']) : '') + '" placeholder="#e5e7eb" onchange="updateStyle(\'border-color\', this.value)" onkeydown="if(event.key===\'Enter\') this.blur()" /></div>';
+      html += '<div class="field-row"><label class="field-label">Box Shadow</label>' +
+        '<input class="field-input" value="' + escapeHtml(styles['box-shadow'] !== undefined && styles['box-shadow'] !== null ? String(styles['box-shadow']) : '') + '" placeholder="0 1px 2px rgba(0,0,0,.1)" onchange="updateStyle(\'box-shadow\', this.value)" onkeydown="if(event.key===\'Enter\') this.blur()" /></div>';
+      html += '</div>';
+      html += '</div>';
+
+      // Event & Actions Editor
+      const currentOnClick = attrs.onClick !== undefined ? String(attrs.onClick) : (attrs.onclick !== undefined ? String(attrs.onclick) : '');
+      html += '<div class="panel-section">';
+      html += '<div class="panel-section-title">Events & Actions</div>';
+      html += '<div class="field-row">';
+      html += '<label class="field-label">onClick Handler (Action / Expression)</label>';
+      html += '<input class="field-input" id="attr-onclick" style="font-family: monospace;" value="' + escapeHtml(currentOnClick) + '" placeholder="e.g. count += 1 or isOpen = !isOpen" onchange="updateAttr(\'onClick\', this.value)" onkeydown="if(event.key===\'Enter\') this.blur()" />';
+      html += '</div>';
+
+      // Quick action presets builder
+      const firstState = projectStateDefs[0]?.name || Object.keys(liveState)[0] || 'count';
+      html += '<div style="font-size:11px; color:var(--text-muted); margin-top:4px;">Quick Action Presets:</div>';
+      html += '<div class="action-presets-row">';
+      html += '<button type="button" class="action-preset-btn" onclick="updateAttr(\'onClick\', \'' + escapeHtml(firstState) + ' += 1\'); renderInspector();">+' + escapeHtml(firstState) + '</button>';
+      html += '<button type="button" class="action-preset-btn" onclick="updateAttr(\'onClick\', \'' + escapeHtml(firstState) + ' -= 1\'); renderInspector();">-' + escapeHtml(firstState) + '</button>';
+      html += '<button type="button" class="action-preset-btn" onclick="updateAttr(\'onClick\', \'' + escapeHtml(firstState) + ' = !' + escapeHtml(firstState) + '\'); renderInspector();">Toggle ' + escapeHtml(firstState) + '</button>';
+      html += '<button type="button" class="action-preset-btn" onclick="updateAttr(\'onClick\', \'navigate(\'/\')\'); renderInspector();">navigate('/')</button>';
+      html += '<button type="button" class="action-preset-btn" style="color: #f87171; border-color: rgba(239, 68, 68, 0.3);" onclick="updateAttr(\'onClick\', \'\'); renderInspector();">Clear</button>';
+      html += '</div>';
+      html += '</div>';
+
+      // Actions
+      if (node.id !== activeDoc.id) {
+        html += '<div class="panel-section">';
+        html += '<button class="danger-btn" onclick="deleteSelected()">Delete Element</button>';
+        html += '</div>';
+      }
+
+      inspectorBody.innerHTML = html;
+    }
+
+    function renderStateInspector() {
+      inspectorHeader.textContent = 'Active Component State';
+      let html = '';
+
+      // Reactive State Section
+      html += '<div class="panel-section">';
+      html += '<div class="panel-section-title">Reactive State (Live Mutators)</div>';
+
+      const stateKeys = Object.keys(liveState);
+      const allKeys = Array.from(new Set([...projectStateDefs.map(s => s.name), ...stateKeys]));
+
+      if (allKeys.length === 0) {
+        html += '<div class="empty-state" style="padding: 12px 0;">No state variables declared in this component.</div>';
+      } else {
+        for (const key of allKeys) {
+          const val = liveState[key];
+          const def = projectStateDefs.find(s => s.name === key);
+          const type = def ? def.type : typeof val;
+
+          html += '<div class="state-item-card">';
+          html += '<div class="state-item-header">';
+          html += '<span class="state-key-name">state.' + escapeHtml(key) + '</span>';
+          html += '<span class="state-type-badge">' + escapeHtml(type) + '</span>';
+          html += '</div>';
+
+          if (type === 'boolean' || typeof val === 'boolean') {
+            const isChecked = Boolean(val);
+            html += '<div style="display:flex; align-items:center; justify-content:space-between; gap:8px;">';
+            html += '<span style="font-size:12px; color:var(--text-muted);">' + (isChecked ? 'true' : 'false') + '</span>';
+            html += '<button class="btn" data-key="' + escapeHtml(key) + '" data-next="' + (!isChecked) + '" onclick="mutateLiveState(this.dataset.key, this.dataset.next === \'true\', \'boolean\')" style="padding:3px 10px; font-size:11px;">Toggle (' + (!isChecked) + ')</button>';
+            html += '</div>';
+          } else if (type === 'number' || typeof val === 'number') {
+            const numVal = typeof val === 'number' ? val : (parseFloat(val) || 0);
+            html += '<div style="display:flex; align-items:center; gap:6px;">';
+            html += '<button class="btn" onclick="const inp=this.nextElementSibling; if(inp) mutateLiveState(inp.dataset.key, (parseFloat(inp.value)||0) - 1, \'number\')" style="padding:4px 8px;">-1</button>';
+            html += '<input class="field-input" type="number" data-key="' + escapeHtml(key) + '" value="' + numVal + '" onchange="mutateLiveState(this.dataset.key, this.value, \'number\')" onkeydown="if(event.key===\'Enter\') mutateLiveState(this.dataset.key, this.value, \'number\')" style="text-align:center; font-family:monospace;" />';
+            html += '<button class="btn" onclick="const inp=this.previousElementSibling; if(inp) mutateLiveState(inp.dataset.key, (parseFloat(inp.value)||0) + 1, \'number\')" style="padding:4px 8px;">+1</button>';
+            html += '</div>';
+          } else {
+            const strVal = val !== undefined ? String(val) : '';
+            html += '<div style="display:flex; gap:6px;">';
+            html += '<input class="field-input" data-key="' + escapeHtml(key) + '" value="' + escapeHtml(strVal) + '" onchange="mutateLiveState(this.dataset.key, this.value, \'string\')" onkeydown="if(event.key===\'Enter\') mutateLiveState(this.dataset.key, this.value, \'string\')" style="font-family:monospace;" />';
+            html += '<button class="btn" onclick="const inp=this.previousElementSibling; if(inp) mutateLiveState(inp.dataset.key, inp.value, \'string\')" style="padding:4px 8px;">Set</button>';
+            html += '</div>';
+          }
+          html += '</div>';
+        }
+      }
+      html += '</div>';
+
+      // Props Section (Read-Only / Component Contract)
+      html += '<div class="panel-section">';
+      html += '<div class="panel-section-title">Component Props Contract</div>';
+      if (projectPropsDefs.length === 0) {
+        html += '<div class="empty-state" style="padding: 12px 0;">No props defined for entry component.</div>';
+      } else {
+        for (const prop of projectPropsDefs) {
+          html += '<div class="state-item-card">';
+          html += '<div class="state-item-header">';
+          html += '<span class="state-key-name">prop.' + escapeHtml(prop.name) + '</span>';
+          html += '<span class="state-type-badge">' + escapeHtml(prop.type) + '</span>';
+          html += '</div>';
+          if (prop.defaultValue !== undefined) {
+            html += '<div style="font-size:11px; color:var(--text-muted); font-family:monospace;">default: ' + escapeHtml(JSON.stringify(prop.defaultValue) ?? '') + '</div>';
+          }
+          html += '</div>';
+        }
+      }
+      html += '</div>';
+
+      inspectorBody.innerHTML = html;
+    }
+
+    function renderThemeInspector() {
+      inspectorHeader.textContent = 'Global Project Theme & Fluid Effects';
+      let html = '';
+
+      // Theme Mode Section
+      html += '<div class="panel-section">';
+      html += '<div class="panel-section-title">Theme Mode</div>';
+      html += '<div style="display:flex; gap:8px;">';
+      html += '<button type="button" class="btn ' + (currentTheme === 'dark' ? 'active' : '') + '" style="flex:1; padding:6px; ' + (currentTheme === 'dark' ? 'border-color:var(--accent); color:var(--accent); background:rgba(56,189,248,0.1);' : '') + '" onclick="setThemeMode(\'dark\')">Dark Theme</button>';
+      html += '<button type="button" class="btn ' + (currentTheme === 'light' ? 'active' : '') + '" style="flex:1; padding:6px; ' + (currentTheme === 'light' ? 'border-color:var(--accent); color:var(--accent); background:rgba(56,189,248,0.1);' : '') + '" onclick="setThemeMode(\'light\')">Light Theme</button>';
+      html += '<button type="button" class="btn ' + (currentTheme === 'system' ? 'active' : '') + '" style="flex:1; padding:6px; ' + (currentTheme === 'system' ? 'border-color:var(--accent); color:var(--accent); background:rgba(56,189,248,0.1);' : '') + '" onclick="setThemeMode(\'system\')">Auto</button>';
+      html += '</div>';
+      html += '</div>';
+
+      // Fixed presets. A preset sets the palette; individual colours below
+      // can still override it.
+      html += '<div class="panel-section">';
+      html += '<div class="panel-section-title">Theme Presets</div>';
+      html += '<div style="display:grid; grid-template-columns:1fr 1fr; gap:6px;">';
+      for (var pi = 0; pi < THEME_PRESETS.length; pi++) {
+        var preset = THEME_PRESETS[pi];
+        var presetPalette = preset[themePreviewMode()];
+        var presetActive = currentThemePreset === preset.name;
+        html += '<button type="button" class="action-preset-btn" title="' + escapeHtml(preset.description) + '" style="display:flex; align-items:center; gap:6px; padding:6px; ' + (presetActive ? 'border-color:var(--accent); color:var(--accent);' : '') + '" onclick="applyThemePreset(\'' + preset.name + '\')">' +
+          '<span style="display:inline-flex; gap:2px; flex:none;">' +
+          '<span style="width:8px; height:8px; border-radius:2px; background:' + escapeHtml(presetPalette.primaryColor) + ';"></span>' +
+          '<span style="width:8px; height:8px; border-radius:2px; background:' + escapeHtml(presetPalette.secondaryColor) + ';"></span>' +
+          '<span style="width:8px; height:8px; border-radius:2px; background:' + escapeHtml(presetPalette.accentColor) + ';"></span>' +
+          '</span>' +
+          '<span style="font-size:11px;">' + escapeHtml(preset.label) + '</span>' +
+          '</button>';
+      }
+      html += '</div>';
+      html += '</div>';
+
+      // Design Token Colors
+      const primary = currentThemeTokens.primaryColor || (currentTheme === 'light' ? '#0284c7' : '#38bdf8');
+      const secondary = currentThemeTokens.secondaryColor || (currentTheme === 'light' ? '#6366f1' : '#818cf8');
+      const accent = currentThemeTokens.accentColor || '#ec4899';
+      const bg = currentThemeTokens.backgroundColor || (currentTheme === 'light' ? '#f8fafc' : '#0f172a');
+      const radius = currentThemeTokens.borderRadius || '8px';
+
+      html += '<div class="panel-section">';
+      html += '<div class="panel-section-title">Brand & Theme Colors</div>';
+
+      function renderColorRow(label, key, val) {
+        const hex = (val && val.startsWith('#') && val.length === 7) ? val : '#38bdf8';
+        return '<div class="field-row">' +
+          '<label class="field-label">' + escapeHtml(label) + '</label>' +
+          '<div class="color-picker-row">' +
+          '<input type="color" class="color-picker-input" value="' + escapeHtml(hex) + '" onchange="currentThemeTokens.' + key + '=this.value; renderThemeInspector();" />' +
+          '<input class="field-input" value="' + escapeHtml(val) + '" placeholder="#hex" onchange="currentThemeTokens.' + key + '=this.value; renderThemeInspector();" onkeydown="if(event.key===\'Enter\') this.blur()" style="font-family:monospace;" />' +
+          '</div></div>';
+      }
+
+      html += renderColorRow('Primary Color', 'primaryColor', primary);
+      html += renderColorRow('Secondary Color', 'secondaryColor', secondary);
+      html += renderColorRow('Accent Color', 'accentColor', accent);
+      html += renderColorRow('Background Color', 'backgroundColor', bg);
+
+      // Border Radius
+      html += '<div class="field-row">';
+      html += '<label class="field-label">Border Radius</label>';
+      html += '<div style="display:flex; flex-wrap:wrap; gap:4px; margin-bottom:6px;">';
+      const radiusPresets = ['0px', '4px', '8px', '12px', '16px', '9999px'];
+      for (const r of radiusPresets) {
+        const isSel = radius === r;
+        html += '<button type="button" class="action-preset-btn" style="' + (isSel ? 'border-color:var(--accent); background:var(--accent); color:#0f172a;' : '') + '" onclick="currentThemeTokens.borderRadius=\'' + r + '\'; renderThemeInspector();">' + r + '</button>';
+      }
+      html += '</div>';
+      html += '<input class="field-input" value="' + escapeHtml(radius) + '" placeholder="e.g. 8px" onchange="currentThemeTokens.borderRadius=this.value; renderThemeInspector();" onkeydown="if(event.key===\'Enter\') this.blur()" style="font-family:monospace;" />';
+      html += '</div>';
+      html += '</div>';
+
+      // Liquid / Fluid Animation Suite
+      const anim = currentThemeTokens.animation || { enabled: false, type: 'liquid-mesh', speed: 12, fluidity: 40 };
+      const isAnimEnabled = Boolean(anim.enabled);
+      const animType = anim.type || 'liquid-mesh';
+      const animSpeed = anim.speed !== undefined ? Number(anim.speed) : 12;
+      const animFluidity = anim.fluidity !== undefined ? Number(anim.fluidity) : 40;
+
+      html += '<div class="panel-section">';
+      html += '<div class="panel-section-title" style="display:flex; justify-content:space-between; align-items:center;">';
+      html += '<span>Liquid & Fluid Animation</span>';
+      html += '<span style="font-size:10px; color:var(--accent); font-weight:normal;">Zero-GPU Paused</span>';
+      html += '</div>';
+
+      html += '<div class="field-row" style="display:flex; align-items:center; justify-content:space-between; background:var(--bg-card); padding:8px 10px; border-radius:6px; border:1px solid var(--border);">';
+      html += '<div>';
+      html += '<div style="font-size:12px; font-weight:600; color:var(--text-main);">Animation Active</div>';
+      html += '<div style="font-size:10px; color:var(--text-muted);">Fluid background movement</div>';
+      html += '</div>';
+      html += '<label style="position:relative; display:inline-block; width:38px; height:20px; cursor:pointer;">';
+      html += '<input type="checkbox" ' + (isAnimEnabled ? 'checked' : '') + ' onchange="currentThemeTokens.animation = currentThemeTokens.animation || {}; currentThemeTokens.animation.enabled = this.checked; renderThemeInspector();" style="opacity:0; width:0; height:0;" />';
+      html += '<span style="position:absolute; cursor:pointer; top:0; left:0; right:0; bottom:0; background:' + (isAnimEnabled ? 'var(--accent)' : 'rgba(148,163,184,0.3)') + '; transition:.2s; border-radius:20px;"></span>';
+      html += '<span style="position:absolute; height:14px; width:14px; left:' + (isAnimEnabled ? '20px' : '3px') + '; bottom:3px; background:white; transition:.2s; border-radius:50%;"></span>';
+      html += '</label>';
+      html += '</div>';
+
+      if (isAnimEnabled) {
+        html += '<div class="field-row" style="margin-top:10px;">';
+        html += '<label class="field-label">Fluid Animation Style</label>';
+        html += '<select class="field-select" onchange="currentThemeTokens.animation = currentThemeTokens.animation || {}; currentThemeTokens.animation.type=this.value; renderThemeInspector();">';
+        const animOptions = [
+          { val: 'liquid-mesh', label: 'Liquid Mesh (Wave Gradients)' },
+          { val: 'aurora-flow', label: 'Aurora Flow (Northern Lights)' },
+          { val: 'gradient-shift', label: 'Gradient Shift (Linear Wave)' },
+          { val: 'pulse-glow', label: 'Pulse Glow (Ambient Liquid Aura)' },
+        ];
+        for (const opt of animOptions) {
+          html += '<option value="' + opt.val + '"' + (animType === opt.val ? ' selected' : '') + '>' + opt.label + '</option>';
+        }
+        html += '</select>';
+        html += '</div>';
+
+        html += '<div class="field-row">';
+        html += '<div style="display:flex; justify-content:space-between; margin-bottom:4px;">';
+        html += '<label class="field-label" style="margin:0;">Flow Speed (Duration)</label>';
+        html += '<span class="range-val-badge">' + animSpeed + 's</span>';
+        html += '</div>';
+        html += '<div class="range-slider-row">';
+        html += '<input type="range" class="range-slider-input" min="4" max="30" step="1" value="' + animSpeed + '" oninput="currentThemeTokens.animation = currentThemeTokens.animation || {}; currentThemeTokens.animation.speed=Number(this.value); this.parentElement.previousElementSibling.querySelector(\'.range-val-badge\').textContent=this.value+\'s\';" />';
+        html += '</div>';
+        html += '<div style="display:flex; justify-content:space-between; font-size:10px; color:var(--text-muted); margin-top:2px;"><span>Fast (4s)</span><span>Gentle (30s)</span></div>';
+        html += '</div>';
+
+        html += '<div class="field-row">';
+        html += '<div style="display:flex; justify-content:space-between; margin-bottom:4px;">';
+        html += '<label class="field-label" style="margin:0;">Fluidity / Blur Depth</label>';
+        html += '<span class="range-val-badge">' + animFluidity + '%</span>';
+        html += '</div>';
+        html += '<div class="range-slider-row">';
+        html += '<input type="range" class="range-slider-input" min="10" max="80" step="5" value="' + animFluidity + '" oninput="currentThemeTokens.animation = currentThemeTokens.animation || {}; currentThemeTokens.animation.fluidity=Number(this.value); this.parentElement.previousElementSibling.querySelector(\'.range-val-badge\').textContent=this.value+\'%\';" />';
+        html += '</div>';
+        html += '<div style="display:flex; justify-content:space-between; font-size:10px; color:var(--text-muted); margin-top:2px;"><span>Subtle (10%)</span><span>Deep Fluid (80%)</span></div>';
+        html += '</div>';
+      }
+
+      html += '</div>';
+
+      // Action Buttons: Save & Reset
+      html += '<div class="panel-section">';
+      html += '<button type="button" class="theme-save-btn" id="save-theme-btn" onclick="saveThemeSettings()">';
+      html += '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"></path><polyline points="17 21 17 13 7 13 7 21"></polyline><polyline points="7 3 7 8 15 8"></polyline></svg>';
+      html += 'Save Theme to Project';
+      html += '</button>';
+
+      html += '<button type="button" class="btn" style="width:100%; margin-top:8px; font-size:11px;" onclick="resetThemeDefaults()">Reset Theme Defaults</button>';
+      html += '</div>';
+
+      inspectorBody.innerHTML = html;
+    }
+
+    function resetThemeDefaults() {
+      currentTheme = 'dark';
+      currentThemePreset = '';
+      currentThemeTokens = {
+        primaryColor: '#38bdf8',
+        secondaryColor: '#818cf8',
+        accentColor: '#ec4899',
+        backgroundColor: '#0f172a',
+        surfaceColor: '#1e293b',
+        borderColor: '#334155',
+        mutedColor: '#94a3b8',
+        borderRadius: '8px',
+        animation: {
+          enabled: false,
+          type: 'liquid-mesh',
+          speed: 12,
+          fluidity: 40
+        }
+      };
+      renderThemeInspector();
+    }
+
+    async function saveThemeSettings() {
+      try {
+        const btn = document.getElementById('save-theme-btn');
+        if (btn) btn.innerHTML = 'Saving...';
+        const res = await fetch('/__nova_api/theme', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            theme: currentTheme,
+            themePreset: currentThemePreset,
+            themeTokens: currentThemeTokens
+          })
+        });
+        const data = await res.json();
+        if (data.success) {
+          if (btn) {
+            btn.innerHTML = 'Saved to Project!';
+            btn.style.background = 'var(--success)';
+            btn.style.color = '#ffffff';
+            setTimeout(() => {
+              if (btn) {
+                btn.innerHTML = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"></path><polyline points="17 21 17 13 7 13 7 21"></polyline><polyline points="7 3 7 8 15 8"></polyline></svg> Save Theme to Project';
+                btn.style.background = '';
+                btn.style.color = '';
+              }
+            }, 2000);
+          }
+          reloadPreview();
+        }
+      } catch (err) {
+        console.error('Failed to save theme settings:', err);
+      }
+    }
+
+    // -----------------------------------------------------------------------
+    // Motion timeline editor (GAP-MOT-02)
+    // -----------------------------------------------------------------------
+    const MOTION_TRIGGERS = ['load', 'scroll', 'hover', 'click', 'focus'];
+    const MOTION_EASINGS = ['ease', 'ease-in', 'ease-out', 'ease-in-out', 'linear', 'steps(4, end)'];
+
+    async function loadMotion() {
+      try {
+        const res = await fetch('/__nova_api/motion');
+        if (!res.ok) return;
+        const data = await res.json();
+        if (data && data.motion && Array.isArray(data.motion.animations)) {
+          motionDoc = { animations: data.motion.animations };
+        } else {
+          motionDoc = { animations: [] };
+        }
+        if (selectedAnimIndex >= motionDoc.animations.length) selectedAnimIndex = motionDoc.animations.length - 1;
+      } catch (err) {
+        console.error('Failed to load motion document:', err);
+      }
+    }
+
+    function motionKeyframesName(name) {
+      return 'nv-kf-' + String(name || '').replace(/[^A-Za-z0-9_-]/g, '-');
+    }
+
+    function motionPreviewCss() {
+      const anim = motionDoc.animations[selectedAnimIndex];
+      if (!anim) return '';
+      const frames = (anim.keyframes || []).slice().sort(function (a, b) {
+        return motionOffsetFraction(a.offset) - motionOffsetFraction(b.offset);
+      }).map(function (kf) {
+        const decls = Object.keys(kf.properties || {}).map(function (p) {
+          return p + ': ' + String(kf.properties[p]);
+        }).join('; ');
+        return motionOffsetPercent(kf.offset) + ' { ' + decls + ' }';
+      }).join(' ');
+      return '@keyframes ' + motionKeyframesName(anim.name) + ' { ' + frames + ' }';
+    }
+
+    function motionOffsetFraction(offset) {
+      if (typeof offset === 'number') return offset;
+      if (offset === 'from') return 0;
+      if (offset === 'to') return 1;
+      const n = parseFloat(offset);
+      return isNaN(n) ? 0 : n / 100;
+    }
+
+    function motionOffsetPercent(offset) {
+      if (typeof offset === 'number') return Math.round(offset * 10000) / 100 + '%';
+      if (offset === 'from') return '0%';
+      if (offset === 'to') return '100%';
+      return String(offset);
+    }
+
+    function renderMotionInspector() {
+      inspectorHeader.textContent = 'Motion Keyframes';
+      let html = '';
+
+      html += '<div class="panel-group">';
+      html += '<div class="panel-group-title">Animations</div>';
+      html += '<div style="display:flex; gap:6px; align-items:center; margin-bottom:8px;">';
+      html += '<select class="field-input" id="motion-anim-select" style="flex:1;" onchange="selectAnimation(parseInt(this.value,10))">';
+      if (motionDoc.animations.length === 0) {
+        html += '<option value="-1">(no animations)</option>';
+      } else {
+        for (let i = 0; i < motionDoc.animations.length; i++) {
+          const a = motionDoc.animations[i];
+          html += '<option value="' + i + '"' + (i === selectedAnimIndex ? ' selected' : '') + '>' + escapeHtml(a.name) + '</option>';
+        }
+      }
+      html += '</select>';
+      html += '<button type="button" class="pb-btn" onclick="addAnimation()" title="Add animation">+</button>';
+      html += '<button type="button" class="pb-btn" onclick="removeAnimation()" title="Delete animation">−</button>';
+      html += '</div>';
+      html += '</div>';
+
+      const anim = motionDoc.animations[selectedAnimIndex];
+      if (anim) {
+        html += '<div class="panel-group">';
+        html += '<div class="panel-group-title">Timing</div>';
+        html += '<div class="field-row"><label>Name</label><input class="field-input" value="' + escapeHtml(anim.name) + '" onchange="updateAnimField(\'name\', this.value)"></div>';
+        html += '<div class="field-row"><label>Duration</label><input class="field-input" value="' + escapeHtml(String(anim.duration)) + '" onchange="updateAnimField(\'duration\', this.value)"></div>';
+        html += '<div class="field-row"><label>Delay</label><input class="field-input" value="' + escapeHtml(String(anim.delay || 0)) + '" onchange="updateAnimField(\'delay\', this.value)"></div>';
+        html += '<div class="field-row"><label>Easing</label><select class="field-input" onchange="updateAnimField(\'easing\', this.value)">';
+        for (const ez of MOTION_EASINGS) {
+          html += '<option value="' + ez + '"' + (anim.easing === ez ? ' selected' : '') + '>' + ez + '</option>';
+        }
+        html += '</select></div>';
+        html += '<div class="field-row"><label>Trigger</label><select class="field-input" onchange="updateAnimField(\'trigger\', this.value)">';
+        for (const tr of MOTION_TRIGGERS) {
+          html += '<option value="' + tr + '"' + ((anim.trigger || 'load') === tr ? ' selected' : '') + '>' + tr + '</option>';
+        }
+        html += '</select></div>';
+        html += '<div class="field-row"><label>Iterations</label><input class="field-input" value="' + escapeHtml(String(anim.iterations === undefined ? 1 : anim.iterations)) + '" onchange="updateAnimField(\'iterations\', this.value)"></div>';
+        html += '</div>';
+
+        html += '<div class="panel-group">';
+        html += '<div class="panel-group-title">Keyframes (' + (anim.keyframes || []).length + ')</div>';
+        html += '<div class="motion-playhead-row"><input type="range" min="0" max="100" value="0" id="motion-playhead" oninput="scrubMotion(this.value)" style="width:100%;"></div>';
+        (anim.keyframes || []).forEach(function (kf, k) {
+          html += '<div class="motion-kf-card">';
+          html += '<div style="display:flex; gap:6px; align-items:center;">';
+          html += '<input class="field-input" style="width:64px;" value="' + escapeHtml(String(kf.offset)) + '" onchange="setKeyframeOffset(' + k + ', this.value)">';
+          html += '<button type="button" class="pb-btn" onclick="removeKeyframe(' + k + ')" title="Remove keyframe">−</button>';
+          html += '</div>';
+          const props = kf.properties || {};
+          for (const p of Object.keys(props)) {
+            html += '<div class="motion-kf-prop">';
+            html += '<input class="field-input" value="' + escapeHtml(p) + '" onchange="renameKeyframeProp(' + k + ', \'' + escapeHtml(p) + '\', this.value)">';
+            html += '<input class="field-input" value="' + escapeHtml(String(props[p])) + '" onchange="setKeyframePropValue(' + k + ', this)" data-kf-prop="' + escapeHtml(p) + '">';
+            html += '</div>';
+          }
+          html += '<div style="display:flex; gap:4px; margin-top:4px;">';
+          html += '<input class="field-input" id="motion-newprop-' + k + '" placeholder="property" style="flex:1;">';
+          html += '<input class="field-input" id="motion-newval-' + k + '" placeholder="value" style="flex:1;">';
+          html += '<button type="button" class="pb-btn" onclick="addKeyframeProp(' + k + ')">+</button>';
+          html += '</div>';
+          html += '</div>';
+        });
+        html += '<button type="button" class="pb-btn" style="margin-top:6px;" onclick="addKeyframe()">+ Add keyframe</button>';
+        html += '</div>';
+
+        html += '<div class="panel-group">';
+        html += '<div class="panel-group-title">Preview</div>';
+        html += '<pre class="motion-preview-code">' + escapeHtml(motionPreviewCss()) + '</pre>';
+        html += '<button type="button" class="pb-btn" style="margin-top:6px;" onclick="applyMotionToSelection()" ' + (selectedId ? '' : 'disabled') + '>Enable on selected element</button>';
+        html += '<button type="button" class="pb-btn primary" style="margin-top:6px;" onclick="saveMotion()">Save motion</button>';
+        html += '</div>';
+      }
+
+      inspectorBody.innerHTML = html;
+    }
+
+    function selectAnimation(index) {
+      selectedAnimIndex = index;
+      renderMotionInspector();
+    }
+
+    function addAnimation() {
+      let base = 'animation' + (motionDoc.animations.length + 1);
+      motionDoc.animations.push({
+        name: base,
+        duration: '0.3s',
+        delay: 0,
+        easing: 'ease',
+        iterations: 1,
+        trigger: 'load',
+        keyframes: [
+          { offset: 0, properties: { opacity: 0 } },
+          { offset: 1, properties: { opacity: 1 } }
+        ]
+      });
+      selectedAnimIndex = motionDoc.animations.length - 1;
+      renderMotionInspector();
+    }
+
+    function removeAnimation() {
+      if (selectedAnimIndex < 0) return;
+      motionDoc.animations.splice(selectedAnimIndex, 1);
+      if (selectedAnimIndex >= motionDoc.animations.length) selectedAnimIndex = motionDoc.animations.length - 1;
+      renderMotionInspector();
+    }
+
+    function updateAnimField(field, value) {
+      const anim = motionDoc.animations[selectedAnimIndex];
+      if (!anim) return;
+      if (field === 'iterations') {
+        anim.iterations = value === 'infinite' ? 'infinite' : (parseInt(value, 10) || 1);
+      } else if (field === 'delay') {
+        anim.delay = /^d+$/.test(value) ? parseInt(value, 10) : value;
+      } else if (field === 'duration') {
+        anim.duration = /^d+$/.test(value) ? parseInt(value, 10) : value;
+      } else {
+        anim[field] = value;
+      }
+      renderMotionInspector();
+    }
+
+    function addKeyframe() {
+      const anim = motionDoc.animations[selectedAnimIndex];
+      if (!anim) return;
+      anim.keyframes = anim.keyframes || [];
+      anim.keyframes.push({ offset: 0.5, properties: { opacity: 1 } });
+      renderMotionInspector();
+    }
+
+    function removeKeyframe(k) {
+      const anim = motionDoc.animations[selectedAnimIndex];
+      if (!anim || !anim.keyframes) return;
+      anim.keyframes.splice(k, 1);
+      renderMotionInspector();
+    }
+
+    function setKeyframeOffset(k, value) {
+      const anim = motionDoc.animations[selectedAnimIndex];
+      if (!anim || !anim.keyframes[k]) return;
+      const num = parseFloat(value);
+      anim.keyframes[k].offset = !isNaN(num) && String(num) === String(value).trim() ? num : value;
+      renderMotionInspector();
+    }
+
+    function setKeyframePropValue(k, el) {
+      const anim = motionDoc.animations[selectedAnimIndex];
+      if (!anim || !anim.keyframes[k] || !el) return;
+      const prop = el.getAttribute ? el.getAttribute('data-kf-prop') : null;
+      if (!prop) return;
+      anim.keyframes[k].properties[prop] = el.value;
+    }
+
+    function renameKeyframeProp(k, oldName, newName) {
+      const anim = motionDoc.animations[selectedAnimIndex];
+      if (!anim || !anim.keyframes[k] || !newName || oldName === newName) return;
+      const props = anim.keyframes[k].properties;
+      const val = props[oldName];
+      delete props[oldName];
+      props[newName] = val;
+      renderMotionInspector();
+    }
+
+    function addKeyframeProp(k) {
+      const propEl = document.getElementById('motion-newprop-' + k);
+      const valEl = document.getElementById('motion-newval-' + k);
+      const anim = motionDoc.animations[selectedAnimIndex];
+      if (!anim || !anim.keyframes[k] || !propEl || !valEl || !propEl.value) return;
+      anim.keyframes[k].properties[propEl.value.trim()] = valEl.value;
+      renderMotionInspector();
+    }
+
+    function scrubMotion(percent) {
+      const anim = motionDoc.animations[selectedAnimIndex];
+      if (!anim || !previewFrame) return;
+      const duration = typeof anim.duration === 'number' ? anim.duration : (parseFloat(anim.duration) || 0.3) * 1000;
+      const css = motionPreviewCss() + ' [data-nova-id] { animation: ' + motionKeyframesName(anim.name) + ' ' + duration + 'ms ' + (anim.easing || 'ease') + ' both; animation-delay: -' + (percent / 100 * duration) + 'ms; animation-play-state: paused; }';
+      if (desktopPreview) {
+        sendToPreview({ type: 'nova:motion_scrub', css: css });
+        return;
+      }
+      const doc = previewFrame.contentDocument;
+      if (!doc) return;
+      let styleEl = doc.getElementById('__nova_motion_scrub');
+      if (!styleEl) {
+        styleEl = doc.createElement('style');
+        styleEl.id = '__nova_motion_scrub';
+        doc.head.appendChild(styleEl);
+      }
+      styleEl.textContent = css;
+      if (motionPreviewTimer) clearTimeout(motionPreviewTimer);
+      motionPreviewTimer = setTimeout(function () {
+        if (styleEl && styleEl.parentNode) styleEl.parentNode.removeChild(styleEl);
+      }, 2500);
+    }
+
+    function applyMotionToSelection() {
+      const anim = motionDoc.animations[selectedAnimIndex];
+      if (!anim || !selectedId) return;
+      updateAttr('animation', anim.name);
+    }
+
+    async function saveMotion() {
+      try {
+        const res = await fetch('/__nova_api/motion', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ motion: motionDoc })
+        });
+        const data = await res.json();
+        if (data && data.success && data.motion) {
+          motionDoc = { animations: data.motion.animations || [] };
+        }
+      } catch (err) {
+        console.error('Failed to save motion:', err);
+      }
+    }
+
+    function renderTimelineInspector() {
+      inspectorHeader.textContent = 'Step History & State Time-Travel';
+      let html = '';
+
+      // Controls Bar
+      html += '<div class="timeline-controls-bar">';
+      html += '<div class="timeline-ctrl-row">';
+      html += '<button type="button" class="timeline-btn ' + (isTimelineRecording ? 'active' : '') + '" onclick="toggleTimelineRecording()" title="' + (isTimelineRecording ? 'Recording active mutations' : 'Recording paused') + '">';
+      html += isTimelineRecording ? '<span class="rec-dot"></span> REC' : '<span style="color:var(--text-muted);">⏸ PAUSED</span>';
+      html += '</button>';
+      html += '<div style="display:flex; gap:4px;">';
+      const isAtInitial = currentTimeTravelIndex === 0 || (currentTimeTravelIndex === -1 && stateTimeline.length <= 1);
+      const isAtHead = currentTimeTravelIndex === -1 || currentTimeTravelIndex >= stateTimeline.length - 1;
+      html += '<button type="button" class="timeline-btn" onclick="stepTimelineBack()" title="Step Backward" ' + (isAtInitial ? 'disabled' : '') + '>◀ Back</button>';
+      html += '<button type="button" class="timeline-btn ' + (isTimelinePlaying ? 'active' : '') + '" onclick="toggleTimelinePlayback()" title="Play Timeline Forward">' + (isTimelinePlaying ? '⏸ Stop' : '▶ Play') + '</button>';
+      html += '<button type="button" class="timeline-btn" onclick="stepTimelineForward()" title="Step Forward" ' + (isAtHead ? 'disabled' : '') + '>Next ▶</button>';
+      html += '</div>';
+      html += '</div>';
+
+      // Scrubber slider
+      const maxIdx = Math.max(0, stateTimeline.length - 1);
+      const currVal = currentTimeTravelIndex === -1 ? maxIdx : currentTimeTravelIndex;
+      html += '<div style="margin-top:4px;">';
+      html += '<input type="range" class="timeline-scrubber" min="0" max="' + maxIdx + '" value="' + currVal + '" oninput="jumpToTimelineSnapshot(Number(this.value))" ' + (stateTimeline.length <= 1 ? 'disabled' : '') + ' />';
+      html += '<div style="display:flex; justify-content:space-between; font-size:10px; color:var(--text-muted); margin-top:2px;">';
+      html += '<span>Step 0 (Initial)</span>';
+      html += '<span style="font-weight:600; color:var(--accent);">' + (currentTimeTravelIndex === -1 ? 'LIVE (Head)' : ('Step #' + currentTimeTravelIndex)) + '</span>';
+      html += '<span>Step #' + maxIdx + '</span>';
+      html += '</div>';
+      html += '</div>';
+
+      html += '<div class="timeline-ctrl-row" style="margin-top:6px;">';
+      html += '<button type="button" class="timeline-btn" onclick="resetTimelineToInitial()" title="Reset to Initial Snapshot" ' + (stateTimeline.length <= 1 ? 'disabled' : '') + '>⏮ Reset Initial</button>';
+      html += '<button type="button" class="timeline-btn" onclick="clearTimelineHistory()" title="Clear Timeline History" style="color:#f87171;">🗑 Clear</button>';
+      html += '</div>';
+      html += '</div>';
+
+      // Stream of mutation cards
+      if (stateTimeline.length === 0) {
+        html += '<div class="empty-state">No state mutations recorded yet.<br>Click reactive buttons or mutate state to record.</div>';
+      } else {
+        html += '<div class="timeline-stream">';
+        for (let i = stateTimeline.length - 1; i >= 0; i--) {
+          const item = stateTimeline[i];
+          const isCurrent = (currentTimeTravelIndex === -1 && i === stateTimeline.length - 1) || (currentTimeTravelIndex === i);
+          const timeStr = item.timestamp ? new Date(item.timestamp).toLocaleTimeString() : '';
+          html += '<div class="timeline-card ' + (isCurrent ? 'active' : '') + '" onclick="jumpToTimelineSnapshot(' + i + ')">';
+          html += '<div class="timeline-card-header">';
+          html += '<span class="timeline-step-badge">Step #' + item.step + '</span>';
+          html += '<span style="font-size:10px; color:var(--text-muted);">' + timeStr + '</span>';
+          html += '</div>';
+          html += '<div style="font-size:11px; font-weight:600; color:var(--text-main); margin-bottom:2px;">' + escapeHtml(item.action || 'Mutation') + '</div>';
+          if (item.key && item.key !== '*') {
+            html += '<div style="font-size:10px; font-family:monospace; color:var(--text-muted);">';
+            html += '<span class="timeline-diff-tag diff-del">' + escapeHtml(String(item.oldValue !== undefined ? item.oldValue : 'unset')) + '</span>';
+            html += ' ➔ ';
+            html += '<span class="timeline-diff-tag diff-add">' + escapeHtml(String(item.value)) + '</span>';
+            html += ' (' + escapeHtml(item.key) + ')';
+            html += '</div>';
+          } else if (item.snapshot) {
+            const keys = Object.keys(item.snapshot);
+            html += '<div style="font-size:10px; color:var(--text-muted); font-family:monospace;">' + keys.length + ' state variables active</div>';
+          }
+          html += '</div>';
+        }
+        html += '</div>';
+      }
+
+      inspectorBody.innerHTML = html;
+    }
+
+    function jumpToTimelineSnapshot(index) {
+      if (index < 0 || index >= stateTimeline.length) return;
+      currentTimeTravelIndex = index;
+      const targetSnapshot = stateTimeline[index].snapshot || {};
+      // Rebuild state exactly from the snapshot: drop keys introduced after it.
+      for (const k of Object.keys(liveState)) {
+        if (!(k in targetSnapshot)) {
+          delete liveState[k];
+        }
+      }
+      for (const k in targetSnapshot) {
+        liveState[k] = targetSnapshot[k];
+      }
+      sendToPreview({
+        type: 'nova:time_travel',
+        state: targetSnapshot
+      });
+      if (activeInspectorTab === 'timeline') {
+        renderTimelineInspector();
+      } else if (activeInspectorTab === 'state') {
+        renderStateInspector();
+      }
+    }
+
+    function stepTimelineBack() {
+      const maxIdx = stateTimeline.length - 1;
+      let target = currentTimeTravelIndex === -1 ? maxIdx - 1 : currentTimeTravelIndex - 1;
+      if (target >= 0) {
+        jumpToTimelineSnapshot(target);
+      }
+    }
+
+    function stepTimelineForward() {
+      const maxIdx = stateTimeline.length - 1;
+      let target = currentTimeTravelIndex === -1 ? maxIdx : currentTimeTravelIndex + 1;
+      if (target <= maxIdx) {
+        jumpToTimelineSnapshot(target);
+      }
+    }
+
+    function resetTimelineToInitial() {
+      if (stateTimeline.length > 0) {
+        jumpToTimelineSnapshot(0);
+      }
+    }
+
+    function toggleTimelinePlayback() {
+      if (isTimelinePlaying) {
+        clearInterval(timelinePlaybackTimer);
+        timelinePlaybackTimer = null;
+        isTimelinePlaying = false;
+        if (activeInspectorTab === 'timeline') renderTimelineInspector();
+        return;
+      }
+      if (stateTimeline.length <= 1) return;
+      isTimelinePlaying = true;
+      let playIdx = currentTimeTravelIndex === -1 ? 0 : currentTimeTravelIndex;
+      if (playIdx >= stateTimeline.length - 1) playIdx = 0;
+      jumpToTimelineSnapshot(playIdx);
+      if (activeInspectorTab === 'timeline') renderTimelineInspector();
+
+      timelinePlaybackTimer = setInterval(() => {
+        playIdx++;
+        if (playIdx >= stateTimeline.length) {
+          clearInterval(timelinePlaybackTimer);
+          timelinePlaybackTimer = null;
+          isTimelinePlaying = false;
+          if (activeInspectorTab === 'timeline') renderTimelineInspector();
+        } else {
+          jumpToTimelineSnapshot(playIdx);
+        }
+      }, 700);
+    }
+
+    function toggleTimelineRecording() {
+      isTimelineRecording = !isTimelineRecording;
+      if (activeInspectorTab === 'timeline') renderTimelineInspector();
+    }
+
+    function clearTimelineHistory() {
+      const currentSnap = Object.assign({}, liveState);
+      stateTimeline = [{
+        id: 'init_' + Date.now(),
+        step: 0,
+        key: '*',
+        value: 'initial',
+        oldValue: null,
+        action: 'Baseline State',
+        snapshot: currentSnap,
+        timestamp: Date.now()
+      }];
+      currentTimeTravelIndex = -1;
+      if (activeInspectorTab === 'timeline') renderTimelineInspector();
+    }
+
+    async function loadRoutes() {
+      try {
+        const res = await fetch('/__nova_api/routes');
+        if (!res.ok) return;
+        const data = await res.json();
+        if (data.success && data.routes) {
+          projectRoutes = data.routes;
+          renderRoutePills();
+        }
+      } catch (err) {
+        console.error('Failed to load routes:', err);
+      }
+    }
+
+    function renderRoutePills() {
+      if (!routePillsContainer) return;
+      let html = '';
+      for (const [r, file] of Object.entries(projectRoutes)) {
+        const isActive = r === currentActiveRoute;
+        html += '<button class="route-pill ' + (isActive ? 'active' : '') + '" onclick="switchRoute(this.dataset.route)" data-route="' + escapeHtml(r) + '">' + escapeHtml(r) + ' (' + escapeHtml(file) + ')</button>';
+      }
+      routePillsContainer.innerHTML = html;
+    }
+
+    function switchRoute(route) {
+      currentActiveRoute = route;
+      document.querySelectorAll('.route-pill').forEach(pill => {
+        pill.classList.toggle('active', pill.getAttribute('data-route') === route);
+      });
+      if (desktopPreview) {
+        sendToPreview({ type: 'nova:navigate', route: route });
+      } else if (previewFrame) {
+        previewFrame.src = route;
+      }
+      if (projectRoutes && projectRoutes[route]) {
+        const file = projectRoutes[route];
+        const base = file.replace(/\.nv$/i, '').split('/').pop();
+        if (typeof switchEditorComponent === 'function' && base) {
+          switchEditorComponent(base);
+        }
+      }
+    }
+
+    async function promptNewRoute() {
+      const routePath = prompt('Enter new route path (e.g. /about, /dashboard, /profile):', '/new-page');
+      if (!routePath) return;
+      const cleanRoute = routePath.trim();
+      if (!cleanRoute.startsWith('/')) {
+        alert('Route path must start with "/" (e.g. /about)');
+        return;
+      }
+      const defaultName = cleanRoute.slice(1).replace(/[^a-zA-Z0-9]/g, '');
+      const compName = (defaultName ? defaultName.charAt(0).toUpperCase() + defaultName.slice(1) : 'New') + 'Page';
+      try {
+        const res = await fetch('/__nova_api/routes', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ route: cleanRoute, componentName: compName })
+        });
+        const data = await res.json();
+        if (data.success) {
+          await loadRoutes();
+          await loadProject();
+          switchRoute(cleanRoute);
+        } else {
+          alert('Failed to create route: ' + (data.error || 'Unknown error'));
+        }
+      } catch (err) {
+        alert('Error creating route: ' + (err.message || err));
+      }
+    }
+
+    function mutateLiveState(key, rawVal, type) {
+      if (!key || key === '__proto__' || key === 'constructor' || key === 'prototype') return;
+      let val = rawVal;
+      if (type === 'number') {
+        val = Number(rawVal);
+      } else if (type === 'boolean') {
+        val = rawVal === true || rawVal === 'true';
+      }
+      liveState[key] = val;
+      if (activeInspectorTab === 'state') {
+        renderStateInspector();
+      }
+      sendToPreview({ type: 'nova:set_state', key: key, value: val });
+    }
+
+    function renderSelect(id, current, options, onchange) {
+      let s = '<select class="field-select" onchange="' + onchange + '">';
+      s += '<option value="">(default)</option>';
+      for (const opt of options) {
+        s += '<option value="' + opt + '"' + (current === opt ? ' selected' : '') + '>' + opt + '</option>';
+      }
+      s += '</select>';
+      return s;
+    }
+
+    async function applyOp(op) {
+      try {
+        const res = await fetch('/__nova_api/operation', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(op)
+        });
+        const data = await res.json();
+        if (data.success) {
+          activeDoc = data.document;
+          canUndo = data.canUndo;
+          canRedo = data.canRedo;
+          updateToolbar();
+          updateMemoryBadge(data.memory);
+          renderTree();
+          renderInspector();
+          if (!isEditorDirty && (currentViewMode === 'split' || currentViewMode === 'code')) {
+            loadEditorSource();
+          }
+        }
+      } catch (err) {
+        console.error('Operation failed:', err);
+      }
+    }
+
+    function updateAttr(key, value) {
+      if (!selectedId) return;
+      applyOp({ type: 'set_attribute', targetId: selectedId, key, value });
+    }
+
+    function updateStyle(property, value) {
+      if (!selectedId) return;
+      // When a breakpoint is active, style edits become per-breakpoint overrides
+      // (e.g. md_padding), compiled to @media rules; otherwise they are base styles.
+      const scoped = activeEditBreakpoint && activeEditBreakpoint !== 'base'
+        ? activeEditBreakpoint + '_' + property
+        : property;
+      applyOp({ type: 'set_style', targetId: selectedId, property: scoped, value });
+    }
+
+    function deleteSelected() {
+      if (!selectedId || selectedId === activeDoc?.id) return;
+      const idToDelete = selectedId;
+      selectedId = activeDoc.id;
+      applyOp({ type: 'remove_child', targetId: idToDelete });
+    }
+
+    function findParentAndIndex(root, targetId) {
+      if (!root || !root.children) return null;
+      for (let i = 0; i < root.children.length; i++) {
+        const child = root.children[i];
+        if (child && child.id === targetId) {
+          return { parent: root, index: i };
+        }
+        if (child && typeof child !== 'string') {
+          const res = findParentAndIndex(child, targetId);
+          if (res) return res;
+        }
+      }
+      return null;
+    }
+
+    function isDescendant(parent, targetId) {
+      if (!parent || !parent.children) return false;
+      for (const child of parent.children) {
+        if (!child || typeof child === 'string') continue;
+        if (child.id === targetId) return true;
+        if (isDescendant(child, targetId)) return true;
+      }
+      return false;
+    }
+
+    const STUDIO_BUILTIN_TAGS = new Set(['view', 'container', 'card', 'grid', 'section', 'nav', 'header', 'footer', 'main', 'aside', 'article', 'text', 'heading', 'link', 'button', 'label', 'input', 'textarea', 'select', 'option', 'list', 'item', 'form', 'image', 'video', 'audio', 'svg', 'table', 'row', 'cell']);
+
+    function isContainerTag(tag) {
+      return ['view', 'container', 'card', 'grid', 'section', 'nav', 'header', 'footer', 'main', 'aside', 'article', 'list', 'item', 'form', 'table', 'row', 'cell', 'select', 'label'].includes(String(tag || '').toLowerCase());
+    }
+
+    function createElementNode(type) {
+      const lowerType = String(type).toLowerCase();
+      const isDirective = lowerType === 'if' || lowerType === 'for';
+      const isCustomComponent = /^[A-Z][a-zA-Z0-9_]*$/.test(type) && !STUDIO_BUILTIN_TAGS.has(lowerType) && !isDirective;
+      const tag = isCustomComponent ? type : lowerType;
+      const newId = (isCustomComponent ? tag.toLowerCase() : tag) + '_' + Math.random().toString(36).substring(2, 7);
+      let child = { id: newId, tag, styles: {}, attributes: {}, children: [] };
+      if (tag === 'text') {
+        child.attributes.content = 'New Text';
+        child.styles = { 'font-size': '14px', color: '#1e293b' };
+      } else if (tag === 'heading') {
+        child.attributes.content = 'Heading';
+        child.styles = { 'font-size': '24px', 'font-weight': '700', color: '#0f172a' };
+      } else if (tag === 'link') {
+        child.attributes.href = 'https://example.com';
+        child.attributes.content = 'Link text';
+        child.styles = { color: '#2563eb', 'text-decoration': 'underline' };
+      } else if (tag === 'button') {
+        child.attributes.label = 'Click Me';
+        child.styles = { padding: '8px 16px', background: '#3b82f6', color: '#ffffff', 'border-radius': '6px' };
+      } else if (tag === 'view' || tag === 'container' || tag === 'section' || tag === 'nav' || tag === 'header' || tag === 'footer' || tag === 'main' || tag === 'aside' || tag === 'article') {
+        child.styles = { display: 'flex', 'flex-direction': 'column', padding: '12px' };
+      } else if (tag === 'card') {
+        child.styles = { display: 'flex', 'flex-direction': 'column', padding: '16px', background: '#ffffff', 'border-radius': '8px', 'box-shadow': '0 1px 3px rgba(15,23,42,0.12)' };
+      } else if (tag === 'grid') {
+        child.styles = { display: 'grid', 'grid-template-columns': 'repeat(2, 1fr)', gap: '12px', padding: '12px' };
+      } else if (tag === 'list') {
+        child.styles = { display: 'flex', 'flex-direction': 'column', gap: '4px', padding: '12px' };
+        child.children = [createElementNode('Item'), createElementNode('Item')];
+      } else if (tag === 'item') {
+        child.attributes.content = 'List item';
+        child.styles = { 'font-size': '14px', color: '#1e293b' };
+      } else if (tag === 'form') {
+        child.styles = { display: 'flex', 'flex-direction': 'column', padding: '12px', gap: '8px' };
+      } else if (tag === 'label') {
+        child.attributes.content = 'Label';
+        child.styles = { 'font-size': '13px', 'font-weight': '600', color: '#334155' };
+      } else if (tag === 'input') {
+        child.attributes.type = 'text';
+        child.attributes.placeholder = 'Enter text...';
+        child.styles = { padding: '8px 10px', border: '1px solid #cbd5e1', 'border-radius': '6px' };
+      } else if (tag === 'textarea') {
+        child.attributes.placeholder = 'Enter text...';
+        child.attributes.rows = 4;
+        child.styles = { padding: '8px 10px', border: '1px solid #cbd5e1', 'border-radius': '6px', 'min-height': '80px' };
+      } else if (tag === 'select') {
+        child.styles = { padding: '8px 10px', border: '1px solid #cbd5e1', 'border-radius': '6px' };
+        child.children = [createElementNode('Option')];
+      } else if (tag === 'option') {
+        child.attributes.content = 'Option';
+      } else if (tag === 'image') {
+        child.attributes.src = 'https://images.unsplash.com/photo-1579546929518-9e396f3cc809?w=300';
+        child.attributes.alt = 'Image Preview';
+        child.styles = { width: '100%', 'border-radius': '6px' };
+      } else if (tag === 'video' || tag === 'audio') {
+        child.attributes.src = '';
+        child.styles = { width: '100%', 'border-radius': '6px' };
+      } else if (tag === 'svg') {
+        child.attributes.viewBox = '0 0 24 24';
+        child.styles = { width: '24px', height: '24px' };
+      } else if (tag === 'table') {
+        child.styles = { width: '100%', 'border-collapse': 'collapse' };
+        child.children = [createElementNode('Row')];
+      } else if (tag === 'row') {
+        child.children = [createElementNode('Cell'), createElementNode('Cell')];
+      } else if (tag === 'cell') {
+        child.attributes.content = 'Cell';
+        child.styles = { padding: '8px', border: '1px solid #e2e8f0', 'text-align': 'left' };
+      } else if (tag === 'if') {
+        child.attributes.condition = 'true';
+        child.children = [{ id: 'text_' + Math.random().toString(36).substring(2, 7), tag: 'text', attributes: { content: 'Conditional Text' }, styles: {}, children: [] }];
+      } else if (tag === 'for') {
+        child.attributes.each = 'item';
+        child.attributes.in = 'items';
+        child.children = [{ id: 'text_' + Math.random().toString(36).substring(2, 7), tag: 'text', attributes: { content: '{item}' }, styles: {}, children: [] }];
+      } else if (isCustomComponent) {
+        child.styles = {};
+        child.attributes = {};
+        child.children = [];
+      }
+      return child;
+    }
+
+    function handleDropAction(drag, targetId, position) {
+      if (!drag || !targetId || !activeDoc) return;
+      if (drag.type === 'palette_insert') {
+        const child = createElementNode(drag.elementType);
+        if (position === 'inside') {
+          const targetNode = findNode(activeDoc, targetId);
+          const tag = (targetNode?.tag || targetNode?.type || '').toLowerCase();
+          const isContainer = targetId === activeDoc.id || isContainerTag(tag) || /^[A-Z]/.test(targetNode?.tag || '');
+          const pId = isContainer ? targetId : (findParentAndIndex(activeDoc, targetId)?.parent.id || activeDoc.id);
+          applyOp({ type: 'insert_child', parentId: pId, child });
+        } else {
+          const targetInfo = findParentAndIndex(activeDoc, targetId);
+          if (targetInfo) {
+            const insertIdx = position === 'before' ? targetInfo.index : targetInfo.index + 1;
+            applyOp({ type: 'insert_child', parentId: targetInfo.parent.id, child, index: insertIdx });
+          } else {
+            applyOp({ type: 'insert_child', parentId: activeDoc.id, child });
+          }
+        }
+        selectedId = child.id;
+      } else if (drag.type === 'node_move') {
+        const movedId = drag.nodeId;
+        if (!movedId || movedId === targetId || movedId === activeDoc.id) return;
+        const targetNode = findNode(activeDoc, targetId);
+        const movedNode = findNode(activeDoc, movedId);
+        if (!targetNode || !movedNode) return;
+        if (isDescendant(movedNode, targetId)) return;
+
+        if (position === 'inside') {
+          const newIndex = targetNode.children ? targetNode.children.length : 0;
+          applyOp({ type: 'move_node', targetId: movedId, newParentId: targetId, newIndex });
+        } else {
+          const targetInfo = findParentAndIndex(activeDoc, targetId);
+          if (!targetInfo) return;
+          const movedInfo = findParentAndIndex(activeDoc, movedId);
+          let newIndex;
+          if (movedInfo && movedInfo.parent.id === targetInfo.parent.id) {
+            if (movedInfo.index < targetInfo.index) {
+              newIndex = position === 'before' ? targetInfo.index - 1 : targetInfo.index;
+            } else {
+              newIndex = position === 'before' ? targetInfo.index : targetInfo.index + 1;
+            }
+          } else {
+            newIndex = position === 'before' ? targetInfo.index : targetInfo.index + 1;
+          }
+          applyOp({ type: 'move_node', targetId: movedId, newParentId: targetInfo.parent.id, newIndex });
+        }
+        selectedId = movedId;
+      }
+    }
+
+    function insertElement(type) {
+      if (!activeDoc) return;
+      let parentId = selectedId || activeDoc.id;
+      let parent = findNode(activeDoc, parentId);
+      const parentTag = (parent?.tag || parent?.type || '').toLowerCase();
+      if (!parent || (!isContainerTag(parentTag) && parentTag !== 'component')) {
+        parentId = activeDoc.id;
+      }
+      const child = createElementNode(type);
+      applyOp({ type: 'insert_child', parentId, child });
+      selectedId = child.id;
+    }
+
+    // ------------------------------------------------------------------
+    // Component library (drop-in page sections)
+    // ------------------------------------------------------------------
+    let libraryEntries = [];
+    let libraryLoaded = false;
+
+    async function loadLibrary() {
+      if (libraryLoaded) return;
+      libraryLoaded = true;
+      try {
+        const res = await fetch('/__nova_api/snippets');
+        if (!res.ok) return;
+        const data = await res.json();
+        if (data && data.success && Array.isArray(data.snippets)) {
+          libraryEntries = data.snippets;
+          const section = document.getElementById('library-section');
+          if (section) section.style.display = '';
+          renderLibraryGrid('');
+        }
+      } catch (err) {}
+    }
+
+    function toggleLibrarySection() {
+      const toggle = document.getElementById('library-toggle');
+      const content = document.getElementById('library-content');
+      if (!toggle || !content) return;
+      const hidden = content.style.display === 'none';
+      content.style.display = hidden ? '' : 'none';
+      toggle.textContent = (hidden ? '▾ ' : '▸ ') + 'Library';
+      loadLibrary();
+    }
+
+    function renderLibraryGrid(query) {
+      const grid = document.getElementById('library-grid');
+      if (!grid) return;
+      const q = String(query || '').toLowerCase();
+      grid.innerHTML = '';
+      let shown = 0;
+      libraryEntries.forEach(function (entry) {
+        if (q && String(entry.name).toLowerCase().indexOf(q) === -1 && String(entry.category).toLowerCase().indexOf(q) === -1) return;
+        shown++;
+        const btn = document.createElement('button');
+        btn.className = 'palette-btn';
+        btn.title = entry.category + ' — click to insert';
+        btn.textContent = '+ ' + entry.name;
+        btn.onclick = function () { insertLibrarySnippet(entry.name); };
+        grid.appendChild(btn);
+      });
+      if (!shown) {
+        const empty = document.createElement('div');
+        empty.className = 'empty-state';
+        empty.textContent = 'No matching snippets';
+        grid.appendChild(empty);
+      }
+    }
+
+    async function insertLibrarySnippet(name) {
+      if (!activeDoc) return;
+      try {
+        const res = await fetch('/__nova_api/snippet', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ name: name })
+        });
+        if (!res.ok) { showMediaToast('Snippet not found in library', true); return; }
+        const data = await res.json();
+        if (!data || !data.success || !data.node) { showMediaToast('Snippet failed to insert', true); return; }
+        let parentId = selectedId || activeDoc.id;
+        let parent = findNode(activeDoc, parentId);
+        const parentTag = (parent?.tag || parent?.type || '').toLowerCase();
+        if (!parent || (!isContainerTag(parentTag) && parentTag !== 'component')) {
+          parentId = activeDoc.id;
+        }
+        await applyOp({ type: 'insert_child', parentId: parentId, child: data.node });
+        selectedId = data.node.id;
+        showMediaToast('Inserted ' + name);
+      } catch (err) {
+        showMediaToast('Snippet failed to insert', true);
+      }
+    }
+
+    // ------------------------------------------------------------------
+    // Media context menu (right-click on a canvas element)
+    // ------------------------------------------------------------------
+    let mediaMenuEl = null;
+    let mediaToastEl = null;
+
+    function hideMediaMenu() {
+      if (mediaMenuEl && mediaMenuEl.parentNode) mediaMenuEl.parentNode.removeChild(mediaMenuEl);
+      mediaMenuEl = null;
+    }
+
+    function showMediaToast(message, isError) {
+      if (mediaToastEl && mediaToastEl.parentNode) mediaToastEl.parentNode.removeChild(mediaToastEl);
+      const t = document.createElement('div');
+      t.textContent = String(message);
+      t.style.cssText = 'position:fixed;bottom:20px;left:50%;transform:translateX(-50%);z-index:1000001;padding:10px 16px;border-radius:8px;font-size:13px;font-family:-apple-system,BlinkMacSystemFont,Segoe UI,sans-serif;color:#f8fafc;background:' + (isError ? '#b91c1c' : '#1e293b') + ';border:1px solid ' + (isError ? '#ef4444' : '#334155') + ';box-shadow:0 10px 30px rgba(0,0,0,0.5);';
+      document.body.appendChild(t);
+      mediaToastEl = t;
+      window.setTimeout(function () {
+        if (mediaToastEl === t && t.parentNode) t.parentNode.removeChild(t);
+        if (mediaToastEl === t) mediaToastEl = null;
+      }, 3200);
+    }
+
+    function mediaMenuDivider() {
+      const d = document.createElement('div');
+      d.style.cssText = 'height:1px;background:#334155;margin:4px 0;';
+      return d;
+    }
+
+    function mediaMenuButton(label, onClick, disabled) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.textContent = label;
+      btn.style.cssText = 'display:block;width:100%;text-align:left;padding:7px 16px;background:transparent;border:none;font-size:13px;white-space:nowrap;font-family:inherit;color:' + (disabled ? '#64748b' : '#e2e8f0') + ';cursor:' + (disabled ? 'not-allowed' : 'pointer') + ';';
+      if (disabled) {
+        btn.disabled = true;
+      } else {
+        btn.addEventListener('mouseenter', function () { btn.style.background = '#334155'; });
+        btn.addEventListener('mouseleave', function () { btn.style.background = 'transparent'; });
+        btn.addEventListener('click', function (ev) {
+          ev.preventDefault();
+          ev.stopPropagation();
+          hideMediaMenu();
+          onClick();
+        });
+      }
+      return btn;
+    }
+
+    function showMediaMenu(nodeId, clientX, clientY, meta) {
+      hideMediaMenu();
+      const node = activeDoc ? findNode(activeDoc, nodeId) : null;
+      const tag = node ? String(node.tag || node.type || '').toLowerCase() : '';
+      const src = node && node.attributes && typeof node.attributes.src === 'string' ? node.attributes.src : '';
+      const menu = document.createElement('div');
+      menu.id = '__nova_media_menu';
+      menu.style.cssText = 'position:fixed;z-index:1000000;min-width:230px;background:#1e293b;border:1px solid #334155;border-radius:8px;padding:6px 0;box-shadow:0 10px 30px rgba(0,0,0,0.5);font-family:-apple-system,BlinkMacSystemFont,Segoe UI,sans-serif;';
+      const title = document.createElement('div');
+      title.textContent = tag ? ('<' + tag + '>') : 'element';
+      title.style.cssText = 'padding:4px 16px 8px;color:#94a3b8;font-size:11px;text-transform:uppercase;letter-spacing:0.04em;border-bottom:1px solid #334155;margin-bottom:4px;';
+      menu.appendChild(title);
+
+      if (tag === 'image') {
+        menu.appendChild(mediaMenuButton(src ? 'Optimize image...' : 'Optimize image (no source)', function () {
+          openImageDialog(nodeId, src);
+        }, !src));
+        menu.appendChild(mediaMenuButton(src ? 'Convert to AVIF' : 'Convert to AVIF (no source)', function () {
+          optimizeImage(nodeId, src, 'avif');
+        }, !src));
+        menu.appendChild(mediaMenuButton(src ? 'Image info' : 'Image info (no source)', function () {
+          showImageInfo(src);
+        }, !src));
+        menu.appendChild(mediaMenuDivider());
+      }
+
+      if (tag === 'video') {
+        const at = meta && typeof meta.currentTime === 'number' ? meta.currentTime : 0;
+        menu.appendChild(mediaMenuButton(src ? ('Extract frame as image @ ' + at.toFixed(2) + 's') : 'Extract frame as image (no source)', function () {
+          extractFrameFromVideo(nodeId, src, at);
+        }, !src));
+        menu.appendChild(mediaMenuButton('Trim / Crop / Convert...', function () {
+          openMediaDialog(nodeId, src, meta && typeof meta.duration === 'number' ? meta.duration : 0);
+        }, !src));
+        menu.appendChild(mediaMenuDivider());
+      }
+
+      if (tag === 'audio') {
+        menu.appendChild(mediaMenuButton(src ? 'Convert / Trim audio...' : 'Convert / Trim audio (no source)', function () {
+          openAudioDialog(nodeId, src, meta && typeof meta.duration === 'number' ? meta.duration : 0);
+        }, !src));
+        menu.appendChild(mediaMenuDivider());
+      }
+
+      // The text and the sections can be animated, from the right-click menu.
+      if (tag === 'text' || tag === 'heading' || tag === 'link' || tag === 'badge') {
+        menu.appendChild(mediaMenuButton('Animate the text...', function () {
+          openAnimateDialog(nodeId, 'the text');
+        }));
+      }
+      if (tag === 'section' || tag === 'card' || tag === 'view' || tag === 'container' ||
+          tag === 'article' || tag === 'main' || tag === 'aside' || tag === 'header' ||
+          tag === 'footer' || tag === 'nav' || tag === 'grid') {
+        menu.appendChild(mediaMenuButton('Animate the section...', function () {
+          openAnimateDialog(nodeId, 'the section');
+        }));
+        menu.appendChild(mediaMenuButton('Gradient...', function () {
+          openDesignPanel();
+        }));
+        menu.appendChild(mediaMenuDivider());
+      }
+      menu.appendChild(mediaMenuButton('Duplicate', function () { duplicateNodeById(nodeId); }));
+      menu.appendChild(mediaMenuButton('Delete', function () {
+        if (!activeDoc || nodeId === activeDoc.id) return;
+        selectedId = activeDoc.id;
+        applyOp({ type: 'remove_child', targetId: nodeId });
+      }));
+      menu.appendChild(mediaMenuButton('Copy ID', function () {
+        try { if (navigator.clipboard) navigator.clipboard.writeText(nodeId); } catch (err) {}
+      }));
+
+      document.body.appendChild(menu);
+      const maxX = Math.max(8, window.innerWidth - menu.offsetWidth - 8);
+      const maxY = Math.max(8, window.innerHeight - menu.offsetHeight - 8);
+      menu.style.left = Math.max(8, Math.min(clientX, maxX)) + 'px';
+      menu.style.top = Math.max(8, Math.min(clientY, maxY)) + 'px';
+      mediaMenuEl = menu;
+    }
+
+    function cloneNodeWithFreshIds(node) {
+      const clone = {
+        tag: node.tag || node.type || 'view',
+        attributes: Object.assign({}, node.attributes || {}),
+        styles: Object.assign({}, node.styles || {}),
+        children: []
+      };
+      if (Array.isArray(node.children)) {
+        for (const child of node.children) {
+          if (child && typeof child !== 'string') clone.children.push(cloneNodeWithFreshIds(child));
+        }
+      }
+      return clone;
+    }
+
+    function duplicateNodeById(nodeId) {
+      if (!activeDoc) return;
+      const node = findNode(activeDoc, nodeId);
+      if (!node || nodeId === activeDoc.id) return;
+      const info = findParentAndIndex(activeDoc, nodeId);
+      const clone = cloneNodeWithFreshIds(node);
+      if (info) {
+        applyOp({ type: 'insert_child', parentId: info.parent.id, child: clone, index: info.index + 1 });
+      } else {
+        applyOp({ type: 'insert_child', parentId: activeDoc.id, child: clone });
+      }
+    }
+
+    async function extractFrameFromVideo(nodeId, src, at) {
+      if (!src) { showMediaToast('This video has no source path.', true); return; }
+      showMediaToast('Extracting frame at ' + at.toFixed(2) + 's...');
+      try {
+        const res = await fetch('/__nova_api/media/extract-frame', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ sourcePath: src, timeSec: at, format: 'jpg' })
+        });
+        const data = await res.json();
+        if (!data || !data.success) { showMediaToast('Extract failed: ' + ((data && data.error) || 'unknown error'), true); return; }
+        const asset = data.asset;
+        const child = { tag: 'image', attributes: { src: asset.path, alt: 'Extracted frame' }, styles: { width: '100%', 'border-radius': '6px' }, children: [] };
+        const info = findParentAndIndex(activeDoc, nodeId);
+        if (info) {
+          await applyOp({ type: 'insert_child', parentId: info.parent.id, child: child, index: info.index + 1 });
+        } else if (activeDoc) {
+          await applyOp({ type: 'insert_child', parentId: activeDoc.id, child: child });
+        }
+        showMediaToast('Saved ' + asset.path);
+      } catch (err) {
+        showMediaToast('Extract failed: ' + (err && err.message ? err.message : String(err)), true);
+      }
+    }
+
+    async function optimizeImage(nodeId, src, format, options) {
+      if (!src) { showMediaToast('This image has no source path.', true); return; }
+      const opts = options || {};
+      showMediaToast('Optimizing image (' + format + ')...');
+      try {
+        const res = await fetch('/__nova_api/media/image-ladder', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            sourcePath: src,
+            format: format,
+            crop: opts.crop,
+            widths: opts.widths,
+            quality: opts.quality
+          })
+        });
+        const data = await res.json();
+        if (!data || !data.success) { showMediaToast('Optimize failed: ' + ((data && data.error) || 'unknown error'), true); return; }
+        const ladder = data.ladder || {};
+        const variants = (ladder.variants || []).filter(function (v) { return v && v.format === format; });
+        if (!variants.length) { showMediaToast('No variant was produced.', true); return; }
+        variants.sort(function (a, b) { return b.width - a.width; });
+        const best = variants[0];
+        applyOp({ type: 'set_attribute', targetId: nodeId, key: 'src', value: best.path });
+        // The intrinsic size, so the page does not jump when the new file
+        // arrives (a cropped image has a different ratio than the source).
+        applyOp({ type: 'set_attribute', targetId: nodeId, key: 'width', value: String(best.width) });
+        applyOp({ type: 'set_attribute', targetId: nodeId, key: 'height', value: String(best.height) });
+        const srcset = ladder.srcset ? ladder.srcset[format] : '';
+        if (srcset) applyOp({ type: 'set_attribute', targetId: nodeId, key: 'srcset', value: srcset });
+        applyOp({ type: 'set_attribute', targetId: nodeId, key: 'sizes', value: '100vw' });
+        if (ladder.lqip) {
+          applyOp({ type: 'set_style', targetId: nodeId, property: 'background-image', value: 'url(' + ladder.lqip + ')' });
+          applyOp({ type: 'set_style', targetId: nodeId, property: 'background-size', value: 'cover' });
+        }
+        const total = variants.reduce(function (sum, v) { return sum + (v.bytes || 0); }, 0);
+        showMediaToast('Optimized to ' + format + ': ' + best.path + ' (' + Math.round(total / 1024) + ' kB, ' + ladder.width + 'x' + ladder.height + ')');
+      } catch (err) {
+        showMediaToast('Optimize failed: ' + (err && err.message ? err.message : String(err)), true);
+      }
+    }
+
+
+    // ---- The image dialog (the image counterpart of the video dialog) ----
+
+    function openImageDialog(nodeId, src) {
+      if (!src) { showMediaToast('This image has no source path.', true); return; }
+      const existing = document.getElementById('__nova_media_dialog');
+      if (existing && existing.parentNode) existing.parentNode.removeChild(existing);
+
+      const backdrop = document.createElement('div');
+      backdrop.id = '__nova_media_dialog';
+      backdrop.style.cssText = 'position:fixed;top:0;left:0;right:0;bottom:0;z-index:1000002;background:rgba(2,6,23,0.6);display:flex;align-items:center;justify-content:center;font-family:-apple-system,BlinkMacSystemFont,Segoe UI,sans-serif;';
+
+      const panel = document.createElement('div');
+      panel.style.cssText = 'width:460px;max-width:92vw;max-height:90vh;overflow:auto;background:#1e293b;border:1px solid #334155;border-radius:12px;padding:20px;box-shadow:0 20px 60px rgba(0,0,0,0.6);color:#e2e8f0;';
+
+      const close = function () {
+        if (backdrop.parentNode) backdrop.parentNode.removeChild(backdrop);
+      };
+
+      const heading = document.createElement('h3');
+      heading.textContent = 'Image: Optimize / Crop / Convert';
+      heading.style.cssText = 'margin:0 0 12px;font-size:15px;font-weight:600;';
+      panel.appendChild(heading);
+
+      const preview = document.createElement('img');
+      preview.src = previewUrlForSrc(src);
+      preview.alt = 'The image being edited';
+      preview.style.cssText = 'width:100%;max-height:220px;object-fit:contain;border-radius:8px;background:#0f172a;margin-bottom:6px;';
+      panel.appendChild(preview);
+
+      const formatSelect = document.createElement('select');
+      formatSelect.style.cssText = 'background:#0f172a;border:1px solid #334155;border-radius:6px;color:#e2e8f0;padding:4px 8px;font-size:13px;';
+      ['webp', 'avif', 'jpeg', 'png'].forEach(function (f) {
+        const opt = document.createElement('option');
+        opt.value = f;
+        opt.textContent = f;
+        formatSelect.appendChild(opt);
+      });
+      panel.appendChild(mediaDialogField('Output format', formatSelect));
+
+      panel.appendChild(mediaSectionTitle('Resize (px)'));
+      const widthInput = mediaNumberInput(0, 0, undefined, 1);
+      panel.appendChild(mediaDialogField('Max width (0 = keep)', widthInput));
+
+      panel.appendChild(mediaSectionTitle('Crop (px)'));
+      const cropX = mediaNumberInput(0, 0);
+      const cropY = mediaNumberInput(0, 0);
+      const cropW = mediaNumberInput(0, 1);
+      const cropH = mediaNumberInput(0, 1);
+      panel.appendChild(mediaDialogField('X', cropX));
+      panel.appendChild(mediaDialogField('Y', cropY));
+      panel.appendChild(mediaDialogField('Width', cropW));
+      panel.appendChild(mediaDialogField('Height', cropH));
+
+      panel.appendChild(mediaSectionTitle('Quality'));
+      const qualityInput = mediaNumberInput(80, 1, 100, 1);
+      panel.appendChild(mediaDialogField('Quality (1-100)', qualityInput));
+
+      const applyBtn = mediaDialogButton('Optimize & apply');
+      applyBtn.addEventListener('click', function () {
+        const options = { quality: Number(qualityInput.value) };
+        const maxWidth = Number(widthInput.value);
+        if (maxWidth > 0) options.widths = [maxWidth];
+        const cw = Number(cropW.value);
+        const ch = Number(cropH.value);
+        if (cw > 0 && ch > 0) {
+          options.crop = { x: Number(cropX.value), y: Number(cropY.value), w: cw, h: ch };
+        }
+        optimizeImage(nodeId, src, formatSelect.value, options);
+        close();
+      });
+      panel.appendChild(applyBtn);
+
+      backdrop.appendChild(panel);
+      document.body.appendChild(backdrop);
+      backdrop.addEventListener('click', function (ev) { if (ev.target === backdrop) close(); });
+    }
+
+    async function showImageInfo(src) {
+      if (!src) { showMediaToast('This image has no source path.', true); return; }
+      showMediaToast('Reading the image...');
+      try {
+        const res = await fetch('/__nova_api/media/image-info', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ sourcePath: src })
+        });
+        const data = await res.json();
+        if (!data || !data.success) { showMediaToast('Info failed: ' + ((data && data.error) || 'unknown error'), true); return; }
+        const info = data.info || {};
+        const existing = document.getElementById('__nova_media_dialog');
+        if (existing && existing.parentNode) existing.parentNode.removeChild(existing);
+        const backdrop = document.createElement('div');
+        backdrop.id = '__nova_media_dialog';
+        backdrop.style.cssText = 'position:fixed;top:0;left:0;right:0;bottom:0;z-index:1000002;background:rgba(2,6,23,0.6);display:flex;align-items:center;justify-content:center;font-family:-apple-system,BlinkMacSystemFont,Segoe UI,sans-serif;';
+        const panel = document.createElement('div');
+        panel.style.cssText = 'width:400px;max-width:92vw;background:#1e293b;border:1px solid #334155;border-radius:12px;padding:20px;box-shadow:0 20px 60px rgba(0,0,0,0.6);color:#e2e8f0;';
+        const close = function () { if (backdrop.parentNode) backdrop.parentNode.removeChild(backdrop); };
+        const heading = document.createElement('h3');
+        heading.textContent = 'Image info';
+        heading.style.cssText = 'margin:0 0 12px;font-size:15px;font-weight:600;';
+        panel.appendChild(heading);
+        const rows = [
+          ['Source', src],
+          ['Size', info.width + ' x ' + info.height],
+          ['Format', info.format || 'unknown'],
+          ['Alpha', info.hasAlpha ? 'yes' : 'no'],
+          ['File size', Math.round((info.bytes || 0) / 1024) + ' kB']
+        ];
+        rows.forEach(function (row) {
+          const line = document.createElement('div');
+          line.style.cssText = 'display:flex;justify-content:space-between;gap:12px;padding:5px 0;border-bottom:1px solid #1e293b;font-size:13px;';
+          const key = document.createElement('span');
+          key.textContent = row[0];
+          key.style.cssText = 'color:#94a3b8;';
+          const value = document.createElement('span');
+          value.textContent = String(row[1]);
+          value.style.cssText = 'font-weight:600;text-align:right;word-break:break-all;';
+          line.appendChild(key);
+          line.appendChild(value);
+          panel.appendChild(line);
+        });
+        const closeBtn = mediaDialogButton('Close');
+        closeBtn.addEventListener('click', close);
+        panel.appendChild(closeBtn);
+        backdrop.appendChild(panel);
+        document.body.appendChild(backdrop);
+        backdrop.addEventListener('click', function (ev) { if (ev.target === backdrop) close(); });
+      } catch (err) {
+        showMediaToast('Info failed: ' + (err && err.message ? err.message : String(err)), true);
+      }
+    }
+
+
+    // ---- Animate an element (the text, a section, anything) ----
+
+    function openAnimateDialog(nodeId, kindLabel) {
+      fetch('/__nova_api/motion')
+        .then(function (res) { return res.json(); })
+        .then(function (data) {
+          const motion = (data && data.motion) || { animations: [] };
+          const animations = motion.animations || [];
+          if (!animations.length) {
+            showMediaToast('No animations yet - add one in the Motion tab.', true);
+            return;
+          }
+          const existing = document.getElementById('__nova_media_dialog');
+          if (existing && existing.parentNode) existing.parentNode.removeChild(existing);
+
+          const backdrop = document.createElement('div');
+          backdrop.id = '__nova_media_dialog';
+          backdrop.style.cssText = 'position:fixed;top:0;left:0;right:0;bottom:0;z-index:1000002;background:rgba(2,6,23,0.6);display:flex;align-items:center;justify-content:center;font-family:-apple-system,BlinkMacSystemFont,Segoe UI,sans-serif;';
+
+          const panel = document.createElement('div');
+          panel.style.cssText = 'width:420px;max-width:92vw;background:#1e293b;border:1px solid #334155;border-radius:12px;padding:20px;box-shadow:0 20px 60px rgba(0,0,0,0.6);color:#e2e8f0;';
+
+          const close = function () {
+            if (backdrop.parentNode) backdrop.parentNode.removeChild(backdrop);
+          };
+
+          const heading = document.createElement('h3');
+          heading.textContent = 'Animate ' + kindLabel;
+          heading.style.cssText = 'margin:0 0 12px;font-size:15px;font-weight:600;';
+          panel.appendChild(heading);
+
+          const select = document.createElement('select');
+          select.style.cssText = 'width:100%;background:#0f172a;border:1px solid #334155;border-radius:6px;color:#e2e8f0;padding:6px 8px;font-size:13px;';
+          animations.forEach(function (anim) {
+            const opt = document.createElement('option');
+            opt.value = anim.name;
+            opt.textContent = anim.name + '  (' + (anim.trigger || 'load') + ')';
+            select.appendChild(opt);
+          });
+          panel.appendChild(mediaDialogField('Animation', select));
+
+          const applyBtn = mediaDialogButton('Apply');
+          applyBtn.addEventListener('click', function () {
+            applyOp({ type: 'set_attribute', targetId: nodeId, key: 'animation', value: select.value });
+            close();
+          });
+          panel.appendChild(applyBtn);
+
+          const clearBtn = mediaDialogButton('Clear the animation');
+          clearBtn.addEventListener('click', function () {
+            applyOp({ type: 'set_attribute', targetId: nodeId, key: 'animation', value: '' });
+            close();
+          });
+          panel.appendChild(clearBtn);
+
+          backdrop.appendChild(panel);
+          document.body.appendChild(backdrop);
+          backdrop.addEventListener('click', function (ev) { if (ev.target === backdrop) close(); });
+        })
+        .catch(function (err) {
+          showMediaToast('Could not load the animations: ' + (err && err.message ? err.message : String(err)), true);
+        });
+    }
+
+    function previewUrlForSrc(src) {
+      if (src.indexOf('http:') === 0 || src.indexOf('https:') === 0 || src.indexOf('data:') === 0 || src.indexOf('blob:') === 0 || src.charAt(0) === '/') {
+        return src;
+      }
+      return '/' + (src.indexOf('./') === 0 ? src.slice(2) : src);
+    }
+
+    function mediaSectionTitle(text) {
+      const el = document.createElement('div');
+      el.textContent = text;
+      el.style.cssText = 'margin:14px 0 4px;font-size:11px;font-weight:600;text-transform:uppercase;letter-spacing:0.06em;color:#94a3b8;border-top:1px solid #334155;padding-top:10px;';
+      return el;
+    }
+
+    function mediaDialogField(labelText, inputEl) {
+      const row = document.createElement('div');
+      row.style.cssText = 'display:flex;align-items:center;justify-content:space-between;gap:10px;margin:6px 0;font-size:13px;color:#cbd5e1;';
+      const span = document.createElement('span');
+      span.textContent = labelText;
+      row.appendChild(span);
+      row.appendChild(inputEl);
+      return row;
+    }
+
+    function mediaNumberInput(value, min, max, step) {
+      const input = document.createElement('input');
+      input.type = 'number';
+      input.value = String(value);
+      if (min !== undefined) input.min = String(min);
+      if (max !== undefined) input.max = String(max);
+      if (step !== undefined) input.step = String(step);
+      input.style.cssText = 'width:110px;background:#0f172a;border:1px solid #334155;border-radius:6px;color:#e2e8f0;padding:4px 8px;font-size:13px;';
+      return input;
+    }
+
+    function mediaDialogButton(label) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.textContent = label;
+      btn.style.cssText = 'margin-top:10px;width:100%;padding:8px;background:#2563eb;border:none;border-radius:6px;color:#fff;font-size:13px;font-weight:600;cursor:pointer;';
+      return btn;
+    }
+
+    async function runMediaOp(url, payload, onDone) {
+      showMediaToast('Processing...');
+      try {
+        const res = await fetch(url, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload)
+        });
+        const data = await res.json();
+        if (!data || !data.success) {
+          showMediaToast('Failed: ' + ((data && data.error) || 'unknown error'), true);
+          return;
+        }
+        showMediaToast('Saved ' + data.asset.path);
+        if (onDone) onDone(data.asset);
+      } catch (err) {
+        showMediaToast('Failed: ' + (err && err.message ? err.message : String(err)), true);
+      }
+    }
+
+    function insertResultVideoAfter(nodeId, asset) {
+      const child = {
+        tag: 'video',
+        attributes: { src: asset.path, controls: 'true' },
+        styles: { width: '100%', 'border-radius': '6px' },
+        children: []
+      };
+      const info = findParentAndIndex(activeDoc, nodeId);
+      if (info) {
+        applyOp({ type: 'insert_child', parentId: info.parent.id, child: child, index: info.index + 1 });
+      } else if (activeDoc) {
+        applyOp({ type: 'insert_child', parentId: activeDoc.id, child: child });
+      }
+    }
+
+    function openMediaDialog(nodeId, src, duration) {
+      if (!src) { showMediaToast('This element has no source path.', true); return; }
+      const existing = document.getElementById('__nova_media_dialog');
+      if (existing && existing.parentNode) existing.parentNode.removeChild(existing);
+
+      const backdrop = document.createElement('div');
+      backdrop.id = '__nova_media_dialog';
+      backdrop.style.cssText = 'position:fixed;top:0;left:0;right:0;bottom:0;z-index:1000002;background:rgba(2,6,23,0.6);display:flex;align-items:center;justify-content:center;font-family:-apple-system,BlinkMacSystemFont,Segoe UI,sans-serif;';
+
+      const panel = document.createElement('div');
+      panel.style.cssText = 'width:460px;max-width:92vw;max-height:90vh;overflow:auto;background:#1e293b;border:1px solid #334155;border-radius:12px;padding:20px;box-shadow:0 20px 60px rgba(0,0,0,0.6);color:#e2e8f0;';
+
+      const close = function () {
+        if (backdrop.parentNode) backdrop.parentNode.removeChild(backdrop);
+      };
+
+      const heading = document.createElement('h3');
+      heading.textContent = 'Video: Trim / Crop / Convert';
+      heading.style.cssText = 'margin:0 0 12px;font-size:15px;font-weight:600;';
+      panel.appendChild(heading);
+
+      const preview = document.createElement('video');
+      preview.src = previewUrlForSrc(src);
+      preview.controls = true;
+      preview.style.cssText = 'width:100%;border-radius:8px;background:#000;margin-bottom:6px;max-height:240px;';
+      panel.appendChild(preview);
+
+      const presetSelect = document.createElement('select');
+      presetSelect.style.cssText = 'background:#0f172a;border:1px solid #334155;border-radius:6px;color:#e2e8f0;padding:4px 8px;font-size:13px;';
+      ['mp4', 'webm'].forEach(function (p) {
+        const opt = document.createElement('option');
+        opt.value = p;
+        opt.textContent = p;
+        presetSelect.appendChild(opt);
+      });
+      panel.appendChild(mediaDialogField('Output format', presetSelect));
+
+      // ---- Trim ----
+      panel.appendChild(mediaSectionTitle('Trim'));
+      const startInput = mediaNumberInput(0, 0, duration || undefined, 0.1);
+      const durationInput = mediaNumberInput(duration ? Number(duration.toFixed(2)) : 5, 0.1, undefined, 0.1);
+      panel.appendChild(mediaDialogField('Start (s)', startInput));
+      panel.appendChild(mediaDialogField('Duration (s)', durationInput));
+      const trimBtn = mediaDialogButton('Trim & insert');
+      trimBtn.addEventListener('click', function () {
+        runMediaOp('/__nova_api/media/trim', {
+          sourcePath: src,
+          startSec: Number(startInput.value),
+          durationSec: Number(durationInput.value),
+          preset: presetSelect.value
+        }, function (asset) { insertResultVideoAfter(nodeId, asset); close(); });
+      });
+      panel.appendChild(trimBtn);
+
+      // ---- Crop ----
+      panel.appendChild(mediaSectionTitle('Crop (px)'));
+      const cropX = mediaNumberInput(0, 0);
+      const cropY = mediaNumberInput(0, 0);
+      const cropW = mediaNumberInput(0, 1);
+      const cropH = mediaNumberInput(0, 1);
+      panel.appendChild(mediaDialogField('X', cropX));
+      panel.appendChild(mediaDialogField('Y', cropY));
+      panel.appendChild(mediaDialogField('Width', cropW));
+      panel.appendChild(mediaDialogField('Height', cropH));
+      const cropBtn = mediaDialogButton('Crop & insert');
+      cropBtn.addEventListener('click', function () {
+        runMediaOp('/__nova_api/media/crop', {
+          sourcePath: src,
+          crop: { x: Number(cropX.value), y: Number(cropY.value), w: Number(cropW.value), h: Number(cropH.value) },
+          preset: presetSelect.value
+        }, function (asset) { insertResultVideoAfter(nodeId, asset); close(); });
+      });
+      panel.appendChild(cropBtn);
+
+      // ---- Convert ----
+      panel.appendChild(mediaSectionTitle('Convert / resize'));
+      const crfInput = mediaNumberInput(28, 0, 51, 1);
+      const widthInput = mediaNumberInput(0, 0, undefined, 2);
+      panel.appendChild(mediaDialogField('Quality (CRF)', crfInput));
+      panel.appendChild(mediaDialogField('Width px (0 = keep)', widthInput));
+      const convertBtn = mediaDialogButton('Convert & insert');
+      convertBtn.addEventListener('click', function () {
+        const payload = { sourcePath: src, preset: presetSelect.value, crf: Number(crfInput.value) };
+        const w = Number(widthInput.value);
+        if (w > 0) payload.width = w;
+        runMediaOp('/__nova_api/media/convert', payload, function (asset) { insertResultVideoAfter(nodeId, asset); close(); });
+      });
+      panel.appendChild(convertBtn);
+
+      backdrop.appendChild(panel);
+      document.body.appendChild(backdrop);
+      backdrop.addEventListener('click', function (ev) { if (ev.target === backdrop) close(); });
+    }
+
+    function insertResultAudioAfter(nodeId, asset) {
+      const child = {
+        tag: 'audio',
+        attributes: { src: asset.path, controls: 'true' },
+        styles: { width: '100%' },
+        children: []
+      };
+      const info = findParentAndIndex(activeDoc, nodeId);
+      if (info) {
+        applyOp({ type: 'insert_child', parentId: info.parent.id, child: child, index: info.index + 1 });
+      } else if (activeDoc) {
+        applyOp({ type: 'insert_child', parentId: activeDoc.id, child: child });
+      }
+    }
+
+    // The audio counterpart of the video dialog (F-50): one format, one
+    // bitrate and an optional trim, all through the same media engine.
+    function openAudioDialog(nodeId, src, duration) {
+      if (!src) { showMediaToast('This element has no source path.', true); return; }
+      const existing = document.getElementById('__nova_audio_dialog');
+      if (existing && existing.parentNode) existing.parentNode.removeChild(existing);
+
+      const backdrop = document.createElement('div');
+      backdrop.id = '__nova_audio_dialog';
+      backdrop.style.cssText = 'position:fixed;top:0;left:0;right:0;bottom:0;z-index:1000002;background:rgba(2,6,23,0.6);display:flex;align-items:center;justify-content:center;font-family:-apple-system,BlinkMacSystemFont,Segoe UI,sans-serif;';
+
+      const panel = document.createElement('div');
+      panel.style.cssText = 'width:400px;max-width:92vw;background:#1e293b;border:1px solid #334155;border-radius:12px;padding:20px;box-shadow:0 20px 60px rgba(0,0,0,0.6);color:#e2e8f0;';
+
+      const close = function () {
+        if (backdrop.parentNode) backdrop.parentNode.removeChild(backdrop);
+      };
+
+      const heading = document.createElement('h3');
+      heading.textContent = 'Audio: Convert / Trim';
+      heading.style.cssText = 'margin:0 0 12px;font-size:15px;font-weight:600;';
+      panel.appendChild(heading);
+
+      const preview = document.createElement('audio');
+      preview.src = previewUrlForSrc(src);
+      preview.controls = true;
+      preview.style.cssText = 'width:100%;margin-bottom:6px;';
+      panel.appendChild(preview);
+
+      const presetSelect = document.createElement('select');
+      presetSelect.style.cssText = 'background:#0f172a;border:1px solid #334155;border-radius:6px;color:#e2e8f0;padding:4px 8px;font-size:13px;';
+      ['mp3', 'ogg', 'm4a'].forEach(function (p) {
+        const opt = document.createElement('option');
+        opt.value = p;
+        opt.textContent = p;
+        presetSelect.appendChild(opt);
+      });
+      panel.appendChild(mediaDialogField('Output format', presetSelect));
+
+      const bitrateSelect = document.createElement('select');
+      bitrateSelect.style.cssText = presetSelect.style.cssText;
+      ['96k', '128k', '192k', '320k'].forEach(function (b) {
+        const opt = document.createElement('option');
+        opt.value = b;
+        opt.textContent = b;
+        if (b === '128k') opt.selected = true;
+        bitrateSelect.appendChild(opt);
+      });
+      panel.appendChild(mediaDialogField('Bitrate', bitrateSelect));
+
+      panel.appendChild(mediaSectionTitle('Trim'));
+      const startInput = mediaNumberInput(0, 0, duration || undefined, 0.1);
+      const durationInput = mediaNumberInput(duration ? Number(duration.toFixed(2)) : 5, 0.1, undefined, 0.1);
+      panel.appendChild(mediaDialogField('Start (s)', startInput));
+      panel.appendChild(mediaDialogField('Duration (s)', durationInput));
+
+      const convertBtn = mediaDialogButton('Convert & insert');
+      convertBtn.addEventListener('click', function () {
+        runMediaOp('/__nova_api/media/audio-convert', {
+          sourcePath: src,
+          preset: presetSelect.value,
+          bitrate: bitrateSelect.value,
+          startSec: Number(startInput.value),
+          durationSec: Number(durationInput.value)
+        }, function (asset) { insertResultAudioAfter(nodeId, asset); close(); });
+      });
+      panel.appendChild(convertBtn);
+
+      backdrop.appendChild(panel);
+      document.body.appendChild(backdrop);
+      backdrop.addEventListener('click', function (ev) { if (ev.target === backdrop) close(); });
+    }
+
+    // ---- The design panel: the fonts, the palette and the gradient ----
+
+    function closeDesignPanel() {
+      const el = document.getElementById('__nova_design_panel');
+      if (el && el.parentNode) el.parentNode.removeChild(el);
+    }
+
+    function designRow(labelText, control) {
+      const row = document.createElement('div');
+      row.style.cssText = 'display:flex;align-items:center;gap:8px;padding:5px 0;';
+      const key = document.createElement('label');
+      key.textContent = labelText;
+      key.style.cssText = 'flex:1;font-size:12px;color:#94a3b8;';
+      row.appendChild(key);
+      row.appendChild(control);
+      return row;
+    }
+
+    function designColorInput(value, onChange) {
+      const wrap = document.createElement('div');
+      wrap.style.cssText = 'display:flex;align-items:center;gap:6px;';
+      const picker = document.createElement('input');
+      picker.type = 'color';
+      picker.value = /^#[0-9a-f]{6}$/i.test(String(value || '')) ? value : '#38bdf8';
+      picker.style.cssText = 'width:34px;height:26px;border:1px solid #334155;border-radius:6px;background:transparent;padding:0;cursor:pointer;';
+      const text = document.createElement('input');
+      text.type = 'text';
+      text.value = String(value || '');
+      text.style.cssText = 'width:82px;background:#0f172a;border:1px solid #334155;border-radius:6px;color:#e2e8f0;padding:4px 6px;font-size:12px;';
+      picker.addEventListener('input', function () { text.value = picker.value; onChange(picker.value); });
+      text.addEventListener('change', function () { onChange(text.value); });
+      wrap.appendChild(picker);
+      wrap.appendChild(text);
+      return wrap;
+    }
+
+    /**
+     * A preview of a font, in that font. The Studio's own document needs the
+     * @font-face for it - the font file is served by the same origin as the
+     * project, so the preview needs no download of its own.
+     */
+    function fontPreviewStyle() {
+      if (document.getElementById('__nova_font_preview_faces')) return;
+      const style = document.createElement('style');
+      style.id = '__nova_font_preview_faces';
+      document.head.appendChild(style);
+    }
+
+    function ensureFontFace(family, source) {
+      fontPreviewStyle();
+      const style = document.getElementById('__nova_font_preview_faces');
+      const rule = '@font-face { font-family: "' + family + '"; src: url("/' + source + '") format("woff2"); font-display: swap; }';
+      if (style.textContent.indexOf(rule) >= 0) return;
+      style.textContent = style.textContent + '\n' + rule;
+    }
+
+    function fontPreview(family, source, sample) {
+      if (source) ensureFontFace(family, source);
+      const box = document.createElement('div');
+      box.style.cssText = 'background:#0f172a;border:1px solid #334155;border-radius:8px;padding:8px 10px;margin-bottom:6px;';
+      const name = document.createElement('div');
+      name.textContent = family;
+      name.style.cssText = 'font-size:10px;color:#94a3b8;text-transform:uppercase;letter-spacing:0.05em;';
+      const text = document.createElement('div');
+      text.textContent = sample || 'The quick brown fox jumps over the lazy dog';
+      text.style.cssText = 'font-size:15px;color:#e2e8f0;margin-top:4px;line-height:1.3;' +
+        (family ? 'font-family: "' + family + '", sans-serif;' : '');
+      box.appendChild(name);
+      box.appendChild(text);
+      return box;
+    }
+
+    async function openDesignPanel() {
+      closeDesignPanel();
+      const panel = document.createElement('div');
+      panel.id = '__nova_design_panel';
+      panel.style.cssText = 'position:fixed;top:64px;right:16px;z-index:1000001;width:380px;max-height:80vh;display:flex;flex-direction:column;background:#1e293b;border:1px solid #334155;border-radius:12px;box-shadow:0 20px 60px rgba(0,0,0,0.6);color:#e2e8f0;font-family:-apple-system,BlinkMacSystemFont,Segoe UI,sans-serif;overflow:hidden;';
+
+      const header = document.createElement('div');
+      header.style.cssText = 'display:flex;align-items:center;justify-content:space-between;padding:12px 14px;border-bottom:1px solid #334155;';
+      const h = document.createElement('span');
+      h.textContent = 'Design';
+      h.style.cssText = 'font-size:14px;font-weight:600;';
+      const closeBtn = document.createElement('button');
+      closeBtn.type = 'button';
+      closeBtn.textContent = '×';
+      closeBtn.style.cssText = 'background:transparent;border:none;color:#94a3b8;font-size:18px;cursor:pointer;line-height:1;';
+      closeBtn.addEventListener('click', closeDesignPanel);
+      header.appendChild(h);
+      header.appendChild(closeBtn);
+      panel.appendChild(header);
+
+      const body = document.createElement('div');
+      body.style.cssText = 'overflow:auto;padding:10px 14px;flex:1;';
+      panel.appendChild(body);
+
+      const footer = document.createElement('div');
+      footer.style.cssText = 'display:flex;gap:8px;padding:10px 12px;border-top:1px solid #334155;';
+      const saveBtn = document.createElement('button');
+      saveBtn.type = 'button';
+      saveBtn.textContent = 'Save to project';
+      saveBtn.style.cssText = 'flex:1;background:#2563eb;border:none;color:#fff;border-radius:6px;padding:8px;font-size:13px;font-weight:600;cursor:pointer;';
+      footer.appendChild(saveBtn);
+      panel.appendChild(footer);
+
+      document.body.appendChild(panel);
+
+      const installed = currentFonts || [];
+      const installedFamilies = installed.map(function (font) { return String(font.family); });
+
+      // ---- 1. Fonts: the ones the project has, with a preview ----
+      body.appendChild(designSectionTitle('Fonts'));
+      const fontsBox = document.createElement('div');
+      body.appendChild(fontsBox);
+
+      // ---- 2. Downloading: the catalog ----
+      body.appendChild(designSectionTitle('Downloading'));
+      const search = document.createElement('input');
+      search.type = 'text';
+      search.placeholder = 'Search the catalog...';
+      search.style.cssText = 'width:100%;background:#0f172a;border:1px solid #334155;border-radius:6px;color:#e2e8f0;padding:5px 8px;font-size:12px;margin-bottom:6px;';
+      body.appendChild(search);
+      const downloadingBox = document.createElement('div');
+      body.appendChild(downloadingBox);
+
+      // ---- 3. Downloads: what is already in the project ----
+      body.appendChild(designSectionTitle('Downloads'));
+      const downloadsBox = document.createElement('div');
+      body.appendChild(downloadsBox);
+
+      // ---- The palette ----
+      body.appendChild(designSectionTitle('Palette'));
+      const tokens = Object.assign({}, currentThemeTokens || {});
+      const palette = ['primaryColor', 'secondaryColor', 'accentColor', 'backgroundColor', 'textColor'];
+      palette.forEach(function (key) {
+        body.appendChild(designRow(key.replace('Color', ''), designColorInput(tokens[key] || '#38bdf8', function (value) {
+          tokens[key] = value;
+        })));
+      });
+      const radiusInput = document.createElement('input');
+      radiusInput.type = 'text';
+      radiusInput.value = String(tokens.borderRadius || '12px');
+      radiusInput.style.cssText = 'width:82px;background:#0f172a;border:1px solid #334155;border-radius:6px;color:#e2e8f0;padding:4px 6px;font-size:12px;';
+      radiusInput.addEventListener('change', function () { tokens.borderRadius = radiusInput.value; });
+      body.appendChild(designRow('Radius', radiusInput));
+
+      // ---- The gradient ----
+      body.appendChild(designSectionTitle('Gradient'));
+      const gradient = Object.assign({ type: 'linear', angle: 90, colors: ['#38bdf8', '#818cf8'] }, (tokens.gradient || {}));
+      const stopsBox = document.createElement('div');
+      stopsBox.style.cssText = 'display:flex;flex-direction:column;gap:6px;margin-bottom:8px;';
+      body.appendChild(stopsBox);
+
+      // The gradient's own preview.
+      const gradientPreview = document.createElement('div');
+      gradientPreview.style.cssText = 'height:44px;border-radius:8px;border:1px solid #334155;margin-bottom:8px;';
+      body.appendChild(gradientPreview);
+
+      function gradientValue() {
+        const stops = gradient.colors.map(function (c) { return String(c).trim(); }).filter(function (c) { return c.length > 0; });
+        if (stops.length < 2) return 'none';
+        return gradient.type === 'radial'
+          ? 'radial-gradient(circle at 50% 0%, ' + stops.join(', ') + ')'
+          : 'linear-gradient(' + (Number(gradient.angle) || 0) + 'deg, ' + stops.join(', ') + ')';
+      }
+      function renderGradientPreview() {
+        gradientPreview.style.backgroundImage = gradientValue();
+      }
+      renderGradientPreview();
+
+      const gradientKind = document.createElement('select');
+      gradientKind.style.cssText = 'width:100%;background:#0f172a;border:1px solid #334155;border-radius:6px;color:#e2e8f0;padding:4px 8px;font-size:12px;';
+      ['linear', 'radial'].forEach(function (kind) {
+        const opt = document.createElement('option');
+        opt.value = kind;
+        opt.textContent = kind;
+        gradientKind.appendChild(opt);
+      });
+      gradientKind.value = gradient.type;
+      gradientKind.addEventListener('change', function () { gradient.type = gradientKind.value; renderGradientPreview(); });
+      body.appendChild(designRow('Type', gradientKind));
+
+      const angleInput = document.createElement('input');
+      angleInput.type = 'number';
+      angleInput.min = '0';
+      angleInput.max = '360';
+      angleInput.value = String(gradient.angle);
+      angleInput.style.cssText = 'width:82px;background:#0f172a;border:1px solid #334155;border-radius:6px;color:#e2e8f0;padding:4px 6px;font-size:12px;';
+      angleInput.addEventListener('change', function () { gradient.angle = Number(angleInput.value) || 0; renderGradientPreview(); });
+      body.appendChild(designRow('Angle', angleInput));
+
+      function renderStops() {
+        stopsBox.innerHTML = '';
+        gradient.colors.forEach(function (color, index) {
+          const row = document.createElement('div');
+          row.style.cssText = 'display:flex;align-items:center;gap:6px;';
+          const picker = designColorInput(color, function (value) { gradient.colors[index] = value; renderGradientPreview(); });
+          picker.style.flex = '1';
+          const remove = document.createElement('button');
+          remove.type = 'button';
+          remove.textContent = '×';
+          remove.style.cssText = 'background:transparent;border:none;color:#94a3b8;font-size:16px;cursor:pointer;';
+          remove.addEventListener('click', function () {
+            if (gradient.colors.length <= 2) { showMediaToast('A gradient needs at least two colours.', true); return; }
+            gradient.colors.splice(index, 1);
+            renderStops();
+            renderGradientPreview();
+          });
+          row.appendChild(picker);
+          row.appendChild(remove);
+          stopsBox.appendChild(row);
+        });
+        const add = document.createElement('button');
+        add.type = 'button';
+        add.textContent = '+ Add a stop';
+        add.style.cssText = 'align-self:flex-start;background:transparent;border:1px dashed #475569;color:#94a3b8;border-radius:6px;padding:4px 8px;font-size:12px;cursor:pointer;';
+        add.addEventListener('click', function () {
+          gradient.colors.push('#ec4899');
+          renderStops();
+          renderGradientPreview();
+        });
+        stopsBox.appendChild(add);
+      }
+      renderStops();
+
+      const applyGradient = document.createElement('button');
+      applyGradient.type = 'button';
+      applyGradient.textContent = 'Apply the gradient to the selected element';
+      applyGradient.style.cssText = 'width:100%;background:transparent;border:1px solid #334155;color:#e2e8f0;border-radius:6px;padding:7px;font-size:12px;cursor:pointer;margin-top:4px;';
+      applyGradient.addEventListener('click', function () {
+        if (!selectedId) { showMediaToast('Select an element first.', true); return; }
+        const value = gradientValue();
+        if (value === 'none') { showMediaToast('A gradient needs at least two colours.', true); return; }
+        applyOp({ type: 'set_style', targetId: selectedId, property: 'background-image', value: value });
+        applyOp({ type: 'set_style', targetId: selectedId, property: 'background-size', value: 'cover' });
+        showMediaToast('The gradient is on the selected element.');
+      });
+      body.appendChild(applyGradient);
+
+      // ---- The font catalog ----
+      let families = [];
+      try {
+        const res = await fetch('/__nova_api/fonts');
+        const data = await res.json();
+        families = (data && data.families) || [];
+      } catch (err) {
+        families = [];
+      }
+
+      function renderFonts() {
+        fontsBox.innerHTML = '';
+        if (!installed.length) {
+          const empty = document.createElement('div');
+          empty.textContent = 'No font is in this project yet. Download one below.';
+          empty.style.cssText = 'font-size:12px;color:#94a3b8;';
+          fontsBox.appendChild(empty);
+          return;
+        }
+        installed.forEach(function (font) {
+          const box = fontPreview(font.family, font.source);
+          const use = document.createElement('button');
+          use.type = 'button';
+          use.textContent = installedFamilies[0] === font.family ? 'The page uses this font' : 'Use for the page';
+          use.style.cssText = 'width:100%;background:transparent;border:1px solid #334155;color:#e2e8f0;border-radius:6px;padding:5px;font-size:11px;cursor:pointer;margin-bottom:10px;' +
+            (installedFamilies[0] === font.family ? 'opacity:0.5;cursor:default;' : '');
+          if (installedFamilies[0] !== font.family) {
+            use.addEventListener('click', function () {
+              chosenFont = font;
+              renderFonts();
+              saveBtn.textContent = 'Save the font';
+            });
+          }
+          box.appendChild(use);
+          fontsBox.appendChild(box);
+        });
+      }
+
+      function renderDownloads() {
+        downloadsBox.innerHTML = '';
+        if (!installed.length) {
+          const empty = document.createElement('div');
+          empty.textContent = 'Nothing downloaded yet.';
+          empty.style.cssText = 'font-size:12px;color:#94a3b8;';
+          downloadsBox.appendChild(empty);
+          return;
+        }
+        installed.forEach(function (font) {
+          const row = document.createElement('div');
+          row.style.cssText = 'display:flex;align-items:center;gap:8px;padding:5px 0;border-bottom:1px solid #1e293b;font-size:12px;';
+          const name = document.createElement('span');
+          name.textContent = font.family;
+          name.style.cssText = 'flex:1;color:#e2e8f0;';
+          const source = document.createElement('span');
+          source.textContent = font.source || '';
+          source.style.cssText = 'color:#64748b;font-size:10px;';
+          row.appendChild(name);
+          row.appendChild(source);
+          downloadsBox.appendChild(row);
+        });
+      }
+
+      function renderDownloading() {
+        downloadingBox.innerHTML = '';
+        const wanted = String(search.value || '').trim().toLowerCase();
+        const list = families.filter(function (font) {
+          if (!wanted) return true;
+          return String(font.family).toLowerCase().indexOf(wanted) >= 0;
+        }).slice(0, 40);
+        if (!list.length) {
+          const empty = document.createElement('div');
+          empty.textContent = 'No family matches that search.';
+          empty.style.cssText = 'font-size:12px;color:#94a3b8;';
+          downloadingBox.appendChild(empty);
+          return;
+        }
+        list.forEach(function (font) {
+          const row = document.createElement('div');
+          row.style.cssText = 'display:flex;align-items:center;gap:8px;padding:4px 0;font-size:12px;';
+          const name = document.createElement('span');
+          name.textContent = font.family;
+          name.style.cssText = 'flex:1;color:#e2e8f0;';
+          const category = document.createElement('span');
+          category.textContent = font.category;
+          category.style.cssText = 'color:#64748b;font-size:10px;';
+          const button = document.createElement('button');
+          button.type = 'button';
+          button.textContent = font.installed ? 'Downloaded' : 'Download';
+          button.style.cssText = 'background:' + (font.installed ? 'transparent' : '#2563eb') + ';border:1px solid #334155;color:' + (font.installed ? '#64748b' : '#fff') + ';border-radius:6px;padding:3px 8px;font-size:11px;cursor:' + (font.installed ? 'default' : 'pointer') + ';';
+          if (!font.installed) {
+            button.addEventListener('click', function () {
+              button.textContent = 'Downloading...';
+              button.disabled = true;
+              fetch('/__nova_api/fonts/add', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ family: font.family })
+              })
+                .then(function (res) { return res.json(); })
+                .then(function (data) {
+                  if (!data || !data.success) {
+                    button.textContent = 'Download';
+                    button.disabled = false;
+                    showMediaToast('Could not download: ' + ((data && data.error) || 'unknown error'), true);
+                    return;
+                  }
+                  currentFonts = data.fonts || [];
+                  showMediaToast('Downloaded ' + data.family + ' (' + Math.round((data.bytes || 0) / 1024) + ' kB).');
+                  openDesignPanel();
+                })
+                .catch(function (err) {
+                  button.textContent = 'Download';
+                  button.disabled = false;
+                  showMediaToast('Could not download: ' + (err && err.message ? err.message : String(err)), true);
+                });
+            });
+          }
+          row.appendChild(name);
+          row.appendChild(category);
+          row.appendChild(button);
+          downloadingBox.appendChild(row);
+        });
+      }
+
+      search.addEventListener('input', renderDownloading);
+      renderFonts();
+      renderDownloads();
+      renderDownloading();
+
+      // ---- Saving ----
+      let chosenFont = installed.length > 0 ? installed[0] : null;
+      saveBtn.addEventListener('click', async function () {
+        saveBtn.textContent = 'Saving...';
+        tokens.gradient = { type: gradient.type, angle: Number(gradient.angle) || 0, colors: gradient.colors.slice() };
+        const fonts = chosenFont ? [chosenFont] : installed;
+        try {
+          const res = await fetch('/__nova_api/theme', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              theme: currentTheme,
+              themePreset: currentThemePreset,
+              themeTokens: tokens,
+              fonts: fonts
+            })
+          });
+        const data = await res.json();
+        if (data.success) {
+            currentThemeTokens = data.themeTokens || tokens;
+            if (Array.isArray(data.fonts)) currentFonts = data.fonts;
+            saveBtn.textContent = 'Saved';
+            reloadPreview();
+            setTimeout(function () { saveBtn.textContent = 'Save to project'; }, 1200);
+          } else {
+            saveBtn.textContent = 'Save to project';
+            showMediaToast('Could not save: ' + ((data && data.error) || 'unknown error'), true);
+          }
+        } catch (err) {
+          saveBtn.textContent = 'Save to project';
+          showMediaToast('Could not save: ' + (err && err.message ? err.message : String(err)), true);
+        }
+      });
+    }
+
+    function designSectionTitle(text) {
+      const title = document.createElement('div');
+      title.textContent = text;
+      title.style.cssText = 'font-size:11px;text-transform:uppercase;letter-spacing:0.05em;color:#94a3b8;margin:12px 0 6px;padding-top:8px;border-top:1px solid #334155;';
+      return title;
+    }
+
+    // ---- Project assets panel (AST-01) ----
+
+    function assetKindIcon(kind) {
+      if (kind === 'image') return 'IMG';
+      if (kind === 'video') return 'VID';
+      if (kind === 'audio') return 'AUD';
+      if (kind === 'font') return 'FNT';
+      return '···';
+    }
+
+    function closeAssetsPanel() {
+      const el = document.getElementById('__nova_assets_panel');
+      if (el && el.parentNode) el.parentNode.removeChild(el);
+    }
+
+    function assetInsertNode(asset) {
+      if (!activeDoc) return;
+      const tag = asset.kind === 'video' ? 'video' : asset.kind === 'audio' ? 'audio' : 'image';
+      const attributes = { src: asset.path };
+      if (tag === 'video' || tag === 'audio') attributes.controls = 'true';
+      else attributes.alt = '';
+      const child = { tag: tag, attributes: attributes, styles: { width: '100%' }, children: [] };
+      const parentId = selectedId && findNode(activeDoc, selectedId) ? selectedId : activeDoc.id;
+      applyOp({ type: 'insert_child', parentId: parentId, child: child });
+    }
+
+    async function assetDelete(assetPath, force) {
+      try {
+        const res = await fetch('/__nova_api/assets/remove', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ path: assetPath, force: force === true })
+        });
+        const data = await res.json();
+        if (!data || !data.success) {
+          if (res.status === 409) {
+            const refs = (data && data.referencedBy) || [];
+            if (window.confirm('This asset is referenced by: ' + refs.join(', ') + '. Delete anyway?')) {
+              return assetDelete(assetPath, true);
+            }
+            return false;
+          }
+          showMediaToast('Delete failed: ' + ((data && data.error) || res.status), true);
+          return false;
+        }
+        showMediaToast('Removed ' + assetPath);
+        return true;
+      } catch (err) {
+        showMediaToast('Delete failed: ' + (err && err.message ? err.message : String(err)), true);
+        return false;
+      }
+    }
+
+    function readFileAsBase64(file) {
+      return new Promise(function (resolve, reject) {
+        const reader = new FileReader();
+        reader.onload = function () {
+          const result = String(reader.result || '');
+          const comma = result.indexOf(',');
+          resolve(comma >= 0 ? result.slice(comma + 1) : '');
+        };
+        reader.onerror = function () { reject(reader.error || new Error('read failed')); };
+        reader.readAsDataURL(file);
+      });
+    }
+
+    async function importAssetFile(file, onDone) {
+      try {
+        const dataBase64 = await readFileAsBase64(file);
+        const res = await fetch('/__nova_api/assets/import', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ name: file.name, dataBase64: dataBase64 })
+        });
+        const data = await res.json();
+        if (!data || !data.success) {
+          showMediaToast('Import failed: ' + ((data && data.error) || res.status), true);
+          return;
+        }
+        showMediaToast((data.created ? 'Imported ' : 'Reused ') + data.asset.path);
+      } catch (err) {
+        showMediaToast('Import failed: ' + (err && err.message ? err.message : String(err)), true);
+      } finally {
+        if (onDone) onDone();
+      }
+    }
+
+    function assetRow(asset, isUnused, isDup, onChanged) {
+      const row = document.createElement('div');
+      row.style.cssText = 'display:flex;align-items:center;gap:8px;padding:6px 8px;border-radius:6px;';
+      row.addEventListener('mouseenter', function () { row.style.background = '#0f172a'; });
+      row.addEventListener('mouseleave', function () { row.style.background = 'transparent'; });
+
+      const badge = document.createElement('span');
+      badge.textContent = assetKindIcon(asset.kind);
+      badge.style.cssText = 'flex:none;width:34px;text-align:center;font-size:10px;font-weight:700;letter-spacing:0.05em;color:#93c5fd;background:#1e3a8a;border-radius:4px;padding:3px 0;';
+
+      const info = document.createElement('div');
+      info.style.cssText = 'flex:1;min-width:0;';
+      const name = document.createElement('div');
+      name.textContent = asset.path;
+      name.title = asset.path;
+      name.style.cssText = 'font-size:12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;';
+      info.appendChild(name);
+      const sub = document.createElement('div');
+      const tags = [Math.max(1, Math.round(asset.size / 1024)) + ' KB'];
+      if (isUnused) tags.push('unused');
+      if (isDup) tags.push('duplicate');
+      sub.textContent = tags.join(' · ');
+      sub.style.cssText = 'font-size:10px;color:' + (isUnused ? '#f59e0b' : '#64748b') + ';';
+      info.appendChild(sub);
+
+      const insertBtn = document.createElement('button');
+      insertBtn.type = 'button';
+      insertBtn.textContent = 'Insert';
+      insertBtn.title = 'Insert as element at the current selection';
+      insertBtn.style.cssText = 'flex:none;padding:4px 8px;background:#334155;border:none;border-radius:5px;color:#e2e8f0;font-size:11px;cursor:pointer;';
+      insertBtn.addEventListener('click', function () { assetInsertNode(asset); });
+
+      const delBtn = document.createElement('button');
+      delBtn.type = 'button';
+      delBtn.textContent = '×';
+      delBtn.title = 'Delete asset';
+      delBtn.style.cssText = 'flex:none;width:22px;height:22px;background:transparent;border:none;color:#f87171;font-size:15px;cursor:pointer;';
+      delBtn.addEventListener('click', async function () {
+        const ok = await assetDelete(asset.path, false);
+        if (ok && onChanged) onChanged();
+      });
+
+      row.appendChild(badge);
+      row.appendChild(info);
+      row.appendChild(insertBtn);
+      row.appendChild(delBtn);
+      return row;
+    }
+
+    async function refreshAssetsPanel(listEl, metaEl) {
+      try {
+        const res = await fetch('/__nova_api/assets');
+        const data = await res.json();
+        if (!data || !data.success) {
+          listEl.textContent = 'Failed to load assets.';
+          return;
+        }
+        const unused = {};
+        const dup = {};
+        (data.unused || []).forEach(function (p) { unused[p] = true; });
+        (data.duplicates || []).forEach(function (group) { group.forEach(function (p) { dup[p] = true; }); });
+        metaEl.textContent = data.count + ' asset(s), ' + ((data.unused && data.unused.length) || 0) + ' unused';
+        listEl.innerHTML = '';
+        if (!data.assets || data.assets.length === 0) {
+          const empty = document.createElement('div');
+          empty.textContent = 'No assets yet. Drag files here or click Import.';
+          empty.style.cssText = 'color:#64748b;font-size:12px;padding:10px 4px;';
+          listEl.appendChild(empty);
+          return;
+        }
+        data.assets.forEach(function (asset) {
+          listEl.appendChild(assetRow(asset, unused[asset.path], dup[asset.path], function () { refreshAssetsPanel(listEl, metaEl); }));
+        });
+      } catch (err) {
+        listEl.textContent = 'Failed to load assets: ' + (err && err.message ? err.message : String(err));
+      }
+    }
+
+    function openAssetsPanel() {
+      closeAssetsPanel();
+      const panel = document.createElement('div');
+      panel.id = '__nova_assets_panel';
+      panel.style.cssText = 'position:fixed;top:64px;right:16px;z-index:1000001;width:340px;max-height:75vh;display:flex;flex-direction:column;background:#1e293b;border:1px solid #334155;border-radius:12px;box-shadow:0 20px 60px rgba(0,0,0,0.6);color:#e2e8f0;font-family:-apple-system,BlinkMacSystemFont,Segoe UI,sans-serif;overflow:hidden;';
+
+      const header = document.createElement('div');
+      header.style.cssText = 'display:flex;align-items:center;justify-content:space-between;padding:12px 14px;border-bottom:1px solid #334155;';
+      const h = document.createElement('span');
+      h.textContent = 'Project Assets';
+      h.style.cssText = 'font-size:14px;font-weight:600;';
+      const closeBtn = document.createElement('button');
+      closeBtn.type = 'button';
+      closeBtn.textContent = '×';
+      closeBtn.style.cssText = 'background:transparent;border:none;color:#94a3b8;font-size:18px;cursor:pointer;line-height:1;';
+      closeBtn.addEventListener('click', closeAssetsPanel);
+      header.appendChild(h);
+      header.appendChild(closeBtn);
+      panel.appendChild(header);
+
+      const meta = document.createElement('div');
+      meta.style.cssText = 'padding:8px 14px;font-size:12px;color:#94a3b8;border-bottom:1px solid #334155;';
+      meta.textContent = 'Loading...';
+      panel.appendChild(meta);
+
+      const list = document.createElement('div');
+      list.style.cssText = 'overflow:auto;padding:6px 8px;flex:1;';
+      panel.appendChild(list);
+
+      const footer = document.createElement('div');
+      footer.style.cssText = 'display:flex;gap:8px;padding:10px 12px;border-top:1px solid #334155;';
+      const importInput = document.createElement('input');
+      importInput.type = 'file';
+      importInput.multiple = true;
+      importInput.style.display = 'none';
+      importInput.addEventListener('change', function () {
+        const files = importInput.files ? Array.prototype.slice.call(importInput.files) : [];
+        files.forEach(function (f) { importAssetFile(f, function () { refreshAssetsPanel(list, meta); }); });
+        importInput.value = '';
+      });
+      const importBtn = document.createElement('button');
+      importBtn.type = 'button';
+      importBtn.textContent = 'Import files...';
+      importBtn.style.cssText = 'flex:1;padding:7px;background:#2563eb;border:none;border-radius:6px;color:#fff;font-size:13px;font-weight:600;cursor:pointer;';
+      importBtn.addEventListener('click', function () { importInput.click(); });
+      const refreshBtn = document.createElement('button');
+      refreshBtn.type = 'button';
+      refreshBtn.textContent = 'Refresh';
+      refreshBtn.style.cssText = 'padding:7px 12px;background:#334155;border:none;border-radius:6px;color:#e2e8f0;font-size:13px;cursor:pointer;';
+      refreshBtn.addEventListener('click', function () { refreshAssetsPanel(list, meta); });
+      footer.appendChild(importInput);
+      footer.appendChild(importBtn);
+      footer.appendChild(refreshBtn);
+      panel.appendChild(footer);
+
+      panel.addEventListener('dragover', function (ev) { ev.preventDefault(); panel.style.borderColor = '#2563eb'; });
+      panel.addEventListener('dragleave', function () { panel.style.borderColor = '#334155'; });
+      panel.addEventListener('drop', function (ev) {
+        ev.preventDefault();
+        panel.style.borderColor = '#334155';
+        const files = ev.dataTransfer && ev.dataTransfer.files ? Array.prototype.slice.call(ev.dataTransfer.files) : [];
+        files.forEach(function (f) { importAssetFile(f, function () { refreshAssetsPanel(list, meta); }); });
+      });
+
+      document.body.appendChild(panel);
+
+      // SSE listener for live asset updates (AST-01 watch mode)
+      if (!window.__novaAssetsEventSource) {
+        const es = new EventSource('/__nova_api/assets/watch' + (window.__NOVA_CAPABILITY__ ? '?capability=' + encodeURIComponent(window.__NOVA_CAPABILITY__) : ''));
+        es.onmessage = function (ev) {
+          try {
+            const msg = JSON.parse(ev.data);
+            if (msg && msg.type === 'change') {
+              refreshAssetsPanel(list, meta);
+            }
+          } catch {}
+        };
+        es.onerror = function () { es.close(); };
+        window.__novaAssetsEventSource = es;
+      }
+
+      refreshAssetsPanel(list, meta);
+    }
+
+    document.addEventListener('pointerdown', function (ev) {
+      if (mediaMenuEl && !mediaMenuEl.contains(ev.target)) hideMediaMenu();
+    }, true);
+    window.addEventListener('resize', hideMediaMenu);
+    document.addEventListener('keydown', function (ev) { if (ev.key === 'Escape') hideMediaMenu(); });
+
+    async function triggerUndo() {
+      if (!canUndo) return;
+      try {
+        const res = await fetch('/__nova_api/undo', { method: 'POST' });
+        const data = await res.json();
+        if (data.success) {
+          activeDoc = data.document;
+          canUndo = data.canUndo;
+          canRedo = data.canRedo;
+          updateToolbar();
+          updateMemoryBadge(data.memory);
+          renderTree();
+          renderInspector();
+          if (!isEditorDirty && (currentViewMode === 'split' || currentViewMode === 'code')) {
+            loadEditorSource();
+          }
+        }
+      } catch {}
+    }
+
+    async function triggerRedo() {
+      if (!canRedo) return;
+      try {
+        const res = await fetch('/__nova_api/redo', { method: 'POST' });
+        const data = await res.json();
+        if (data.success) {
+          activeDoc = data.document;
+          canUndo = data.canUndo;
+          canRedo = data.canRedo;
+          updateToolbar();
+          updateMemoryBadge(data.memory);
+          renderTree();
+          renderInspector();
+          if (!isEditorDirty && (currentViewMode === 'split' || currentViewMode === 'code')) {
+            loadEditorSource();
+          }
+        }
+      } catch {}
+    }
+
+    const DEVICE_SPECS = {
+      'responsive': { name: 'Responsive (100%)', width: 0, height: 0, type: 'responsive' },
+      'desktop-1440': { name: 'Desktop', width: 1440, height: 900, type: 'desktop' },
+      'ipad-pro': { name: 'iPad Pro', width: 1024, height: 1366, type: 'tablet' },
+      'ipad-air': { name: 'iPad Air', width: 768, height: 1024, type: 'tablet' },
+      'iphone-16-pro': { name: 'iPhone 16 Pro', width: 393, height: 852, type: 'mobile' },
+      'iphone-se': { name: 'iPhone SE', width: 375, height: 667, type: 'mobile' },
+      'pixel-8': { name: 'Pixel 8', width: 412, height: 915, type: 'mobile' },
+      'custom': { name: 'Custom', width: 800, height: 600, type: 'desktop' }
+    };
+
+    const BREAKPOINTS = [
+      { id: '2xl', label: '2XL', min: 1536, defaultW: 1536 },
+      { id: 'xl',  label: 'XL',  min: 1280, defaultW: 1280 },
+      { id: 'lg',  label: 'LG',  min: 1024, defaultW: 1024 },
+      { id: 'md',  label: 'MD',  min: 768,  defaultW: 768 },
+      { id: 'sm',  label: 'SM',  min: 640,  defaultW: 640 },
+      { id: 'xs',  label: 'XS',  min: 0,    defaultW: 480 }
+    ];
+
+    let currentDevicePreset = 'responsive';
+    let activeEditBreakpoint = 'base';
+    let currentTargetWidth = 0;
+    let currentTargetHeight = 0;
+    let isLandscape = false;
+    let isDeviceFrameActive = true;
+    let currentZoomMode = 'fit';
+
+    function getBreakpointForWidth(w) {
+      if (w >= 1536) return '2xl';
+      if (w >= 1280) return 'xl';
+      if (w >= 1024) return 'lg';
+      if (w >= 768) return 'md';
+      if (w >= 640) return 'sm';
+      return 'xs';
+    }
+
+    function setDevicePreset(presetKey) {
+      currentDevicePreset = presetKey;
+      const select = document.getElementById('device-preset-select');
+      if (select) select.value = presetKey;
+
+      if (presetKey === 'responsive') {
+        currentTargetWidth = 0;
+        currentTargetHeight = 0;
+        isLandscape = false;
+        activeEditBreakpoint = 'base';
+      } else if (presetKey === 'custom') {
+        const dimW = parseInt(document.getElementById('dim-w')?.value) || 800;
+        const dimH = parseInt(document.getElementById('dim-h')?.value) || 600;
+        currentTargetWidth = dimW;
+        currentTargetHeight = dimH;
+        isLandscape = currentTargetWidth > currentTargetHeight;
+      } else {
+        const spec = DEVICE_SPECS[presetKey];
+        if (spec) {
+          if (spec.type === 'mobile' || spec.type === 'tablet') {
+            const portW = Math.min(spec.width, spec.height);
+            const portH = Math.max(spec.width, spec.height);
+            currentTargetWidth = isLandscape ? portH : portW;
+            currentTargetHeight = isLandscape ? portW : portH;
+          } else {
+            currentTargetWidth = spec.width;
+            currentTargetHeight = spec.height;
+            isLandscape = true;
+          }
+        }
+      }
+      updateCanvasSimulator();
+    }
+
+    function setBreakpoint(bpId) {
+      const bp = BREAKPOINTS.find(b => b.id === bpId);
+      if (!bp) return;
+      activeEditBreakpoint = bpId;
+      currentDevicePreset = 'custom';
+      currentTargetWidth = bp.defaultW;
+      if (currentTargetHeight <= 0) {
+        const wrap = document.getElementById('canvas-wrapper');
+        currentTargetHeight = wrap ? Math.max(600, wrap.clientHeight - 48) : 800;
+      }
+      isLandscape = currentTargetWidth > currentTargetHeight;
+      updateCanvasSimulator();
+      if (typeof renderInspector === 'function' && activeInspectorTab === 'properties') renderInspector();
+    }
+
+    function setEditBreakpoint(bpId) {
+      if (bpId === 'base') {
+        activeEditBreakpoint = 'base';
+        setDevicePreset('responsive');
+      } else {
+        setBreakpoint(bpId);
+      }
+      if (typeof renderInspector === 'function' && activeInspectorTab === 'properties') renderInspector();
+    }
+
+    function onCustomDimensionChange() {
+      const dimWInput = document.getElementById('dim-w');
+      const dimHInput = document.getElementById('dim-h');
+      if (!dimWInput || !dimHInput) return;
+
+      let w = parseInt(dimWInput.value) || 800;
+      let h = parseInt(dimHInput.value) || 600;
+      w = Math.max(200, Math.min(3840, w));
+      h = Math.max(200, Math.min(2560, h));
+
+      currentDevicePreset = 'custom';
+      currentTargetWidth = w;
+      currentTargetHeight = h;
+      isLandscape = w > h;
+      updateCanvasSimulator();
+    }
+
+    function applyOverflowBadge(overX, overY) {
+      const badge = document.getElementById('overflow-badge');
+      if (!badge) return;
+      if (overX || overY) {
+        badge.style.display = 'inline-flex';
+        badge.textContent = 'Overflow ' + (overX ? 'X' : '') + (overY ? 'Y' : '');
+      } else {
+        badge.style.display = 'none';
+      }
+    }
+
+    function detectPreviewOverflow() {
+      if (desktopPreview) {
+        sendToPreview({ type: 'nova:overflow_query' });
+        return;
+      }
+      const frame = document.getElementById('preview-frame');
+      if (!frame) return;
+      let overX = false;
+      let overY = false;
+      try {
+        const doc = frame.contentDocument;
+        if (doc && doc.documentElement) {
+          overX = doc.documentElement.scrollWidth > doc.documentElement.clientWidth + 1;
+          overY = doc.documentElement.scrollHeight > doc.documentElement.clientHeight + 1;
+        }
+      } catch (e) {
+        return;
+      }
+      applyOverflowBadge(overX, overY);
+    }
+
+    function onCustomDimensionInput() {
+      onCustomDimensionChange();
+    }
+
+    function toggleOrientation() {
+      if (currentDevicePreset === 'responsive' || currentTargetWidth <= 0) {
+        isLandscape = true;
+        setDevicePreset('iphone-16-pro');
+        return;
+      }
+      const tmp = currentTargetWidth;
+      currentTargetWidth = currentTargetHeight;
+      currentTargetHeight = tmp;
+      isLandscape = currentTargetWidth > currentTargetHeight;
+      updateCanvasSimulator();
+    }
+
+    function toggleDeviceFrame() {
+      isDeviceFrameActive = !isDeviceFrameActive;
+      const btn = document.getElementById('btn-device-frame-toggle');
+      if (btn) {
+        if (isDeviceFrameActive) btn.classList.add('active');
+        else btn.classList.remove('active');
+      }
+      updateCanvasSimulator();
+    }
+
+    function setZoom(zoomVal) {
+      currentZoomMode = zoomVal;
+      applyCanvasZoom();
+    }
+
+    function applyCanvasZoom() {
+      const scaler = document.getElementById('canvas-scaler');
+      const wrapper = document.getElementById('canvas-wrapper');
+      if (!scaler || !wrapper) return;
+
+      if (currentDevicePreset === 'responsive' || currentTargetWidth <= 0) {
+        scaler.style.transform = 'none';
+        scaler.style.width = '100%';
+        scaler.style.height = '100%';
+        return;
+      }
+
+      scaler.style.width = 'auto';
+      scaler.style.height = 'auto';
+
+      let scale = 1;
+      if (currentZoomMode === 'fit') {
+        const framePad = (isDeviceFrameActive && currentDevicePreset !== 'responsive') ? 36 : 0;
+        const totalW = currentTargetWidth + framePad;
+        const totalH = currentTargetHeight + framePad;
+        const availW = Math.max(120, wrapper.clientWidth - 48);
+        const availH = Math.max(120, wrapper.clientHeight - 48);
+        scale = Math.min(availW / totalW, availH / totalH, 1);
+        if (scale < 0.2) scale = 0.2;
+      } else {
+        scale = parseFloat(currentZoomMode) || 1;
+      }
+
+      scaler.style.transform = 'scale(' + scale.toFixed(3) + ')';
+    }
+
+    function updateCanvasSimulator() {
+      const presetSelect = document.getElementById('device-preset-select');
+      const dimWInput = document.getElementById('dim-w');
+      const dimHInput = document.getElementById('dim-h');
+      const badge = document.getElementById('viewport-spec-badge');
+      const deviceShell = document.getElementById('device-shell');
+      const canvasWrapper = document.getElementById('canvas-wrapper');
+      const rotateBtn = document.getElementById('btn-orientation-toggle');
+
+      if (!deviceShell || !canvasWrapper) return;
+
+      if (presetSelect) presetSelect.value = currentDevicePreset;
+
+      let effectiveW = currentTargetWidth;
+      let effectiveH = currentTargetHeight;
+
+      if (currentDevicePreset === 'responsive' || currentTargetWidth <= 0) {
+        effectiveW = Math.max(100, canvasWrapper.clientWidth - 48);
+        effectiveH = Math.max(100, canvasWrapper.clientHeight - 48);
+
+        if (dimWInput) dimWInput.value = effectiveW;
+        if (dimHInput) dimHInput.value = effectiveH;
+
+        deviceShell.className = 'device-responsive device-frameless';
+        deviceShell.style.width = '100%';
+        deviceShell.style.height = '100%';
+        deviceShell.style.maxWidth = '100%';
+        if (rotateBtn) rotateBtn.classList.remove('active');
+      } else {
+        if (dimWInput) dimWInput.value = currentTargetWidth;
+        if (dimHInput) dimHInput.value = currentTargetHeight;
+
+        const spec = DEVICE_SPECS[currentDevicePreset] || { type: 'desktop' };
+        const typeClass = 'device-' + (spec.type || 'desktop');
+        const landClass = isLandscape ? 'device-landscape' : 'device-portrait';
+        const frameClass = (isDeviceFrameActive && currentDevicePreset !== 'responsive') ? 'device-frame-active' : 'device-frameless';
+
+        deviceShell.className = typeClass + ' ' + landClass + ' ' + frameClass;
+        deviceShell.style.width = currentTargetWidth + 'px';
+        deviceShell.style.height = currentTargetHeight + 'px';
+        deviceShell.style.maxWidth = 'none';
+
+        if (rotateBtn) {
+          if (isLandscape) rotateBtn.classList.add('active');
+          else rotateBtn.classList.remove('active');
+        }
+      }
+
+      const bp = getBreakpointForWidth(effectiveW);
+      document.querySelectorAll('.bp-pill').forEach(pill => {
+        if (pill.getAttribute('data-bp') === bp) {
+          pill.classList.add('active');
+        } else {
+          pill.classList.remove('active');
+        }
+      });
+
+      if (badge) {
+        if (currentDevicePreset === 'responsive') {
+          badge.textContent = bp.toUpperCase() + ' • ' + effectiveW + ' × ' + effectiveH + ' px (100%)';
+        } else {
+          badge.textContent = bp.toUpperCase() + ' • ' + currentTargetWidth + ' × ' + currentTargetHeight + ' px';
+        }
+      }
+
+      applyCanvasZoom();
+      setTimeout(() => { if (typeof detectPreviewOverflow === 'function') detectPreviewOverflow(); }, 60);
+    }
+
+    function setViewport(mode, btn) {
+      if (btn) {
+        document.querySelectorAll('.viewport-mode-btn').forEach(b => b.classList.remove('active'));
+        btn.classList.add('active');
+      }
+      if (mode === 'desktop') {
+        setDevicePreset('responsive');
+      } else if (mode === 'tablet') {
+        setDevicePreset('ipad-air');
+      } else if (mode === 'mobile') {
+        setDevicePreset('iphone-se');
+      }
+    }
+
+    btnUndo.onclick = triggerUndo;
+    btnRedo.onclick = triggerRedo;
+    btnRefresh.onclick = () => {
+      if (desktopPreview) {
+        sendToPreview({ type: 'nova:reload' });
+        return;
+      }
+      previewFrame.src = previewFrame.src;
+    };
+
+    if (editorTextarea) {
+      let highlightRaf = 0;
+      const scheduleHighlight = (val) => {
+        // Coalesce syntax highlighting to one pass per animation frame instead of per keystroke,
+        // which keeps typing responsive on large documents.
+        if (highlightRaf) cancelAnimationFrame(highlightRaf);
+        highlightRaf = requestAnimationFrame(() => {
+          highlightRaf = 0;
+          if (editorCodeDisplay) editorCodeDisplay.innerHTML = highlightNovaCode(val) + '\n';
+          updateEditorLineNumbers(val);
+        });
+      };
+      editorTextarea.addEventListener('input', () => {
+        const val = editorTextarea.value;
+        scheduleHighlight(val);
+        setEditorDirty(val !== editorRawSource);
+        scheduleEditorLiveAnalysis(val);
+      });
+
+      editorTextarea.addEventListener('scroll', () => {
+        if (editorCodeDisplay) {
+          editorCodeDisplay.scrollTop = editorTextarea.scrollTop;
+          editorCodeDisplay.scrollLeft = editorTextarea.scrollLeft;
+        }
+        if (editorGutter) {
+          editorGutter.scrollTop = editorTextarea.scrollTop;
+        }
+      });
+
+      editorTextarea.addEventListener('keydown', (e) => {
+        if (e.key === 'Tab') {
+          e.preventDefault();
+          const start = editorTextarea.selectionStart;
+          const end = editorTextarea.selectionEnd;
+          editorTextarea.setRangeText('  ', start, end, 'end');
+          const val = editorTextarea.value;
+          scheduleHighlight(val);
+          setEditorDirty(val !== editorRawSource);
+        } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
+          e.preventDefault();
+          saveEditorSource();
+        }
+      });
+    }
+
+    window.addEventListener('keydown', (e) => {
+      if ((e.ctrlKey || e.metaKey) && (e.key === '\\' || e.code === 'Backslash')) {
+        e.preventDefault();
+        const modes = ['canvas', 'split', 'code'];
+        const nextIdx = (modes.indexOf(currentViewMode) + 1) % modes.length;
+        setViewMode(modes[nextIdx]);
+      } else if ((e.ctrlKey || e.metaKey) && e.key === '1') {
+        e.preventDefault();
+        setViewMode('code');
+      } else if ((e.ctrlKey || e.metaKey) && e.key === '2') {
+        e.preventDefault();
+        setViewMode('canvas');
+      } else if ((e.ctrlKey || e.metaKey) && e.key === '3') {
+        e.preventDefault();
+        setViewMode('split');
+      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
+        if (currentViewMode === 'split' || currentViewMode === 'code') {
+          e.preventDefault();
+          saveEditorSource();
+        }
+      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') {
+        if (e.shiftKey) {
+          e.preventDefault();
+          triggerRedo();
+        } else {
+          e.preventDefault();
+          triggerUndo();
+        }
+      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'y') {
+        e.preventDefault();
+        triggerRedo();
+      }
+    });
+
+    window.addEventListener('message', (e) => {
+      if (e.origin !== window.location.origin) return;
+      // GAP-SEC-04: only the preview frame may drive the Studio. Without the
+      // source check, any same-origin page (another tab of the app) could
+      // post messages into it.
+      if (previewFrame && e.source !== previewFrame.contentWindow) return;
+      if (!e.data) return;
+      if (e.data.type === 'nova:select') {
+        selectNode(e.data.id);
+      } else if (e.data.type === 'nova:text_change') {
+        // Canvas text editing: the bridge edited an element inline and this is
+        // the committed text. It goes back through the normal document
+        // operation, so undo, sync and source write-back all apply.
+        if (typeof e.data.id === 'string' && e.data.id && typeof e.data.text === 'string') {
+          const key = e.data.key === 'label' ? 'label' : 'content';
+          // Repatches keep the preview's old node ids after a source rewrite,
+          // so the committed id may be stale. Recover by matching the element's
+          // original text content back onto the live document.
+          if (activeDoc && !findNode(activeDoc, e.data.id)) {
+            const original = typeof e.data.original === 'string' ? e.data.original : '';
+            let recovered = null;
+            const walk = function (node) {
+              if (recovered || !node) return;
+              if (node.attributes && node.attributes[key] === original) { recovered = node; return; }
+              (node.children || []).forEach(function (c) { if (c && typeof c !== 'string') walk(c); });
+            };
+            walk(activeDoc);
+            if (recovered) {
+              applyOp({ type: 'set_attribute', targetId: recovered.id, key: key, value: e.data.text.slice(0, 4000) }).catch(function () {});
+              return;
+            }
+          }
+          applyOp({ type: 'set_attribute', targetId: e.data.id, key: key, value: e.data.text.slice(0, 4000) }).catch(function () {});
+        }
+      } else if (e.data.type === 'nova:bridge_ready') {
+        if (selectedId) {
+          sendToPreview({ type: 'nova:highlight', id: selectedId });
+        } else if (e.data.selectedId) {
+          selectNode(e.data.selectedId);
+        }
+        sendToPreview({ type: 'nova:get_state' });
+      } else if (e.data.type === 'nova:state_mutation') {
+        if (typeof e.data.key === 'string' && e.data.key !== '__proto__' && e.data.key !== 'constructor' && e.data.key !== 'prototype') {
+          liveState[e.data.key] = e.data.value;
+          if (isTimelineRecording) {
+            stateTimeline.push({
+              id: 'mut_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6),
+              step: stateTimeline.length,
+              key: e.data.key,
+              value: e.data.value,
+              oldValue: e.data.oldValue,
+              action: e.data.action || ('Update ' + e.data.key),
+              snapshot: Object.assign({}, e.data.allState || liveState),
+              timestamp: e.data.timestamp || Date.now()
+            });
+            currentTimeTravelIndex = -1;
+          }
+          if (activeInspectorTab === 'timeline') {
+            renderTimelineInspector();
+          } else if (activeInspectorTab === 'state') {
+            renderStateInspector();
+          }
+        }
+      } else if (e.data.type === 'nova:state_change') {
+        if (typeof e.data.key === 'string' && e.data.key !== '__proto__' && e.data.key !== 'constructor' && e.data.key !== 'prototype') {
+          liveState[e.data.key] = e.data.value;
+          if (activeInspectorTab === 'state') {
+            renderStateInspector();
+          } else if (activeInspectorTab === 'timeline') {
+            renderTimelineInspector();
+          }
+        }
+      } else if (e.data.type === 'nova:state_snapshot') {
+        if (e.data.allState && typeof e.data.allState === 'object') {
+          for (const k in e.data.allState) {
+            if (Object.prototype.hasOwnProperty.call(e.data.allState, k) && k !== '__proto__' && k !== 'constructor' && k !== 'prototype') {
+              liveState[k] = e.data.allState[k];
+            }
+          }
+          if (stateTimeline.length === 0) {
+            stateTimeline.push({
+              id: 'init_' + Date.now(),
+              step: 0,
+              key: '*',
+              value: 'initial',
+              oldValue: null,
+              action: 'Initial State',
+              snapshot: Object.assign({}, liveState),
+              timestamp: Date.now()
+            });
+          }
+          if (activeInspectorTab === 'state') {
+            renderStateInspector();
+          } else if (activeInspectorTab === 'timeline') {
+            renderTimelineInspector();
+          }
+        }
+      } else if (e.data.type === 'nova:canvas_drop') {
+        if (e.data.drag && e.data.targetId && e.data.position) {
+          handleDropAction(e.data.drag, e.data.targetId, e.data.position);
+        }
+      } else if (e.data.type === 'nova:contextmenu') {
+        if (typeof e.data.id === 'string' && e.data.id) {
+          selectNode(e.data.id);
+          const rect = desktopPreview
+            ? { left: 0, top: 0 }
+            : previewFrame && previewFrame.getBoundingClientRect
+            ? previewFrame.getBoundingClientRect()
+            : { left: 0, top: 0 };
+          showMediaMenu(e.data.id, rect.left + (Number(e.data.x) || 0), rect.top + (Number(e.data.y) || 0), e.data);
+        }
+      }
+    });
+
+    if (previewFrame) {
+      previewFrame.addEventListener('load', () => {
+        if (selectedId && !desktopPreview) {
+          sendToPreview({ type: 'nova:highlight', id: selectedId });
+        }
+      });
+    }
+
+    try {
+      const sse = new EventSource('/__nova_live');
+      sse.onmessage = (e) => {
+        if (e.data === 'reload') {
+          loadProject();
+        }
+      };
+    } catch {}
+
+    function escapeHtml(str) {
+      if (!str) return '';
+      return String(str)
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#039;');
+    }
+
+
+    // ---- bottom panel / terminal (VS Code-style) ----
+    // The panel markup sits below this script, so its boot takes the
+    // DOMContentLoaded turn; the user-facing handlers stay global.
+    const panelBoot = function () {
+    const panelEl = document.getElementById("nova-bottom-panel");
+    const panelResizer = document.getElementById("panel-resizer");
+    const panelChevron = document.getElementById("panel-chevron");
+    const termOut = document.getElementById("term-out");
+    const termIn = document.getElementById("term-in");
+    const termPrompt = document.getElementById("term-prompt");
+    const termForm = document.getElementById("term-form");
+    const termHistory = [];
+    let termHistoryIdx = -1;
+    let termBusy = false;
+
+    function capHeaders() {
+      return window.__NOVA_CAPABILITY__ ? { "x-nova-capability": window.__NOVA_CAPABILITY__ } : {};
+    }
+
+    function appendOut(text, cls) {
+      if (!termOut) return;
+      const line = document.createElement("div");
+      if (cls) line.className = cls;
+      line.textContent = text;
+      termOut.appendChild(line);
+      termOut.scrollTop = termOut.scrollHeight;
+    }
+
+    function updatePrompt(cwd) {
+      if (termPrompt && cwd) termPrompt.textContent = "> " + (cwd.length > 46 ? "…" + cwd.slice(-45) : cwd);
+    }
+
+    async function runCommand(cmd) {
+      if (!cmd || termBusy) return;
+      termBusy = true;
+      appendOut("> " + cmd, "terminal-cmd");
+      try {
+        const res = await fetch("/__nova_api/terminal", {
+          method: "POST",
+          headers: Object.assign({ "Content-Type": "application/json" }, capHeaders()),
+          body: JSON.stringify({ command: cmd })
+        });
+        const data = await res.json();
+        if (data.cwd) updatePrompt(data.cwd);
+        if (data.output) {
+          if (!data.success) appendOut(data.output, "terminal-warn"); else appendOut(data.output);
+        }
+        if (!data.success && data.error) appendOut(data.error, "terminal-warn");
+      } catch (err) {
+        appendOut(String(err && err.message || err), "terminal-warn");
+      }
+      termBusy = false;
+      if (termIn) termIn.focus();
+    }
+
+    function clearTerminal() {
+      if (termOut) termOut.textContent = "";
+    }
+
+    function focusTerminal() {
+      if (termIn && !termIn.disabled) termIn.focus();
+    }
+
+    // The panel is a fixed bottom overlay; it never reshapes the studio
+    // layout (the canvas geometry and the committed visual baseline are
+    // viewport-stable), it only covers the bottom strip while open.
+    let panelHeightPx = 240;
+    function applyPanelSize() {
+      if (panelEl) panelEl.style.height = panelHeightPx + "px";
+    }
+    function setPanelHeight(px) {
+      panelHeightPx = Math.min(Math.max(px, 96), Math.round(window.innerHeight * 0.7));
+      applyPanelSize();
+    }
+    function togglePanel(hide) {
+      if (!panelEl) return;
+      const willHide = hide !== undefined ? hide : !panelEl.classList.contains("collapsed");
+      panelEl.classList.toggle("collapsed", willHide);
+      if (panelChevron) panelChevron.textContent = willHide ? "Up" : "Down";
+      if (!willHide) focusTerminal();
+    }
+
+    if (termForm) {
+      termForm.addEventListener("submit", function (e) {
+        e.preventDefault();
+        const cmd = termIn.value.trim();
+        if (!cmd) return;
+        if (termHistory[termHistory.length - 1] !== cmd) termHistory.push(cmd);
+        termHistoryIdx = termHistory.length;
+        termIn.value = "";
+        runCommand(cmd);
+      });
+    }
+    if (termIn) {
+      termIn.addEventListener("keydown", function (e) {
+        if (e.key === "ArrowUp") {
+          e.preventDefault();
+          if (termHistory.length) {
+            termHistoryIdx = Math.max(0, termHistoryIdx - 1);
+            termIn.value = termHistory[termHistoryIdx] || "";
+          }
+        } else if (e.key === "ArrowDown") {
+          e.preventDefault();
+          if (termHistory.length) {
+            termHistoryIdx = Math.min(termHistory.length, termHistoryIdx + 1);
+            termIn.value = termHistory[termHistoryIdx] || "";
+          }
+        } else if (e.key === "Escape") {
+          termIn.value = "";
+        }
+      });
+    }
+    if (panelResizer) {
+      let dragging = false;
+      panelResizer.addEventListener("mousedown", function (e) {
+        dragging = true;
+        e.preventDefault();
+      });
+      window.addEventListener("mousemove", function (e) {
+        if (!dragging || !panelEl) return;
+        setPanelHeight(window.innerHeight - e.clientY);
+      });
+      window.addEventListener("mouseup", function () { dragging = false; });
+    }
+    window.addEventListener("keydown", function (e) {
+      if ((e.ctrlKey || e.metaKey) && e.key === "`") {
+        e.preventDefault();
+        togglePanel();
+      }
+    });
+
+    appendOut("Terminal — commands run in the project directory. Ctrl+Backtick toggles, drag the top edge to resize.", "terminal-warn");
+    // The 'panel=0' URL query boots with the terminal collapsed (E2E + clean-canvas view).
+    const startHidden = new URLSearchParams(window.location.search).get("panel") === "0";
+    panelEl.classList.toggle("collapsed", startHidden);
+    if (panelChevron) panelChevron.textContent = startHidden ? "Up" : "Down";
+    applyPanelSize();
+    (async function () {
+      try {
+        const res = await fetch("/__nova_api/terminal", {
+          method: "POST",
+          headers: Object.assign({ "Content-Type": "application/json" }, capHeaders()),
+          body: JSON.stringify({ command: "cd" })
+        });
+        const data = await res.json();
+        if (data.cwd) updatePrompt(data.cwd);
+      } catch (err) {}
+    })();
+    window.focusTerminal = focusTerminal;
+    window.clearTerminal = clearTerminal;
+    window.togglePanel = togglePanel;
+    };
+    if (document.readyState === "loading") {
+      document.addEventListener("DOMContentLoaded", panelBoot);
+    } else {
+      panelBoot();
+    }
+
+    // Studio boots in "Code + Browser" (split): code in one bar, the preview
+    // in the other; Ctrl+1/2/3 or the buttons switch any time.
+    setViewMode('split', document.getElementById('btn-view-split'));
+
+    loadProject();
+    loadLibrary();
+    setInterval(pollStatus, 5000);
+    window.addEventListener('resize', () => {
+      if (typeof updateCanvasSimulator === 'function') {
+        if (currentZoomMode === 'fit' || currentDevicePreset === 'responsive') {
+          updateCanvasSimulator();
+        }
+      }
+    });
+    setTimeout(() => {
+      if (typeof updateCanvasSimulator === 'function') {
+        updateCanvasSimulator();
+      }
+    }, 100);
+  </script>
+    <style>
+      /* VS Code-style bottom panel: Terminal bar with adjustable height */
+      #nova-bottom-panel {
+        position: fixed; left: 0; right: 0; bottom: 0; z-index: 900;
+        display: flex; flex-direction: column;
+        height: 240px; min-height: 96px; max-height: 70vh;
+        background: #181818; border-top: 1px solid #2b2b2b;
+        font-family: ui-monospace, Consolas, monospace; font-size: 12px;
+        box-shadow: 0 -4px 16px rgba(0,0,0,.35);
+      }
+      #panel-resizer { height: 4px; cursor: ns-resize; background: transparent; flex: none; }
+      #panel-resizer:hover { background: #3b82f6; }
+      .panel-header { display: flex; align-items: center; gap: 10px; padding: 2px 12px; border-bottom: 1px solid #2b2b2b; flex: none; }
+      .panel-tab { color: #e6e6e6; font-weight: 600; font-size: 11px; letter-spacing: .06em; cursor: pointer; padding: 4px 2px; }
+      .panel-spacer { flex: 1; }
+      .panel-btn { background: none; border: none; color: #9d9d9d; cursor: pointer; font-size: 11px; padding: 2px 6px; border-radius: 4px; }
+      .panel-btn:hover { background: #2b2b2b; color: #e6e6e6; }
+      #term-out { flex: 1; overflow: auto; margin: 0; padding: 8px 12px 2px; color: #cccccc; white-space: pre-wrap; word-break: break-word; }
+      .terminal-cmd { color: #9cdcfe; }
+      .terminal-warn { color: #f0c674; }
+      .terminal-input-row { display: flex; align-items: center; gap: 8px; padding: 4px 12px 8px; flex: none; }
+      .terminal-prompt { color: #7ec45e; white-space: nowrap; }
+      .terminal-input { flex: 1; background: #1e1e1e; border: 1px solid #2b2b2b; color: #e6e6e6; padding: 5px 8px; border-radius: 6px; font: inherit; outline: none; }
+      .terminal-input:focus { border-color: #3b82f6; }
+      #nova-bottom-panel.collapsed { height: 0 !important; min-height: 0; overflow: hidden; border-top: none; box-shadow: none; }
+    </style>
+    <div id="nova-bottom-panel">
+      <div id="panel-resizer" title="Drag to resize (Ctrl+Backtick toggles)"></div>
+      <div class="panel-header">
+        <span class="panel-tab active" id="panel-tab-terminal" onclick="focusTerminal()">TERMINAL</span>
+        <span class="panel-spacer"></span>
+        <button class="panel-btn" onclick="clearTerminal()">Clear</button>
+        <button class="panel-btn" onclick="togglePanel(true)" id="panel-chevron" title="Hide panel (Ctrl+Backtick)">Down</button>
+      </div>
+      <pre id="term-out" aria-live="polite"></pre>
+      <form id="term-form" class="terminal-input-row">
+        <span class="terminal-prompt" id="term-prompt">&gt;</span>
+        <input id="term-in" class="terminal-input" autocomplete="off" spellcheck="false" placeholder="Run a command in the project (nova build --minify, git status, cd src)" />
+      </form>
+    </div>
+</body>
+</html>"##;

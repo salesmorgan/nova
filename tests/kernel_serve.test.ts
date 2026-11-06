@@ -1,9 +1,11 @@
-import { describe, it, expect, beforeAll } from "vitest";
-import { execFileSync } from "node:child_process";
+import { describe, it, expect, beforeAll, afterAll } from "vitest";
+import { execFileSync, spawn } from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
+import * as net from "node:net";
 import { Parser, Tokenizer } from "@nova/language";
-import { WebCompiler } from "@nova/web-engine";
+import { WebCompiler, renderStudioHtml } from "@nova/web-engine";
+import { computeTextHash } from "@nova/diagnostics";
 import type { ElementNode } from "@nova/project-model";
 
 /** The Rust kernel crate (the parity CLI binary). */
@@ -145,3 +147,295 @@ describe.skipIf(!kernelReady)("the kernel composes the full compileToHtml docume
     expect(out.doc, name).toBe(tsDoc);
   });
 });
+
+/** A free TCP port (grabbed through the OS's own port 0 mechanics). */
+function freePort(): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const server = net.createServer();
+    server.on("error", reject);
+    server.listen(0, "127.0.0.1", () => {
+      const port = (server.address() as net.AddressInfo).port;
+      server.close(() => resolve(port));
+    });
+  });
+}
+
+interface KernelServer {
+  port: number;
+  stop: () => void;
+}
+
+/** Spawn the native dev server and wait for the status endpoint. */
+async function startKernelServer(entryPath: string, extraArgs: string[]): Promise<KernelServer> {
+  const port = await freePort();
+  const child = spawn(EXE, ["serve", entryPath, "--port", String(port), ...extraArgs], {
+    stdio: ["ignore", "ignore", "ignore"],
+  });
+  const deadline = Date.now() + 15_000;
+  while (Date.now() < deadline && child.exitCode === null) {
+    try {
+      const res = await fetch(`http://127.0.0.1:${port}/__nova_api/status`);
+      if (res.ok) {
+        return {
+          port,
+          stop: () => {
+            child.kill();
+          },
+        };
+      }
+    } catch {
+      // not up yet
+    }
+    await new Promise((r) => setTimeout(r, 100));
+  }
+  child.kill();
+  throw new Error("kernel dev server did not come up in time");
+}
+
+/** The temp tree a Studio-core server runs in (entry + project pages). */
+function studioFixtureDir(): string {
+  const dir = fs.mkdtempSync(path.join(process.env.TEMP ?? process.cwd(), "nova-studio-"));
+  const project = path.join(dir, "project");
+  fs.mkdirSync(path.join(project, "src"), { recursive: true });
+  fs.writeFileSync(
+    path.join(project, "App.nv"),
+    'component App { render { view { text(content: "Hello") } } }'
+  );
+  fs.writeFileSync(
+    path.join(project, "src", "About.nv"),
+    'component About { render { view { text(content: "About page") } } }'
+  );
+  fs.writeFileSync(
+    path.join(project, "nova.project.json"),
+    JSON.stringify({ name: "Nova App", entry: "App.nv", routes: {} }, null, 2)
+  );
+  return dir;
+}
+
+describe.skipIf(!kernelReady)("the kernel Studio core serves the TS surfaces", () => {
+  let dir: string;
+  let entryPath: string;
+  let server: KernelServer;
+  const entry = 'component App { render { view { text(content: "Hello") } } }';
+
+  beforeAll(async () => {
+    dir = studioFixtureDir();
+    entryPath = path.join(dir, "project", "App.nv");
+    server = await startKernelServer(entryPath, ["--project", path.join(dir, "project")]);
+  });
+
+  afterAll(() => {
+    server?.stop();
+  });
+
+  it("serves the studio page byte-identical to renderStudioHtml", async () => {
+    const res = await fetch(`http://127.0.0.1:${server.port}/__nova_studio`);
+    expect(res.status).toBe(200);
+    expect(res.headers.get("content-type")).toBe("text/html; charset=utf-8");
+    expect(res.headers.get("x-frame-options")).toBe("SAMEORIGIN");
+    const body = await res.text();
+    expect(body).toBe(renderStudioHtml("Nova App", "App.nv"));
+  });
+
+  it("serves the alias /studio path too", async () => {
+    const res = await fetch(`http://127.0.0.1:${server.port}/studio`);
+    expect(res.status).toBe(200);
+    expect(await res.text()).toBe(renderStudioHtml("Nova App", "App.nv"));
+  });
+
+  it("answers the CORS preflight with 204", async () => {
+    const res = await fetch(`http://127.0.0.1:${server.port}/__nova_api/source`, { method: "OPTIONS" });
+    expect(res.status).toBe(204);
+    expect(res.headers.get("access-control-allow-methods")).toBe("GET, POST, OPTIONS");
+    expect(res.headers.get("access-control-allow-headers")).toBe("Content-Type, Authorization");
+  });
+
+  it("serves the entry source with the TS text hash", async () => {
+    const res = await fetch(`http://127.0.0.1:${server.port}/__nova_api/source`);
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as {
+      success: boolean;
+      source: string;
+      fileName: string;
+      componentName: string;
+      hash: string;
+      version: number;
+    };
+    expect(body.success).toBe(true);
+    expect(body.source).toBe(entry);
+    expect(body.fileName).toBe("App.nv");
+    expect(body.componentName).toBe("App");
+    expect(body.hash).toBe(computeTextHash(entry));
+  });
+
+  it("resolves the ?component= query into the project pages", async () => {
+    const about = await fetch(
+      `http://127.0.0.1:${server.port}/__nova_api/source?component=About.nv`
+    );
+    expect(about.status).toBe(200);
+    const aboutBody = (await about.json()) as { source: string; componentName: string };
+    expect(aboutBody.source).toBe(
+      'component About { render { view { text(content: "About page") } } }'
+    );
+    expect(aboutBody.componentName).toBe("About");
+    const missing = await fetch(
+      `http://127.0.0.1:${server.port}/__nova_api/source?component=Missing.nv`
+    );
+    expect(missing.status).toBe(404);
+  });
+
+  it("applies source POST writes through verification and the hash", async () => {
+    const replacement = 'component App { render { view { text(content: "Edited") } } }';
+    const res = await fetch(`http://127.0.0.1:${server.port}/__nova_api/source`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ source: replacement }),
+    });
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as {
+      success: boolean;
+      source: string;
+      hash: string;
+      version: number;
+    };
+    expect(body.success).toBe(true);
+    expect(body.source).toBe(replacement);
+    expect(body.hash).toBe(computeTextHash(replacement));
+    expect(fs.readFileSync(entryPath, "utf-8")).toBe(replacement);
+    const get = await fetch(`http://127.0.0.1:${server.port}/__nova_api/source`);
+    expect(((await get.json()) as { version: number }).version).toBe((body as { version: number }).version);
+
+    // A syntax-broken buffer refuses the write.
+    const broken = await fetch(`http://127.0.0.1:${server.port}/__nova_api/source`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ source: "\u0000not a component" }),
+    });
+    expect(broken.status).toBe(200);
+    const brokenBody = (await broken.json()) as { success: boolean };
+    expect(brokenBody.success).toBe(false);
+    expect(fs.readFileSync(entryPath, "utf-8")).toBe(replacement);
+  });
+
+  it("lists the project route table", async () => {
+    const res = await fetch(`http://127.0.0.1:${server.port}/__nova_api/routes`);
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { routes: Record<string, string>; availablePages: string[] };
+    expect(body.routes).toEqual({ "/": "App.nv" });
+    expect(body.availablePages).toEqual(["App.nv", "src/About.nv"]);
+  });
+
+  it("boilerplates a new route page and records it in the manifest", async () => {
+    const res = await fetch(`http://127.0.0.1:${server.port}/__nova_api/routes`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ route: "/pricing" }),
+    });
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as {
+      success: boolean;
+      route: string;
+      pageFile: string;
+      componentName: string;
+      routes: Record<string, string>;
+    };
+    expect(body.success).toBe(true);
+    expect(body.route).toBe("/pricing");
+    expect(body.pageFile).toBe("PricingPage.nv");
+    expect(body.componentName).toBe("PricingPage");
+    expect(body.routes["/pricing"]).toBe("PricingPage.nv");
+
+    const page = fs.readFileSync(path.join(dir, "project", "PricingPage.nv"), "utf-8");
+    expect(page).toBe(
+      'component PricingPage {\n  render {\n    view(padding: 24, background: "#0f172a", color: "#f8fafc") {\n      text(content: "Page: /pricing", color: "#38bdf8", font-size: 20)\n      text(content: "Welcome to the PricingPage route.", color: "#94a3b8")\n    }\n  }\n}\n'
+    );
+    // The boilerplate must parse in the TS parser too.
+    expect(new Parser(new Tokenizer(page).tokenize() as never).parse()).toBeTruthy();
+
+    const manifest = JSON.parse(
+      fs.readFileSync(path.join(dir, "project", "nova.project.json"), "utf-8")
+    ) as { routes: Record<string, string> };
+    expect(manifest.routes["/pricing"]).toBe("PricingPage.nv");
+
+    const bad = await fetch(`http://127.0.0.1:${server.port}/__nova_api/routes`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ route: "pricing" }),
+    });
+    expect(bad.status).toBe(400);
+    expect(((await bad.json()) as { error: string }).error).toBe("Route must start with '/'");
+  });
+
+  it("404s the unknown API endpoints with the TS shape", async () => {
+    const res = await fetch(`http://127.0.0.1:${server.port}/__nova_api/snippets`);
+    expect(res.status).toBe(404);
+    expect(((await res.json()) as { error: string }).error).toBe(
+      "API endpoint '/__nova_api/snippets' not found."
+    );
+  });
+});
+
+describe.skipIf(!kernelReady)("the kernel capability gate (F-31)", () => {
+  let dir: string;
+  let entryPath: string;
+  let server: KernelServer;
+
+  beforeAll(async () => {
+    dir = studioFixtureDir();
+    entryPath = path.join(dir, "project", "App.nv");
+    server = await startKernelServer(entryPath, ["--project", path.join(dir, "project"), "--studio-gate"]);
+  });
+
+  afterAll(() => {
+    server?.stop();
+  });
+
+  it("refuses mutating requests without a capability token", async () => {
+    const res = await fetch(`http://127.0.0.1:${server.port}/__nova_api/reload`, {
+      method: "POST",
+      body: "",
+    });
+    expect(res.status).toBe(401);
+    expect((await res.json()) as { success: boolean; error: string }).toEqual({
+      success: false,
+      error: "Capability token required",
+    });
+  });
+
+  it("refuses unknown tokens", async () => {
+    const res = await fetch(`http://127.0.0.1:${server.port}/__nova_api/reload`, {
+      method: "POST",
+      headers: { "x-nova-capability": "not-a-real-token" },
+      body: "component App { render { view { text(content: \"x\") } } }",
+    });
+    expect(res.status).toBe(401);
+    expect(((await res.json()) as { error: string }).error).toBe("Unknown or expired capability token");
+  });
+
+  it("fuses the capability token into the studio page and accepts it on mutations", async () => {
+    const studio = await fetch(`http://127.0.0.1:${server.port}/__nova_studio`);
+    const html = await studio.text();
+    const match = html.match(/window\.__NOVA_CAPABILITY__=("[^"]+")/);
+    expect(match).toBeTruthy();
+    const token = JSON.parse(match![1]) as string;
+    expect(token.length).toBeGreaterThan(0);
+    expect(html).toContain("<head><script>window.__NOVA_CAPABILITY__=");
+
+    // The accepted token unblocks the write; the ungated flow proves the write
+    // path itself, so only the 200 slip is asserted here.
+    const res = await fetch(`http://127.0.0.1:${server.port}/__nova_api/reload`, {
+      method: "POST",
+      headers: { "x-nova-capability": token, "Content-Type": "text/plain" },
+      body: 'component App { render { view { text(content: "Gated edit") } } }',
+    });
+    expect(res.status).toBe(200);
+    expect(((await res.json()) as { success: boolean }).success).toBe(true);
+
+    // The query-string escape hatch serves the SSE-style GETs.
+    const retry = await fetch(
+      `http://127.0.0.1:${server.port}/__nova_api/source?capability=${encodeURIComponent(token)}`
+    );
+    expect(retry.status).toBe(200);
+  });
+});
+

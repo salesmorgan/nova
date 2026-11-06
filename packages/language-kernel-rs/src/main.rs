@@ -150,7 +150,7 @@ fn serve_mode(rest: &[String]) {
                 i += 2;
                 if let Some(v) = value {
                     if let Some((path, file)) = v.split_once('=') {
-                        state.routes.push((path.to_string(), file.to_string()));
+                        state.routes.write().expect("routes lock").push((path.to_string(), file.to_string()));
                     }
                 }
             }
@@ -159,25 +159,76 @@ fn serve_mode(rest: &[String]) {
                 i += 2;
                 state.project_dir = Some(PathBuf::from(dir));
             }
-            "--stores" => {
+            "--name" => {
+                state.app_name = rest.get(i + 1).cloned().unwrap_or_default();
+                i += 2;
+            }
+            "--studio-gate" => {
+                state.capability_gating = true;
+                i += 1;
+            }
+            "--gate-reads" => {
+                state.capability_gating = true;
+                state.capability_gate_reads = true;
+                i += 1;
+            }
+            "--stores" | "--state" | "--contract" | "--realtime" | "--loads" => {
+                let flag = rest.get(i).cloned().unwrap_or_default();
                 let file = rest.get(i + 1).cloned().unwrap_or_default();
                 i += 2;
                 match std::fs::read_to_string(&file) {
                     Ok(text) => match serde_json::from_str::<serde_json::Value>(&text) {
-                        Ok(value) => state.stores = Some(value),
+                        Ok(value) => match flag.as_str() {
+                            "--stores" => state.stores = Some(value),
+                            "--state" => state.state = Some(value),
+                            "--contract" => state.contract = Some(value),
+                            "--realtime" => state.realtime = Some(value),
+                            _ => state.loads = Some(value),
+                        },
                         Err(err) => {
-                            eprintln!("Stores file is not valid JSON: {}: {}", file, err);
+                            eprintln!("{} option is not valid JSON: {}: {}", flag, file, err);
                             std::process::exit(1);
                         }
                     },
                     Err(err) => {
-                        eprintln!("Stores file not readable: {}: {}", file, err);
+                        eprintln!("{} option file not readable: {}: {}", flag, file, err);
                         std::process::exit(1);
                     }
                 }
             }
             _ => i += 1,
         }
+    }
+    // The Studio inputs: the env file basename (`path.basename(argv[0])`) plus
+    // the app identity (`manifest.name` overrides, else the entry component
+    // name the parser reports, else "Nova App"); the manifest name comes from
+    // `nova.project.json` when a project directory is in play.
+    state.entry_path = Some(entry.clone());
+    let entry_name = std::path::Path::new(&entry)
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| "App.nv".to_string());
+    state.entry_name = entry_name.clone();
+    let mut name_resolved = state.app_name != "Nova App";
+    if let Some(project_dir) = &state.project_dir {
+        let manifest_path = project_dir.join("nova.project.json");
+        if let Ok(raw) = std::fs::read_to_string(&manifest_path) {
+            if let Ok(manifest) = serde_json::from_str::<serde_json::Value>(&raw) {
+                if let Some(manifest_name) = manifest.get("name").and_then(|v| v.as_str()) {
+                    state.app_name = manifest_name.to_string();
+                    name_resolved = true;
+                }
+                if let Some(manifest_stores) = manifest.get("stores") {
+                    state.stores = Some(manifest_stores.clone());
+                }
+            }
+        }
+    }
+    if !name_resolved {
+        state.app_name = nova_language_kernel::parse_source(&source)
+            .component_name
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| state.title.trim_end_matches(".nv").trim_end_matches(".NV").to_string());
     }
     let state = std::sync::Arc::new(state);
     let runtime = tokio::runtime::Builder::new_current_thread()

@@ -201,3 +201,28 @@ in scope everywhere, state wins on collision) and `serde_json` runs with
 esnext with `void 0` restored, then a js minify pass — esbuild's TS loader
 rewrites `undefined` to `void 0`, which would change the minifier's
 identifier assignment). Serve mode gained `--stores <file.json>`.
+
+**Slice 5 (Studio core) ships the `/__nova_studio` page and the gated API:**
+`STUDIO_SHELL_TEMPLATE` is extracted from the TS `renderStudioHtml` (probe
+values `APPNAME_&<>"'X` / `ENTRY_&<>"'X` classify every occurrence into the
+three slot kinds — HTML-escaped app name ×3, HTML-escaped entry file ×5,
+`jsStringLiteral` entry ×1 — with the `NOVA_THEME_PRESETS` array and the
+`PERFORMANCE_LIMITS` constants baked in), and `compose_studio_page` splices the
+live values and injects the capability script after `<head>`. Serve answers
+`/__nova_studio` + `/studio` with the STUDIO_CSP headers (`X-Frame-Options
+SAMEORIGIN`, `Referrer-Policy`, `Cache-Control: no-cache`) and the page is
+byte-identical to `renderStudioHtml("Nova App", "App.nv")`. F-31 capability
+gating: `--studio-gate` issues base64 32-byte tokens (splitmix64 seeded from
+the clock + pid) with a 12h sliding TTL, `--gate-reads` extends the gate to
+every API read; the token arrives via `x-nova-capability` (or `?capability=`
+for GETs), refusals are the TS 401 shape, and the studio page embeds
+`window.__NOVA_CAPABILITY__`. The API surface gains the CORS preflight (204 +
+`GET, POST, OPTIONS`), `GET/POST /__nova_api/source` (basename-sanitized
+`?component=`, TS `computeTextHash` two-pass FNV-1a, parse-verified writes with
+`mine`/`theirs`/`merged` resolution semantics), `GET/POST /__nova_api/routes`
+(boilerplate page creation, `assertPathInside` canonicalization, manifest
+`routes` updates) and the TS 404 for unknown endpoints. Preview responses now
+carry the PREVIEW_CSP (studio CSP without `frame-src`). Serve flags grow
+`--name`, `--state/--contract/--realtime/--loads <file.json>`, and the app name
+resolves through `--name` → manifest `name` → parsed component name → entry
+basename.

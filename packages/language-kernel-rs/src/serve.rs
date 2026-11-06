@@ -18,11 +18,6 @@
 //! `generated_runtime.rs` (cooked template literals extracted from the TS
 //! source by `tools/extract-generated-runtime.js`).
 
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
-use std::time::Instant;
-
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::broadcast;
@@ -31,11 +26,25 @@ use crate::render::{html_body_for_document, ResponsiveRegistry};
 use crate::generated_runtime::{
     ACTION_DISPATCHER_SCRIPT, ANALYTICS_RUNTIME_SCRIPT, AUTH_RUNTIME_SCRIPT, DIALOG_RUNTIME_SCRIPT,
     FLAG_RUNTIME_SCRIPT, ISLANDS_RUNTIME_SCRIPT, LIVE_RELOAD_SCRIPT, REACTIVITY_RUNTIME_BODY,
-    REPLAY_RUNTIME_SCRIPT, STUDIO_BRIDGE_SCRIPT,
+    REPLAY_RUNTIME_SCRIPT, STUDIO_BRIDGE_SCRIPT, STUDIO_SHELL_TEMPLATE,
 };
 use serde_json::Value;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 pub const RELOAD_CHANNEL_CAPACITY: usize = 16;
+
+/// The TS `DevServer.CAPABILITY_TTL_MS` (F-31): 12 hours, sliding renewal.
+pub const CAPABILITY_TTL_SECS: u64 = 12 * 60 * 60;
+
+/// The Studio shell CSP (`STUDIO_CSP`, web-engine 17277).
+pub const STUDIO_CSP: &str = "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; frame-src 'self'; frame-ancestors 'self'; object-src 'none'; base-uri 'none'; form-action 'self'";
+
+/// The preview page CSP (`PREVIEW_CSP`, GAP-SEC-04 / PRV-7).
+pub const PREVIEW_CSP: &str = "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; frame-ancestors 'self'; object-src 'none'; base-uri 'none'; form-action 'self'";
 
 /// The shared server state: the entry source, the version (the TS
 /// `currentVersion`), the last good preview per the single standalone route,
@@ -48,22 +57,49 @@ pub struct DevServerState {
     pub started_at: Instant,
     pub title: String,
     pub reload_tx: broadcast::Sender<&'static str>,
-    /// Slice 3: manifest routes (the `nova.toml` `routes` map): preview path
+    /// Slice 5: manifest routes (the `nova.toml` `routes` map): preview path
     /// key -> `.nv` file, read fresh from disk on every request like the TS
     /// route flow. Empty -> the TS standalone-entry semantics (every GET
-    /// previews the entry source).
-    pub routes: Vec<(String, String)>,
+    /// previews the entry source). The table is mutable through the shared
+    /// Arc (routes POST records new routes).
+    pub routes: std::sync::RwLock<Vec<(String, String)>>,
     /// Slice 3: the project directory `/assets/**` serves `<project>/assets`.
     pub project_dir: Option<PathBuf>,
     /// The shared manifest stores (`manifest.stores`): value stores keep
     /// their initial value; load stores keep the {loading, data, error} shape.
     /// None -> no reactivity runtime (like the TS standalone without stores).
     pub stores: Option<Value>,
+    /// The remaining reactivity options of `wrapHtml` (slice 4a).
+    pub state: Option<Value>,
+    pub contract: Option<Value>,
+    pub realtime: Option<Value>,
+    pub loads: Option<Value>,
+    /// Slice 5 (Studio core): the app identity the Studio page shows
+    /// (`manifest.name` when a manifest is in play, else the entry component
+    /// name, else "Nova App") and the entry file's basename.
+    pub app_name: String,
+    pub entry_name: String,
+    /// The absolute entry file path (the TS `entryFilePath`): the in-memory
+    /// source updates target this file.
+    pub entry_path: Option<String>,
+    /// F-31 capability gating: enabled by `--studio-gate`, plus the TS
+    /// `gateReads` read-gating opt-in.
+    pub capability_gating: bool,
+    pub capability_gate_reads: bool,
+    pub capability_tokens: std::sync::Mutex<HashMap<String, Instant>>,
+    /// The splitmix64 state feeding the capability token bytes (std-only;
+    /// tokens must differ per boot, not match a CSPRNG).
+    pub rng_state: AtomicU64,
 }
 
 impl DevServerState {
     pub fn new(source: &str, title: &str) -> Self {
         let (reload_tx, _reload_rx_dropped) = broadcast::channel(RELOAD_CHANNEL_CAPACITY);
+        let seed = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0x5eed)
+            ^ (std::process::id() as u64).wrapping_mul(0x9E3779B97F4A7C15);
         Self {
             source: RwLock::new(source.to_string()),
             version: AtomicU64::new(1),
@@ -72,9 +108,299 @@ impl DevServerState {
             started_at: Instant::now(),
             title: title.to_string(),
             reload_tx,
-            routes: Vec::new(),
+            routes: std::sync::RwLock::new(Vec::new()),
             project_dir: None,
             stores: None,
+            state: None,
+            contract: None,
+            realtime: None,
+            loads: None,
+            app_name: "Nova App".to_string(),
+            entry_name: "App.nv".to_string(),
+            entry_path: None,
+            capability_gating: false,
+            capability_gate_reads: false,
+            capability_tokens: std::sync::Mutex::new(HashMap::new()),
+            rng_state: AtomicU64::new(seed),
+        }
+    }
+}
+
+/// All reactivity option layers of the server state, the `compileToHtml`
+/// inputs the TS server assembles per render.
+pub(crate) fn reactivity_inputs(state: &DevServerState) -> ReactivityInputs<'_> {
+    ReactivityInputs {
+        // The TS standalone server has no `enableReactivity` option in play:
+        // the runtime switches on through the stores/state key counts
+        // (`hasReactivity` in the TS `reactivityScript` composer).
+        enable: false,
+        stores: state.stores.as_ref(),
+        state: state.state.as_ref(),
+        contract: state.contract.as_ref(),
+        realtime: state.realtime.as_ref(),
+        loads: state.loads.as_ref(),
+    }
+}
+
+/// The Studio page routes (the TS `STUDIO_PATHS`).
+const STUDIO_PATHS: [&str; 2] = ["/__nova_studio", "/studio"];
+
+/// Decode the `x-nova-capability` header field of a request head (the split
+/// the TS request handler walks; only that one header shapes this slice).
+fn capability_header(head: &str) -> Option<String> {
+    head.split("\r\n")
+        .skip(1)
+        .filter_map(|line| line.split_once(':'))
+        .find(|(k, _)| k.trim().eq_ignore_ascii_case("x-nova-capability"))
+        .map(|(_, v)| v.trim().to_string())
+}
+
+/// The splitmix64-round step, seeded at boot. Capability tokens are opaque
+/// per-session strings; the kernel generates 32 bytes from the folded state.
+fn next_token(state: &DevServerState) -> String {
+    let mut bytes = String::with_capacity(44);
+    let mut out = [0u8; 32];
+    for slot in out.iter_mut() {
+        let s = state.rng_state.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let mut z = s.wrapping_add(0x9E3779B97F4A7C15);
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58476D1CE4E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D049BB133111EB);
+        z ^= z >> 31;
+        *slot = (z & 0xff) as u8;
+    }
+    base64(&out, &mut bytes);
+    bytes
+}
+
+/// Standard base64 (RFC 4648, padding included).
+fn base64(input: &[u8], out: &mut String) {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = *chunk.get(1).unwrap_or(&0) as u32;
+        let b2 = *chunk.get(2).unwrap_or(&0) as u32;
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(T[(n >> 18) as usize & 63] as char);
+        out.push(T[(n >> 12) as usize & 63] as char);
+        out.push(if chunk.len() > 1 { T[(n >> 6) as usize & 63] as char } else { '=' });
+        out.push(if chunk.len() > 2 { T[n as usize & 63] as char } else { '=' });
+    }
+}
+
+/// Drop expired tokens, like the TS `pruneCapabilityTokens` (returns the
+/// number of live tokens).
+fn prune_tokens(state: &DevServerState) -> usize {
+    let mut tokens = state.capability_tokens.lock().expect("capability tokens");
+    let now = Instant::now();
+    tokens.retain(|_, expires_at| *expires_at > now);
+    tokens.len()
+}
+
+/// Issue a token (the TS `issueCapabilityToken`).
+fn issue_token(state: &DevServerState) -> String {
+    let token = next_token(state);
+    let mut tokens = state.capability_tokens.lock().expect("capability tokens");
+    tokens.insert(token.clone(), Instant::now() + std::time::Duration::from_secs(CAPABILITY_TTL_SECS));
+    token
+}
+
+/// `injectCapabilityScript` (F-31): the `<script>window.__NOVA_CAPABILITY__=
+/// "...";</script>` fused right after `<head>` so the page's own scripts read
+/// it as they parse. No-op when gating is off.
+fn inject_capability_script(state: &DevServerState, html: &str) -> String {
+    if !state.capability_gating {
+        return html.to_string();
+    }
+    prune_tokens(state);
+    {
+        let tokens = state.capability_tokens.lock().expect("capability tokens");
+        if tokens.is_empty() {
+            drop(tokens);
+            issue_token(state);
+        }
+    }
+    let token = state
+        .capability_tokens
+        .lock()
+        .expect("capability tokens")
+        .keys()
+        .next()
+        .cloned()
+        .expect("a token after issuing");
+    let script = format!(
+        "<script>window.__NOVA_CAPABILITY__={};</script>",
+        serde_json::to_string(&token).expect("token json")
+    );
+    if html.contains("<head>") {
+        html.replacen("<head>", &format!("<head>{}", script), 1)
+    } else {
+        format!("{}{}", script, html)
+    }
+}
+
+/// `checkStudioCapability`: `None` when the caller may proceed; otherwise the
+/// 401 error text. The header wins, then the `?capability=` query (GET only —
+/// EventSource can't set headers). Valid tokens get a sliding renewal.
+fn check_capability(state: &DevServerState, req: &ParsedRequest) -> Option<&'static str> {
+    if !state.capability_gating {
+        return None;
+    }
+    if req.method == "OPTIONS" {
+        return None;
+    }
+    prune_tokens(state);
+    let mut token = req.capability.clone();
+    if token.is_none() && req.method == "GET" {
+        token = req
+            .query
+            .as_deref()
+            .and_then(|q| {
+                q.split('&')
+                    .find_map(|pair| pair.split_once('=').filter(|(k, _)| *k == "capability").map(|(_, v)| v.to_string()))
+            });
+    }
+    match token {
+        Some(t) => {
+            let mut tokens = state.capability_tokens.lock().expect("capability tokens");
+            match tokens.get_mut(&t) {
+                Some(meta) => {
+                    *meta = Instant::now() + std::time::Duration::from_secs(CAPABILITY_TTL_SECS);
+                    None
+                }
+                None => Some("Unknown or expired capability token"),
+            }
+        }
+        None => Some("Capability token required"),
+    }
+}
+
+/// `maybeRespondCapability`: write the 401 JSON when denied (returns whether
+/// the request was handled).
+async fn maybe_respond_capability(
+    state: &DevServerState,
+    socket: &mut TcpStream,
+    req: &ParsedRequest,
+) -> bool {
+    match check_capability(state, req) {
+        None => false,
+        Some(error) => {
+            write_response(
+                socket,
+                "401 Unauthorized",
+                &json_headers(),
+                format!("{{\"success\":false,\"error\":{}}}", serde_json::to_string(error).expect("err"))
+                    .as_bytes(),
+            )
+            .await;
+            true
+        }
+    }
+}
+
+/// The studio page (`renderStudioHtml` + `injectCapabilityScript`): the
+/// template's static slots are baked into the generated literal; the runtime
+/// slots carry the classified markers (U+0001 frames).
+fn compose_studio_page(state: &DevServerState) -> String {
+    let app = escape_page_text(&state.app_name);
+    let entry_raw = state.entry_name.clone();
+    let entry = escape_page_text(&entry_raw);
+    let page = STUDIO_SHELL_TEMPLATE
+        .replace("\u{1}ENTRYJS\u{1}", &js_string_literal(&entry_raw))
+        .replace("\u{1}APPHTML\u{1}", &app)
+        .replace("\u{1}ENTRYHTML\u{1}", &entry)
+        ;
+    inject_capability_script(state, &page)
+}
+
+/// `jsStringLiteral` (web-engine 626): JSON-encoded with the script-terminator
+/// characters neutralized.
+fn js_string_literal(value: &str) -> String {
+    serde_json::to_string(value)
+        .expect("string json")
+        .replace('<', "\\u003c")
+        .replace('>', "\\u003e")
+        .replace('&', "\\u0026")
+}
+
+/// `computeTextHash` (diagnostics 1009): two independent FNV-1a 32-bit
+/// passes over the UTF-16 code units, hex-rendered 8+8.
+pub fn compute_text_hash(text: &str) -> String {
+    let units: Vec<u16> = text.encode_utf16().collect();
+    fnv1a32(&units, 0x811c9dc5)
+        .iter()
+        .chain(fnv1a32(&units, 0x811c9dc5 ^ 0x9e3779b9).iter())
+        .map(|v| format!("{:08x}", v))
+        .collect()
+}
+
+fn fnv1a32(units: &[u16], seed: u32) -> [u32; 1] {
+    let mut h = seed;
+    for unit in units {
+        h ^= *unit as u32;
+        h = h.wrapping_mul(0x01000193);
+    }
+    [h]
+}
+
+/// The Studio shell headers (`F-31`/GAP-SEC-04, web-engine 18462).
+fn studio_headers() -> Vec<(&'static str, &'static str)> {
+    vec![
+        ("Content-Type", "text/html; charset=utf-8"),
+        ("Cache-Control", "no-cache"),
+        ("Content-Security-Policy", STUDIO_CSP),
+        ("X-Content-Type-Options", "nosniff"),
+        ("Referrer-Policy", "same-origin"),
+        ("X-Frame-Options", "SAMEORIGIN"),
+    ]
+}
+
+/// The API CORS headers (`API_CORS_HEADERS`).
+fn api_cors_headers() -> Vec<(&'static str, &'static str)> {
+    vec![
+        ("Access-Control-Allow-Methods", "GET, POST, OPTIONS"),
+        ("Access-Control-Allow-Headers", "Content-Type, Authorization"),
+    ]
+}
+
+/// `listNovaFilesCached`: every `.nv` file under the project, project-relative
+/// with `/` separators, sorted (the directory walk replaces the TS cache; the
+/// kernel re-walks per request).
+fn list_nova_files(root: &std::path::Path, project_dir: &std::path::Path, out: &mut Vec<String>) {
+    let Ok(entries) = std::fs::read_dir(root) else { return };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else { continue };
+        if path.is_dir() {
+            list_nova_files(&path, project_dir, out);
+        } else if name.to_lowercase().ends_with(".nv") {
+            if let Ok(rel) = path.strip_prefix(project_dir) {
+                out.push(rel.to_string_lossy().replace('\\', "/"));
+            }
+        }
+    }
+}
+
+/// `assertPathInside` for the routes POST: the page file must stay inside the
+/// project directory (the same canonicalization check `/assets/**` uses).
+fn page_file_inside_project(project_dir: &std::path::Path, file: &std::path::Path) -> bool {
+    let Ok(root) = std::fs::canonicalize(project_dir) else { return false };
+    match std::fs::canonicalize(file) {
+        Ok(canon) => canon.starts_with(&root),
+        Err(_) => {
+            // A not-yet-created file: canonicalize the deepest existing parent.
+            let mut probe = file.to_path_buf();
+            let mut ok = false;
+            while let Some(parent) = probe.parent() {
+                if std::fs::canonicalize(parent)
+                    .map(|c| c.starts_with(&root))
+                    .unwrap_or(false)
+                {
+                    ok = true;
+                    break;
+                }
+                probe = parent.to_path_buf();
+            }
+            ok
         }
     }
 }
@@ -83,9 +409,9 @@ impl DevServerState {
 /// the complete `compileToHtml` document shell (the slice-4 wrap).
 fn render_entry(state: &DevServerState) -> Result<String, ()> {
     let source = state.source.read().expect("source lock").clone();
-    let scope = document_render_scope(state.stores.as_ref(), None);
+    let scope = document_render_scope(state.stores.as_ref(), state.state.as_ref());
     let (body, registry) = html_body_for_document(&source, &scope, None, true).map_err(|_| ())?;
-    let reactivity = ReactivityInputs { stores: state.stores.as_ref(), ..Default::default() };
+    let reactivity = reactivity_inputs(state);
     Ok(compose_document(&escape_page_text(&state.title), &body, true, true, &registry, &reactivity))
 }
 
@@ -601,6 +927,8 @@ pub fn compose_diagnostics_page(messages: &[String]) -> String {
 struct ParsedRequest {
     method: String,
     path: String,
+    query: Option<String>,
+    capability: Option<String>,
     body: Vec<u8>,
 }
 
@@ -625,9 +953,18 @@ async fn read_request(socket: &mut TcpStream) -> Option<ParsedRequest> {
             let mut parts = request_line.split(' ');
             let method = parts.next()?.to_string();
             let full_path = parts.next()?.to_string();
-            let path = full_path.split('?').next().unwrap_or("/").to_string();
+            let (path, query) = match full_path.split_once('?') {
+                Some((p, q)) => (p.to_string(), Some(q.to_string())),
+                None => (full_path.clone(), None),
+            };
             let body = buf[headers_end..].to_vec();
-            return Some(ParsedRequest { method, path, body });
+            return Some(ParsedRequest {
+                method,
+                path,
+                query,
+                capability: capability_header(&head),
+                body,
+            });
         }
         let n = socket.read(&mut chunk).await.ok()?;
         if n == 0 {
@@ -673,6 +1010,7 @@ fn preview_headers(status_label: &'static str) -> Vec<(&'static str, &'static st
     vec![
         ("Content-Type", "text/html; charset=utf-8"),
         ("X-Nova-Status", status_label),
+        ("Content-Security-Policy", PREVIEW_CSP),
         ("X-Content-Type-Options", "nosniff"),
         ("Referrer-Policy", "same-origin"),
     ]
@@ -680,9 +1018,26 @@ fn preview_headers(status_label: &'static str) -> Vec<(&'static str, &'static st
 
 /// The request router (the TS request handler's standalone-entry slice).
 async fn handle_request(state: Arc<DevServerState>, socket: &mut TcpStream) {
-    let Some(req) = read_request(socket).await else { return };
+    let head_raw = read_request(socket).await;
+    let Some(req) = head_raw else { return };
     state.request_count.fetch_add(1, Ordering::Relaxed);
     let decoded_path = percent_decode(&req.path);
+
+    // CORS preflight for the Studio API (`API_CORS_HEADERS`, 204).
+    if req.method == "OPTIONS" && decoded_path.starts_with("/__nova_api/") {
+        write_response(socket, "204 No Content", &api_cors_headers(), b"").await;
+        return;
+    }
+
+    // Studio API reads gate only with the TS `gateReads` opt-in.
+    if decoded_path.starts_with("/__nova_api/")
+        && req.method != "OPTIONS"
+        && state.capability_gating
+        && state.capability_gate_reads
+        && maybe_respond_capability(&state, socket, &req).await
+    {
+        return;
+    }
 
     if req.method == "GET" && decoded_path == "/__nova_live" {
         serve_sse(state, socket).await;
@@ -709,13 +1064,52 @@ async fn handle_request(state: Arc<DevServerState>, socket: &mut TcpStream) {
         return;
     }
 
+    // The Studio shell page (`/__nova_studio`, `/studio`).
+    if req.method == "GET" && STUDIO_PATHS.contains(&decoded_path.as_str()) {
+        let gated = compose_studio_page(&state);
+        write_response(socket, "200 OK", &studio_headers(), gated.as_bytes()).await;
+        return;
+    }
+
+    // Studio API: the source endpoint (the In-Studio editor flow).
+    if req.method == "GET" && decoded_path == "/__nova_api/source" {
+        api_source_get(&state, socket, req.query.as_deref()).await;
+        return;
+    }
+    if req.method == "POST" && decoded_path == "/__nova_api/source" {
+        if maybe_respond_capability(&state, socket, &req).await {
+            return;
+        }
+        api_source_post(state.clone(), socket, &req.body).await;
+        return;
+    }
+
+    // Studio API: the routes endpoint (the page-route table).
+    if req.method == "GET" && decoded_path == "/__nova_api/routes" {
+        api_routes_get(&state, socket).await;
+        return;
+    }
+    if req.method == "POST" && decoded_path == "/__nova_api/routes" {
+        if maybe_respond_capability(&state, socket, &req).await {
+            return;
+        }
+        api_routes_post(state.clone(), socket, &req.body).await;
+        return;
+    }
+
     if req.method == "POST" && decoded_path == "/__nova_api/reload" {
+        if maybe_respond_capability(&state, socket, &req).await {
+            return;
+        }
         apply_reload(state, socket, &req.body).await;
         return;
     }
 
     // Slice 3: the Studio analysis endpoint (kernel diagnostics over one document).
     if req.method == "POST" && decoded_path == "/__nova_api/analyze" {
+        if maybe_respond_capability(&state, socket, &req).await {
+            return;
+        }
         apply_analyze(state, socket, &req.body).await;
         return;
     }
@@ -761,6 +1155,8 @@ async fn handle_request(state: Arc<DevServerState>, socket: &mut TcpStream) {
 async fn serve_page(state: Arc<DevServerState>, socket: &mut TcpStream, path: &str) {
     let route_file: Option<String> = state
         .routes
+        .read()
+        .expect("routes lock")
         .iter()
         .find(|(key, _)| key == path)
         .map(|(_, file)| file.clone());
@@ -831,9 +1227,9 @@ async fn serve_sse(state: Arc<DevServerState>, socket: &mut TcpStream) {
 /// bumps and all SSE clients get a reload event.
 async fn apply_reload(state: Arc<DevServerState>, socket: &mut TcpStream, body: &[u8]) {
     let new_source = String::from_utf8_lossy(body).to_string();
+    let reactivity = reactivity_inputs(&state);
     let candidate = {
-        let reactivity = ReactivityInputs { stores: state.stores.as_ref(), ..Default::default() };
-        html_body_for_document(&new_source, &document_render_scope(state.stores.as_ref(), None), None, true).map(
+        html_body_for_document(&new_source, &document_render_scope(state.stores.as_ref(), state.state.as_ref()), None, true).map(
             |(body_html, registry)| compose_document(&escape_page_text(&state.title), &body_html, true, true, &registry, &reactivity),
         )
     };
@@ -918,9 +1314,9 @@ pub async fn nova_serve(state: Arc<DevServerState>, port: u16) -> std::io::Resul
 /// A route renders its `.nv` file fresh from disk, like the TS route flow.
 fn render_route_file(file: &str, state: &DevServerState) -> Result<String, ()> {
     let source = std::fs::read_to_string(file).map_err(|_| ())?;
-    let scope = document_render_scope(state.stores.as_ref(), None);
+    let scope = document_render_scope(state.stores.as_ref(), state.state.as_ref());
     let (body, registry) = html_body_for_document(&source, &scope, None, true).map_err(|_| ())?;
-    let reactivity = ReactivityInputs { stores: state.stores.as_ref(), ..Default::default() };
+    let reactivity = reactivity_inputs(state);
     Ok(compose_document(&escape_page_text(&state.title), &body, true, true, &registry, &reactivity))
 }
 
@@ -1095,6 +1491,497 @@ async fn apply_analyze(_state: Arc<DevServerState>, socket: &mut TcpStream, body
     }
 }
 
+/// `/__nova_api/source` GET: the In-Studio editor load. `?component=<name>`
+/// resolves `<project>/<name>.nv` then `<project>/src/<name>.nv` (the name is
+/// sanitized to the TS `[A-Za-z0-9_]+` after the extension strip); otherwise
+/// the entry file itself. 404 when nothing exists; the response carries the
+/// source, identity and the `computeTextHash` hash.
+async fn api_source_get(state: &DevServerState, socket: &mut TcpStream, query: Option<&str>) {
+    let requested = query.and_then(|q| {
+        q.split('&').find_map(|pair| {
+            pair.split_once('=')
+                .filter(|(k, _)| *k == "component")
+                .map(|(_, v)| percent_decode(v))
+        })
+    });
+    let target: Option<String> = match requested.as_deref() {
+        Some(component) if state.project_dir.is_some() => {
+            let clean = sanitize_component_name(component);
+            clean.and_then(|name| {
+                let root = state.project_dir.clone().expect("project dir");
+                let cand1 = root.join(format!("{}.nv", name));
+                let cand2 = root.join("src").join(format!("{}.nv", name));
+                if cand1.exists() {
+                    Some(cand1.to_string_lossy().to_string())
+                } else if cand2.exists() {
+                    Some(cand2.to_string_lossy().to_string())
+                } else {
+                    None
+                }
+            })
+        }
+        _ => state.entry_path.clone(),
+    };
+
+    let read = target.as_deref().and_then(|file| std::fs::read_to_string(file).ok());
+    match (target.clone(), read) {
+        (Some(_), Some(source)) => {
+            let payload = serde_json::json!({
+                "success": true,
+                "source": source,
+                "fileName": file_name_of(target.as_ref().expect("target")),
+                "componentName": component_name_of(target.as_ref().expect("target")),
+                "hash": compute_text_hash(&source),
+                "version": state.version.load(Ordering::Relaxed),
+            });
+            write_response(
+                socket,
+                "200 OK",
+                &json_headers(),
+                serde_json::to_string(&payload).expect("json").as_bytes(),
+            )
+            .await;
+        }
+        _ => {
+            write_response(
+                socket,
+                "404 Not Found",
+                &json_headers(),
+                b"{\"success\":false,\"error\":\"Source file not found.\"}",
+            )
+            .await;
+        }
+    }
+}
+
+/// The TS component-basename sanitation (`path.basename(...).replace(/\.nv$/i,
+/// "")` then the `[A-Za-z0-9_]+` test): `None` outside the alphabet.
+fn sanitize_component_name(component: &str) -> Option<String> {
+    let base = component.rsplit(['/', '\\']).next().unwrap_or(component);
+    let stripped = base
+        .strip_suffix(".nv")
+        .or_else(|| base.strip_suffix(".NV"))
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| base.to_string());
+    if stripped.is_empty() || !stripped.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        return None;
+    }
+    Some(stripped)
+}
+
+fn file_name_of(path: &str) -> String {
+    std::path::Path::new(path)
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| path.to_string())
+}
+
+/// The TS `path.basename(file, ".nv")` (only the exact casing is stripped;
+/// `basename` keeps the rest).
+fn component_name_of(path: &str) -> String {
+    let name = file_name_of(path);
+    name.strip_suffix(".nv").unwrap_or(&name).to_string()
+}
+
+/// `/__nova_api/source` POST: apply the editor buffer. The kernel runs the
+/// sessionless path of the TS flow (no source session is recorded, so the TS
+/// fresh-session semantics - last-write-wins - apply); `resolution` is
+/// honoured (`mine`/`merged` write the buffer, `theirs` keeps the disk copy),
+/// the candidate source must parse without errors before it may touch disk,
+/// and the write persists the file and refreshes the in-memory entry when the
+/// target is the entry itself.
+async fn api_source_post(state: Arc<DevServerState>, socket: &mut TcpStream, body: &[u8]) {
+    let parsed: Value = match serde_json::from_slice(body) {
+        Ok(value) => value,
+        Err(_) => {
+            write_response(
+                socket,
+                "400 Bad Request",
+                &json_headers(),
+                b"{\"success\":false,\"error\":\"Malformed JSON body\"}",
+            )
+            .await;
+            return;
+        }
+    };
+
+    let source = parsed
+        .get("source")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string())
+        .unwrap_or_default();
+
+    // Resolution semantics (SYNC-40xx): `theirs` adopts the current disk
+    // content.
+    let resolution = parsed.get("resolution").and_then(|v| v.as_str()).map(|s| s.to_string());
+    let mut to_write = source.clone();
+
+    // Component targeting (amate what body.component asks for; otherwise the
+    // entry file itself).
+    let target: Option<String> = match parsed.get("component").and_then(|v| v.as_str()) {
+        Some(component) => {
+            let clean = sanitize_component_name(component);
+            match clean.and_then(|name| {
+                state.project_dir.as_ref().and_then(|root| {
+                    let cand1 = root.join(format!("{}.nv", name));
+                    let cand2 = root.join("src").join(format!("{}.nv", name));
+                    if cand1.exists() {
+                        Some(cand1.to_string_lossy().to_string())
+                    } else if cand2.exists() {
+                        Some(cand2.to_string_lossy().to_string())
+                    } else {
+                        None
+                    }
+                })
+            }) {
+                Some(file) => Some(file),
+                None => {
+                    write_response(
+                        socket,
+                        "404 Not Found",
+                        &json_headers(),
+                        format!(
+                            "{{\"success\":false,\"error\":{}}}",
+                            serde_json::to_string(&format!("Component '{}' not found.", component)).expect("json")
+                        )
+                        .as_bytes(),
+                    )
+                    .await;
+                    return;
+                }
+            }
+        }
+        None => state.entry_path.clone(),
+    };
+
+    if let Some(resolution) = resolution {
+        match resolution.as_str() {
+            "mine" | "merged" => {}
+            "theirs" => match target.as_deref().and_then(|f| std::fs::read_to_string(f).ok()) {
+                Some(disk) => to_write = disk,
+                None => {
+                    write_response(
+                        socket,
+                        "404 Not Found",
+                        &json_headers(),
+                        b"{\"success\":false,\"error\":\"Cannot take the disk version: the file no longer exists.\"}",
+                    )
+                    .await;
+                    return;
+                }
+            },
+            other => {
+                write_response(
+                    socket,
+                    "400 Bad Request",
+                    &json_headers(),
+                    format!(
+                        "{{\"success\":false,\"error\":{}}}",
+                        serde_json::to_string(&format!(
+                            "Unknown resolution '{}'. Expected 'mine', 'theirs' or 'merged'.",
+                            other
+                        ))
+                        .expect("json")
+                    )
+                    .as_bytes(),
+                )
+                .await;
+                return;
+            }
+        }
+    }
+
+    // In-memory parse verification before the write (the TS flow parses the
+    // candidate too and refuses writes with error-severity diagnostics).
+    let parse_result = crate::parse_source(&to_write);
+    if !parse_result.diagnostics.is_empty() {
+        let diagnostics: Vec<Value> = parse_result
+            .diagnostics
+            .iter()
+            .map(|d| {
+                serde_json::json!({
+                    "code": d.code,
+                    "severity": "error",
+                    "message": d.code,
+                    "range": {"start": d.start, "end": d.end},
+                })
+            })
+            .collect();
+        let payload = serde_json::json!({
+            "success": false,
+            "error": parse_result.diagnostics[0].code,
+            "diagnostics": diagnostics,
+        });
+        write_response(
+            socket,
+            "200 OK",
+            &json_headers(),
+            serde_json::to_string(&payload).expect("json").as_bytes(),
+        )
+        .await;
+        return;
+    }
+
+    let Some(target) = target else {
+        write_response(
+            socket,
+            "400 Bad Request",
+            &json_headers(),
+            b"{\"success\":false,\"error\":\"No target file configured.\"}",
+        )
+        .await;
+        return;
+    };
+
+    // Persist (skip the write when the disk already has the content).
+    let is_entry = state
+        .entry_path
+        .as_deref()
+        .map(|entry| same_path(entry, &target))
+        .unwrap_or(false);
+    let current_disk = std::fs::read_to_string(&target).ok();
+    if current_disk.as_deref() != Some(to_write.as_str())
+        && std::fs::write(&target, &to_write).is_err()
+    {
+        write_response(
+            socket,
+            "400 Bad Request",
+            &json_headers(),
+            b"{\"success\":false,\"error\":\"The source could not be written.\"}",
+        )
+        .await;
+        return;
+    }
+    if is_entry {
+        {
+            let mut current = state.source.write().expect("source lock");
+            *current = to_write.clone();
+        }
+    }
+    state.version.fetch_add(1, Ordering::Relaxed);
+    let _ = state.reload_tx.send("reload");
+
+    let payload = serde_json::json!({
+        "success": true,
+        "source": to_write,
+        "hash": compute_text_hash(&to_write),
+        "fileName": file_name_of(&target),
+        "componentName": component_name_of(&target),
+        "version": state.version.load(Ordering::Relaxed),
+    });
+    write_response(
+        socket,
+        "200 OK",
+        &json_headers(),
+        serde_json::to_string(&payload).expect("json").as_bytes(),
+    )
+    .await;
+}
+
+/// Windows/Unix path equivalence for the entry-file test (the TS compares
+/// strings; the kernel also folds separators).
+fn same_path(a: &str, b: &str) -> bool {
+    let norm = |s: &str| s.replace('\\', "/");
+    let (x, y) = (norm(a), norm(b));
+    x == y || std::fs::canonicalize(a).map(|c| c == std::fs::canonicalize(b).unwrap_or_default()).unwrap_or(false)
+}
+
+/// `/__nova_api/routes` GET: the route table (`/` -> the entry file) plus
+/// every `.nv` page the project directory exposes (relative, sorted).
+async fn api_routes_get(state: &DevServerState, socket: &mut TcpStream) {
+    let mut routes = serde_json::Map::new();
+    routes.insert("/".to_string(), Value::String(state.entry_name.clone()));
+    for (path, file) in state.routes.read().expect("routes lock").iter() {
+        routes.insert(path.clone(), Value::String(file.clone()));
+    }
+    let mut available_pages = Vec::new();
+    if let Some(project_dir) = state.project_dir.as_ref() {
+        list_nova_files(project_dir, project_dir, &mut available_pages);
+    }
+    available_pages.sort();
+    let payload = serde_json::json!({
+        "success": true,
+        "routes": routes,
+        "availablePages": available_pages,
+    });
+    write_response(
+        socket,
+        "200 OK",
+        &json_headers(),
+        serde_json::to_string(&payload).expect("json").as_bytes(),
+    )
+    .await;
+}
+
+/// `/__nova_api/routes` POST: create the page (boilerplated `.nv` when the
+/// file does not exist yet) and record the route in `nova.project.json`.
+async fn api_routes_post(state: Arc<DevServerState>, socket: &mut TcpStream, body: &[u8]) {
+    let parsed: Value = match serde_json::from_slice(body) {
+        Ok(value) => value,
+        Err(_) => {
+            write_response(
+                socket,
+                "400 Bad Request",
+                &json_headers(),
+                b"{\"success\":false,\"error\":\"Malformed JSON body\"}",
+            )
+            .await;
+            return;
+        }
+    };
+    let route = parsed
+        .get("route")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default();
+    if !route.starts_with('/') {
+        write_response(
+            socket,
+            "400 Bad Request",
+            &json_headers(),
+            b"{\"success\":false,\"error\":\"Route must start with '/'\"}",
+        )
+        .await;
+        return;
+    }
+    let Some(project_dir) = state.project_dir.clone() else {
+        write_response(
+            socket,
+            "400 Bad Request",
+            &json_headers(),
+            b"{\"success\":false,\"error\":\"No project directory loaded.\"}",
+        )
+        .await;
+        return;
+    };
+
+    // The TS naming: strip `/^[^letters]$/` from the route segment, capitalize
+    // (or "New"), then the "Page" suffix.
+    let clean_segment: String = route
+        .chars()
+        .skip(1)
+        .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '\u{0}' })
+        .collect::<String>()
+        .replace('\u{0}', "");
+    let comp_name = parsed
+        .get("componentName")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| {
+            let mut cap = clean_segment.clone();
+            if cap.is_empty() {
+                cap = "New".to_string();
+            } else {
+                let mut chars = cap.chars();
+                if let Some(first) = chars.next() {
+                    cap = first.to_uppercase().to_string() + chars.as_str();
+                }
+            }
+            format!("{}Page", cap)
+        });
+    let file_name = parsed
+        .get("pageFile")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| {
+            if clean_segment.is_empty() {
+                "NewPage.nv".to_string()
+            } else {
+                format!("{}.nv", comp_name)
+            }
+        });
+
+    let full_file_path = project_dir.join(&file_name);
+    if !page_file_inside_project(&project_dir, &full_file_path) {
+        write_response(
+            socket,
+            "400 Bad Request",
+            &json_headers(),
+            b"{\"success\":false,\"error\":\"New page file is outside the project.\"}",
+        )
+        .await;
+        return;
+    }
+
+    if !full_file_path.exists() {
+        let boilerplate = format!(
+            "component {} {{\n  render {{\n    view(padding: 24, background: \"#0f172a\", color: \"#f8fafc\") {{\n      text(content: \"Page: {}\", color: \"#38bdf8\", font-size: 20)\n      text(content: \"Welcome to the {} route.\", color: \"#94a3b8\")\n    }}\n  }}\n}}\n",
+            comp_name, route, comp_name
+        );
+        if std::fs::write(&full_file_path, &boilerplate).is_err() {
+            write_response(
+                socket,
+                "400 Bad Request",
+                &json_headers(),
+                b"{\"success\":false,\"error\":\"The page file could not be written.\"}",
+            )
+            .await;
+            return;
+        }
+    }
+
+    // Record the route in the in-memory table and in nova.project.json.
+    {
+        let mut table = state.routes.write().expect("routes lock");
+        table.retain(|(path, _)| path != &route);
+        table.push((route.clone(), file_name.clone()));
+    }
+
+    let manifest_path = project_dir.join("nova.project.json");
+    let manifest_routes: Value = if manifest_path.exists() {
+        match std::fs::read_to_string(&manifest_path) {
+            Ok(raw) => match serde_json::from_str::<Value>(&raw) {
+                Ok(mut manifest) => {
+                    let routes = manifest
+                        .as_object_mut()
+                        .expect("manifest object")
+                        .entry("routes")
+                        .or_insert_with(|| Value::Object(serde_json::Map::new()));
+                    if let Some(routes_obj) = routes.as_object_mut() {
+                        routes_obj.insert(route.clone(), Value::String(file_name.clone()));
+                    }
+                    let snapshot = manifest
+                        .get("routes")
+                        .cloned()
+                        .unwrap_or_else(|| serde_json::json!({ route.clone(): file_name.clone() }));
+                    if std::fs::write(&manifest_path, serde_json::to_string_pretty(&manifest).expect("json")).is_err() {
+                        write_response(
+                            socket,
+                            "400 Bad Request",
+                            &json_headers(),
+                            b"{\"success\":false,\"error\":\"The manifest could not be written.\"}",
+                        )
+                        .await;
+                        return;
+                    }
+                    snapshot
+                }
+                Err(_) => serde_json::json!({ route.clone(): file_name.clone() }),
+            },
+            Err(_) => serde_json::json!({ route.clone(): file_name.clone() }),
+        }
+    } else {
+        serde_json::json!({ route.clone(): file_name.clone() })
+    };
+
+    let _ = state.reload_tx.send("reload");
+
+    let payload = serde_json::json!({
+        "success": true,
+        "route": route,
+        "pageFile": file_name,
+        "componentName": comp_name,
+        "routes": manifest_routes,
+    });
+    write_response(
+        socket,
+        "200 OK",
+        &json_headers(),
+        serde_json::to_string(&payload).expect("json").as_bytes(),
+    )
+    .await;
+}
+
 /// The entry-file watcher (slice 2, the TS watcher -> `notifyUpdate`): poll
 /// the entry file's (mtime, len) signature; on change re-read the source
 /// into the state, bump the version and broadcast a reload to every SSE
@@ -1135,7 +2022,8 @@ fn file_signature(path: &str) -> Option<(std::time::SystemTime, u64)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     const GOOD: &str = "component App { render { view { heading(level: \"3\", content: \"Hi\") text(content: \"a<b & c\") } } }";
     const GOOD_V2: &str = "component App { render { view { heading(level: \"1\", content: \"V2\") } } }";
@@ -1332,10 +2220,10 @@ mod tests {
         std::fs::write(&about_path, "component About { render { view { heading(level: \"2\", content: \"About page\") } } }")
             .expect("write about");
         let mut config = DevServerState::new(GOOD, "App.nv");
-        config.routes = vec![(
+        config.routes = std::sync::RwLock::new(vec![(
             "/about".to_string(),
             about_path.to_string_lossy().to_string(),
-        )];
+        )]);
         let state = Arc::new(config);
         let port = nova_serve(state, 0).await.expect("bind");
         let (head, body) = get(port, "/about").await;
