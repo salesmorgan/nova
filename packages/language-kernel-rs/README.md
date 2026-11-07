@@ -226,3 +226,25 @@ carry the PREVIEW_CSP (studio CSP without `frame-src`). Serve flags grow
 `--name`, `--state/--contract/--realtime/--loads <file.json>`, and the app name
 resolves through `--name` → manifest `name` → parsed component name → entry
 basename.
+
+**Slice 5d (the document journal) ships the visual-edit engine:** `src/document.rs`
+is the `ProjectDocument` port — the five operations (`set-property`,
+`set-style`, `insert-node`, `remove-node`, `move-node`) applied atomically
+against the kernel's owned `ElementNode` tree with the exact TS error strings,
+an undo/redo journal kept as inverse-capable `DocOp`s (the TS decorated-op
+semantics: validation against the CURRENT document before each pop, remove-node
+undo splices positionally while its redo requires the re-inserted node present,
+a new apply clears the redo stack, and the 50-entry shift limit). Serve grows
+`POST /__nova_api/operation|undo|redo` behind the capability gate: the handlers
+coerce the TS request aliases (`set_attribute`/`set_style`/`insert_child`/
+`remove_child`/`move_node`, `node||child`, `newIndex||index||0`), freshly
+generated node ids (`node-<ts36>-<rand36>`, text children become `text` catalog
+nodes), refuse unknown op types up front (documented divergence: TS's silent
+switch miss), map failed ops to the `NOVA-SYNC-4004` sync diagnostic
+(`diag-sync-...` shape with `origin: nova-source-sync`), and persist the
+canonical `print_nova_component` reprint to the entry file on every successful
+mutation (the TS `persistProjectFile` + `notifyUpdate` flow; undo/redo broadcast
+only when something changed). The gate: `tests/kernel_serve.test.ts` "document
+operations drive the TS undo journal" (5 socket tests: set-property + TS-print
+byte parity, undo/redo cycle with exhausted-stack no-ops, insert/remove chain,
+SYNC-4004 refusal leaving the file untouched, malformed/unknown bodies).

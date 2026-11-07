@@ -635,3 +635,177 @@ describe.skipIf(!kernelReady)("the kernel gate-reads mode (--gate-reads)", () =>
   });
 });
 
+describe.skipIf(!kernelReady)("the kernel document operations drive the TS undo journal", () => {
+  let dir: string;
+  let entryPath: string;
+  let server: KernelServer;
+  const entry = 'component App { render { view { text(content: "Hello") } } }';
+  let textId = "";
+  let rootId = "";
+  /** The canonical print of the untouched fixture (the post-operation file form). */
+  let basePrint = "";
+
+  /** The parsed TS tree of a source string (ids match the kernel parser). */
+  function parseTree(source: string): ElementNode {
+    const parsed = new Parser(new Tokenizer(source).tokenize(), "App.nv").parse();
+    return parsed.root as ElementNode;
+  }
+
+  beforeAll(async () => {
+    dir = studioFixtureDir();
+    entryPath = path.join(dir, "project", "App.nv");
+    server = await startKernelServer(entryPath, ["--project", path.join(dir, "project")]);
+    const tree = parseTree(entry);
+    rootId = tree.id;
+    textId = (tree.children as ElementNode[])[0].id;
+    basePrint = printNovaComponent("App", tree);
+  });
+
+  afterAll(() => {
+    server?.stop();
+  });
+
+  function api(name: string, body?: unknown): Promise<Response> {
+    return fetch(`http://127.0.0.1:${server.port}/__nova_api/${name}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+  }
+
+  it("applies a set-property operation and persists the canonical reprint", async () => {
+    const res = await api("operation", {
+      type: "set-property",
+      targetId: textId,
+      key: "content",
+      value: "Edited",
+    });
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as {
+      success: boolean;
+      document: ElementNode;
+      canUndo: boolean;
+      canRedo: boolean;
+    };
+    expect(body.success).toBe(true);
+    expect(body.canUndo).toBe(true);
+    expect(body.canRedo).toBe(false);
+    expect(body.document.id).toBe(rootId);
+    const child = (body.document.children as ElementNode[])[0];
+    expect(child.id).toBe(textId);
+    expect(child.parentId).toBe(rootId);
+    expect((child.attributes as Record<string, unknown>).content).toBe("Edited");
+
+    // The entry file carries the canonical re-print (byte-parity with TS).
+    const mutated = parseTree(entry);
+    ((mutated.children as ElementNode[])[0].attributes as Record<string, unknown>).content =
+      "Edited";
+    expect(fs.readFileSync(entryPath, "utf-8")).toBe(printNovaComponent("App", mutated));
+  });
+
+  it("undoes and redoes the operation through the journal", async () => {
+    const undo = await api("undo");
+    expect(undo.status).toBe(200);
+    const undoBody = (await undo.json()) as {
+      success: boolean;
+      undone: boolean;
+      canUndo: boolean;
+      canRedo: boolean;
+    };
+    expect(undoBody).toMatchObject({ success: true, undone: true, canUndo: false, canRedo: true });
+    expect(fs.readFileSync(entryPath, "utf-8")).toBe(basePrint);
+
+    const redo = await api("redo");
+    expect(redo.status).toBe(200);
+    const redoBody = (await redo.json()) as {
+      success: boolean;
+      redone: boolean;
+      canUndo: boolean;
+    };
+    expect(redoBody).toMatchObject({ success: true, redone: true, canUndo: true });
+    expect(fs.readFileSync(entryPath, "utf-8")).toContain('content: "Edited"');
+
+    // An exhausted redo stack reports the no-op without failing.
+    const spent = await api("redo");
+    expect(((await spent.json()) as { redone: boolean }).redone).toBe(false);
+
+    // Park the journal back on the base state: the redo leaves the op on the
+    // undo stack, so one more undo restores `Hello` for the next test.
+    const cleanup = await api("undo");
+    expect(((await cleanup.json()) as { undone: boolean }).undone).toBe(true);
+    expect(fs.readFileSync(entryPath, "utf-8")).toBe(basePrint);
+  });
+
+  it("inserts and removes nodes through the same journal", async () => {
+    const insert = await api("operation", {
+      type: "insert-node",
+      parentId: rootId,
+      node: {
+        tag: "text",
+        id: "text-inserted",
+        attributes: { content: "Inserted" },
+        styles: {},
+        children: [],
+      },
+    });
+    expect(insert.status).toBe(200);
+    expect(fs.readFileSync(entryPath, "utf-8")).toContain('content: "Inserted"');
+
+    const remove = await api("operation", { type: "remove-node", targetId: "text-inserted" });
+    expect(remove.status).toBe(200);
+    expect(fs.readFileSync(entryPath, "utf-8")).toBe(basePrint);
+
+    // Undo lands back on the inserted state, then the second undo on the base.
+    await api("undo");
+    expect(fs.readFileSync(entryPath, "utf-8")).toContain('content: "Inserted"');
+    await api("undo");
+    expect(fs.readFileSync(entryPath, "utf-8")).toBe(basePrint);
+
+    // Redo replays both.
+    await api("redo");
+    expect(fs.readFileSync(entryPath, "utf-8")).toContain('content: "Inserted"');
+    const second = await api("redo");
+    expect(fs.readFileSync(entryPath, "utf-8")).toBe(basePrint);
+    expect(((await second.json()) as { canUndo: boolean }).canUndo).toBe(true);
+  });
+
+  it("refuses missing targets with the SYNC-4004 diagnostic", async () => {
+    const res = await api("operation", {
+      type: "set-property",
+      targetId: "nope-0",
+      key: "content",
+      value: "x",
+    });
+    expect(res.status).toBe(400);
+    const body = (await res.json()) as {
+      success: boolean;
+      error: string;
+      diagnostics: { code: string; severity: string; primary: { uri: string } }[];
+    };
+    expect(body.success).toBe(false);
+    expect(body.error).toBe("Target node with ID 'nope-0' not found.");
+    expect(body.diagnostics).toHaveLength(1);
+    expect(body.diagnostics[0].code).toBe("NOVA-SYNC-4004");
+    expect(body.diagnostics[0].severity).toBe("warning");
+    expect(body.diagnostics[0].primary.uri).toBe("nope-0");
+    // The failed write-back leaves the entry untouched.
+    expect(fs.readFileSync(entryPath, "utf-8")).toBe(basePrint);
+  });
+
+  it("refuses malformed and unknown operation bodies", async () => {
+    const malformed = await fetch(`http://127.0.0.1:${server.port}/__nova_api/operation`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: "{not json",
+    });
+    expect(malformed.status).toBe(400);
+    expect(((await malformed.json()) as { error: string }).error).toBe("Malformed JSON body");
+
+    const unknown = await api("operation", { type: "teleport", targetId: textId });
+    expect(unknown.status).toBe(400);
+    const body = (await unknown.json()) as { success: boolean; error: string };
+    expect(body.success).toBe(false);
+    expect(body.error).toContain("Unknown operation type 'teleport'");
+  });
+});
+

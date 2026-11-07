@@ -1,4 +1,4 @@
-﻿//! The native dev server (the break-away, step 3, slice 1): a tokio HTTP
+//! The native dev server (the break-away, step 3, slice 1): a tokio HTTP
 //! server that mirrors the preview path of the TypeScript `DevServer` for the
 //! standalone entry file (`@nova/web-engine` `DevServer.start`): every GET
 //! route renders the entry `.nv` fresh (parse + `render_node`, the kernel's
@@ -22,6 +22,9 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::broadcast;
 
+use crate::document::{OpRequest, ProjectDocument};
+use crate::parser::{AttrValue, ComponentProp, ComponentState, ElementNode};
+use crate::print::print_nova_component;
 use crate::render::{html_body_for_document, ResponsiveRegistry};
 use crate::generated_runtime::{
     ACTION_DISPATCHER_SCRIPT, ANALYTICS_RUNTIME_SCRIPT, AUTH_RUNTIME_SCRIPT, DIALOG_RUNTIME_SCRIPT,
@@ -90,6 +93,18 @@ pub struct DevServerState {
     /// The splitmix64 state feeding the capability token bytes (std-only;
     /// tokens must differ per boot, not match a CSPRNG).
     pub rng_state: AtomicU64,
+    /// The editable document model loaded on demand (the TS `currentDocument`
+    /// plus the parse header: the component name, props and state lists the
+    /// canonical re-print needs after each visual edit).
+    pub document: Mutex<Option<DocumentMemory>>,
+}
+
+/// The in-memory document (the TS `this.currentDocument` bundle).
+pub struct DocumentMemory {
+    pub doc: ProjectDocument,
+    pub component_name: String,
+    pub props: Vec<ComponentProp>,
+    pub state: Vec<ComponentState>,
 }
 
 impl DevServerState {
@@ -122,6 +137,7 @@ impl DevServerState {
             capability_gate_reads: false,
             capability_tokens: std::sync::Mutex::new(HashMap::new()),
             rng_state: AtomicU64::new(seed),
+            document: Mutex::new(None),
         }
     }
 }
@@ -1140,6 +1156,29 @@ async fn handle_request(state: Arc<DevServerState>, socket: &mut TcpStream) {
         return;
     }
 
+    // Studio API: document operations (the visual edits, undo and redo).
+    if req.method == "POST" && decoded_path == "/__nova_api/operation" {
+        if maybe_respond_capability(&state, socket, &req).await {
+            return;
+        }
+        api_operation_post(state.clone(), socket, &req.body).await;
+        return;
+    }
+    if req.method == "POST" && decoded_path == "/__nova_api/undo" {
+        if maybe_respond_capability(&state, socket, &req).await {
+            return;
+        }
+        api_undo_post(state.clone(), socket).await;
+        return;
+    }
+    if req.method == "POST" && decoded_path == "/__nova_api/redo" {
+        if maybe_respond_capability(&state, socket, &req).await {
+            return;
+        }
+        api_redo_post(state.clone(), socket).await;
+        return;
+    }
+
     if req.method == "POST" && decoded_path == "/__nova_api/reload" {
         if maybe_respond_capability(&state, socket, &req).await {
             return;
@@ -2146,6 +2185,574 @@ async fn api_theme_post(state: Arc<DevServerState>, socket: &mut TcpStream, body
         "200 OK",
         &json_headers(),
         serde_json::to_string(&Value::Object(payload)).expect("json").as_bytes(),
+    )
+    .await;
+}
+
+/// The splitmix64 u64 behind the page-generated node identifiers (the TS
+/// `Math.random()` salt of `node-<ts>-<rand>`); deterministic mix over a
+/// boot-time seed, no thread-shared generator handle needed.
+static NODE_RNG: AtomicU64 = AtomicU64::new(0);
+
+fn node_random() -> u64 {
+    let seed_source = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0x5eed)
+        ^ (std::process::id() as u64).wrapping_mul(0x9E3779B97F4A7C15);
+    let s = match NODE_RNG.compare_exchange(0, seed_source, Ordering::SeqCst, Ordering::Relaxed) {
+        Ok(_) => seed_source,
+        Err(prev) => prev,
+    };
+    NODE_RNG.fetch_add(1, Ordering::Relaxed);
+    let mut z = s.wrapping_add(0x9E3779B97F4A7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58476D1CE4E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D049BB133111EB);
+    z ^ (z >> 31)
+}
+
+/// JS `Number.toString(36)` (the TS `Math.random().toString(36)` salt digits).
+fn base36(mut value: u64) -> String {
+    const DIGITS: &[u8; 36] = b"0123456789abcdefghijklmnopqrstuvwxyz";
+    let mut out = String::new();
+    while value > 0 {
+        out.push(DIGITS[(value % 36) as usize] as char);
+        value /= 36;
+    }
+    if out.is_empty() {
+        out.push('0');
+    }
+    out.chars().rev().collect()
+}
+
+/// The TS `Date.now().toString(36)` salt for the fresh node ids.
+fn now_base36() -> String {
+    base36(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0),
+    )
+}
+
+/// TS: `node-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`.
+fn generated_node_id() -> String {
+    let salt: String = base36(node_random()).chars().take(5).collect();
+    format!("node-{}-{}", now_base36(), salt)
+}
+
+/// TS: `text-...` for string children (the kernel tree stores them as text
+/// nodes; fresh ids keep the duplicate-id discipline).
+fn generated_text_id() -> String {
+    let salt: String = base36(node_random()).chars().take(5).collect();
+    format!("text-{}-{}", now_base36(), salt)
+}
+
+/// TS `Operation`-shaped JSON -> kernel `ElementNode` (kernel defaults cover
+/// the TS "if missing -> {}" coercions; string children become text nodes).
+fn json_to_node(value: &Value, depth: usize) -> ElementNode {
+    let mut node = ElementNode::default();
+    if depth > crate::print::MAX_SERIALIZE_DEPTH {
+        return node;
+    }
+    if let Some(tag) = value.get("tag").and_then(|v| v.as_str()) {
+        node.tag = tag.to_string();
+    }
+    if node.tag.is_empty() {
+        if let Some(ty) = value.get("type").and_then(|v| v.as_str()) {
+            node.tag = ty.to_string();
+        }
+    }
+    if let Some(id) = value.get("id").and_then(|v| v.as_str()) {
+        if !id.trim().is_empty() {
+            node.id = id.to_string();
+        }
+    }
+    if node.id.is_empty() {
+        node.id = generated_node_id();
+    }
+    if let Some(attrs) = value.get("attributes").and_then(|v| v.as_object()) {
+        for (key, attr) in attrs {
+            if let Some(av) = attr_from_json(Some(attr)) {
+                node.attributes.set(key.clone(), av);
+            }
+        }
+    }
+    if let Some(styles) = value.get("styles").and_then(|v| v.as_object()) {
+        for (key, style) in styles {
+            if let Some(sv) = attr_from_json(Some(style)) {
+                node.styles.set(key.clone(), sv);
+            }
+        }
+    }
+    if let Some(children) = value.get("children").and_then(|v| v.as_array()) {
+        for child in children {
+            match child {
+                Value::String(text) => {
+                    let mut text_node = ElementNode {
+                        tag: "text".to_string(),
+                        id: generated_text_id(),
+                        ..ElementNode::default()
+                    };
+                    text_node.attributes.set(
+                        "content".to_string(),
+                        AttrValue::Str(text.clone()),
+                    );
+                    node.children.push(text_node);
+                }
+                child_json if child_json.is_object() => {
+                    node.children.push(json_to_node(child_json, depth + 1));
+                }
+                _ => {}
+            }
+        }
+    }
+    node
+}
+
+/// The attribute value from its JSON spelling (`string | number | boolean`,
+/// everything else rejected like the TS `op.value` semantics).
+fn attr_from_json(value: Option<&Value>) -> Option<AttrValue> {
+    match value? {
+        Value::String(text) => Some(AttrValue::Str(text.clone())),
+        Value::Bool(b) => Some(AttrValue::Bool(*b)),
+        n @ Value::Number(_) => n.as_f64().map(AttrValue::Num),
+        _ => None,
+    }
+}
+
+/// TS rawOp -> kernel `OpRequest` (the handler coercion with the alias types).
+/// A leave documented in server-slice notes: TS passes unknown types through
+/// as raw ops that fall out of the `applyOperation` switch untouched (and bump
+/// the undo stack); the kernel refuses them up front.
+fn coerce_operation(body: &Value) -> Result<OpRequest, String> {
+    let kind = body.get("type").and_then(|v| v.as_str()).unwrap_or("");
+    match kind {
+        "set-property" | "set_attribute" => {
+            let value = attr_from_json(body.get("value"))
+                .ok_or_else(|| "The operation requires a 'value'.".to_string())?;
+            Ok(OpRequest::SetProperty {
+                target_id: body.get("targetId").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                key: body.get("key").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                value,
+            })
+        }
+        "set-style" | "set_style" => {
+            let value = attr_from_json(body.get("value"))
+                .ok_or_else(|| "The operation requires a 'value'.".to_string())?;
+            Ok(OpRequest::SetStyle {
+                target_id: body.get("targetId").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                property: body
+                    .get("property")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+                value,
+            })
+        }
+        "insert-node" | "insert_child" => {
+            let empty = serde_json::json!({});
+            let incoming = body
+                .get("node")
+                .filter(|v| v.is_object())
+                .or_else(|| body.get("child").filter(|v| v.is_object()))
+                .unwrap_or(&empty);
+            let parent_id = body
+                .get("parentId")
+                .and_then(|v| v.as_str())
+                .or_else(|| body.get("targetId").and_then(|v| v.as_str()))
+                .unwrap_or("")
+                .to_string();
+            let index = body
+                .get("index")
+                .and_then(|v| v.as_f64())
+                .filter(|f| *f >= 0.0)
+                .map(|f| f as usize);
+            let node = json_to_node(incoming, 0);
+            Ok(OpRequest::InsertNode {
+                parent_id,
+                node,
+                index,
+            })
+        }
+        "remove-node" | "remove_child" => Ok(OpRequest::RemoveNode {
+            target_id: body.get("targetId").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+        }),
+        "move-node" | "move_node" => {
+            let new_index = body
+                .get("newIndex")
+                .and_then(|v| v.as_f64())
+                .or_else(|| body.get("index").and_then(|v| v.as_f64()))
+                .unwrap_or(0.0);
+            Ok(OpRequest::MoveNode {
+                target_id: body
+                    .get("targetId")
+                    .and_then(|v| v.as_str())
+                    .or_else(|| body.get("id").and_then(|v| v.as_str()))
+                    .or_else(|| body.get("nodeId").and_then(|v| v.as_str()))
+                    .unwrap_or("")
+                    .to_string(),
+                new_parent_id: body
+                    .get("newParentId")
+                    .and_then(|v| v.as_str())
+                    .or_else(|| body.get("parentId").and_then(|v| v.as_str()))
+                    .unwrap_or("")
+                    .to_string(),
+                new_index: new_index.max(0.0) as usize,
+            })
+        }
+        other => Err(format!(
+            "Unknown operation type '{}'. Expected 'set-property', 'set-style', 'insert-node', 'remove-node' or 'move-node'.",
+            other
+        )),
+    }
+}
+
+/// The element-tree JSON for the API answer (the TS `document.toJSON()`:
+/// every node with its resolved `parentId`, the key omitted on the root).
+fn document_tree_json(node: &ElementNode, parent: Option<&str>) -> Value {
+    let mut map = serde_json::Map::new();
+    map.insert("id".to_string(), Value::String(node.id.clone()));
+    map.insert("tag".to_string(), Value::String(node.tag.clone()));
+    map.insert("attributes".to_string(), node.attributes.to_json());
+    map.insert("styles".to_string(), node.styles.to_json());
+    map.insert(
+        "children".to_string(),
+        Value::Array(
+            node.children
+                .iter()
+                .map(|c| document_tree_json(c, Some(&node.id)))
+                .collect::<Vec<Value>>(),
+        ),
+    );
+    if let Some(parent_id) = parent {
+        map.insert(
+            "parentId".to_string(),
+            Value::String(parent_id.to_string()),
+        );
+    }
+    Value::Object(map)
+}
+
+/// TS `fileNameOfOperation` (the sync-diagnostic uri).
+fn file_name_of_operation(target_id: &str) -> &str {
+    if target_id.is_empty() {
+        "source"
+    } else {
+        target_id
+    }
+}
+
+/// The sync-diagnostic a failed write-back carries (TS `makeSyncDiagnostic`
+/// with `DiagnosticCodes.SYNC_MISSING_MAP`, `NOVA-SYNC-4004`).
+fn sync_missing_map_diag(file_name: &str, message: &str, revision: u64) -> Value {
+    serde_json::json!({
+        "id": format!("diag-sync-NOVA-SYNC-4004-{}", file_name),
+        "code": "NOVA-SYNC-4004",
+        "severity": "warning",
+        "impact": "degraded",
+        "recovery": "needs-user-action",
+        "origin": "nova-source-sync",
+        "title": "Source changed externally",
+        "message": message,
+        "fingerprint": format!("fp:NOVA-SYNC-4004:{}", file_name),
+        "projectRevision": revision,
+        "primary": { "uri": file_name, "start": 0, "end": 0 },
+    })
+}
+
+/// Load the document bundle from the live source (TS `loadActiveDocument`).
+fn load_document(state: &DevServerState) -> Result<DocumentMemory, String> {
+    let source = state.source.read().expect("source lock").clone();
+    let parsed = crate::parse_source(&source);
+    let root = parsed
+        .root
+        .ok_or_else(|| "No active document loaded".to_string())?;
+    let doc = ProjectDocument::new(root)?;
+    Ok(DocumentMemory {
+        doc,
+        component_name: parsed.component_name.unwrap_or_else(|| "App".to_string()),
+        props: parsed.props,
+        state: parsed.state,
+    })
+}
+
+/// The `std::Mutex` guard must not cross an await, so every handler runs the
+/// mutation inside a sync phase first.
+fn ensure_document(
+    state: &DevServerState,
+    guard: &mut std::sync::MutexGuard<'_, Option<DocumentMemory>>,
+) -> Result<(), ()> {
+    if guard.is_none() {
+        let memory = load_document(state).map_err(|_| ())?;
+        **guard = Some(memory);
+    }
+    Ok(())
+}
+
+enum DocOutcome {
+    NoDoc,
+    UnknownOp(String),
+    /// success=false with the SYNC-4004 diagnostics payload.
+    Refused {
+        error: String,
+        target: String,
+        revision: u64,
+    },
+    Applied {
+        document: Value,
+        can_undo: bool,
+        can_redo: bool,
+        printed: String,
+    },
+}
+
+/// The synchronous mutation phase of the operation POST.
+fn run_operation(state: &DevServerState, body: &Value) -> DocOutcome {
+    let op = match coerce_operation(body) {
+        Ok(op) => op,
+        Err(message) => return DocOutcome::UnknownOp(message),
+    };
+    let mut guard = state.document.lock().expect("document lock");
+    if ensure_document(state, &mut guard).is_err() {
+        return DocOutcome::NoDoc;
+    }
+    let memory = guard.as_mut().expect("loaded above");
+    let target = file_name_of_operation(
+        body.get("targetId")
+            .and_then(|v| v.as_str())
+            .or_else(|| body.get("id").and_then(|v| v.as_str()))
+            .or_else(|| body.get("nodeId").and_then(|v| v.as_str()))
+            .unwrap_or(""),
+    );
+    let revision = state.version.load(Ordering::Relaxed);
+    let result = memory.doc.apply(op);
+    if !result.success {
+        return DocOutcome::Refused {
+            error: result.error.clone().unwrap_or_default(),
+            target: target.to_string(),
+            revision,
+        };
+    }
+    let printed = print_nova_component(
+        &memory.component_name,
+        &memory.doc.root_clone(),
+        Some(&memory.props),
+        Some(&memory.state),
+    );
+    DocOutcome::Applied {
+        document: document_tree_json(&memory.doc.root_clone(), None),
+        can_undo: memory.doc.can_undo(),
+        can_redo: memory.doc.can_redo(),
+        printed,
+    }
+}
+
+async fn api_operation_post(state: Arc<DevServerState>, socket: &mut TcpStream, body: &[u8]) {
+    let parsed: Value = match serde_json::from_slice(body) {
+        Ok(value) => value,
+        Err(_) => {
+            write_response(
+                socket,
+                "400 Bad Request",
+                &json_headers(),
+                b"{\"success\":false,\"error\":\"Malformed JSON body\"}",
+            )
+            .await;
+            return;
+        }
+    };
+    match run_operation(&state, &parsed) {
+        DocOutcome::NoDoc => {
+            write_response(
+                socket,
+                "400 Bad Request",
+                &json_headers(),
+                b"{\"success\":false,\"error\":\"No active document loaded\"}",
+            )
+            .await;
+        }
+        DocOutcome::UnknownOp(message) => {
+            write_response(
+                socket,
+                "400 Bad Request",
+                &json_headers(),
+                format!(
+                    "{{\"success\":false,\"error\":{}}}",
+                    serde_json::to_string(&message).expect("error json")
+                )
+                .as_bytes(),
+            )
+            .await;
+        }
+        DocOutcome::Refused {
+            error,
+            target,
+            revision,
+        } => {
+            let payload = serde_json::json!({
+                "success": false,
+                "error": error,
+                "diagnostics": [sync_missing_map_diag(
+                    &target,
+                    &format!(
+                        "The visual edit could not be mapped onto the current source: {}",
+                        error
+                    ),
+                    revision,
+                )],
+            });
+            write_response(
+                socket,
+                "400 Bad Request",
+                &json_headers(),
+                serde_json::to_string(&payload).expect("json").as_bytes(),
+            )
+            .await;
+        }
+        DocOutcome::Applied {
+            document,
+            can_undo,
+            can_redo,
+            printed,
+        } => {
+            if let Some(entry_path) = state.entry_path.clone() {
+                let _ = std::fs::write(&entry_path, &printed);
+                *state.source.write().expect("source lock") = printed;
+            }
+            let _ = state.reload_tx.send("reload");
+            let payload = serde_json::json!({
+                "success": true,
+                "document": document,
+                "canUndo": can_undo,
+                "canRedo": can_redo,
+            });
+            write_response(
+                socket,
+                "200 OK",
+                &json_headers(),
+                serde_json::to_string(&payload).expect("json").as_bytes(),
+            )
+            .await;
+        }
+    }
+}
+
+/// The undo/redo response pieces after the synchronous phase.
+struct ReversalOutcome {
+    no_doc: bool,
+    changed: bool,
+    document: Value,
+    can_undo: bool,
+    can_redo: bool,
+    printed: Option<String>,
+}
+
+/// The synchronous undo/redo phase (drives `ProjectDocument::undo`/`redo`
+/// through `ensure_document` first).
+fn run_reversal<F>(state: &DevServerState, step: F) -> ReversalOutcome
+where
+    F: FnOnce(&mut DocumentMemory) -> bool,
+{
+    let mut guard = state.document.lock().expect("document lock");
+    if ensure_document(state, &mut guard).is_err() {
+        return ReversalOutcome {
+            no_doc: true,
+            changed: false,
+            document: Value::Null,
+            can_undo: false,
+            can_redo: false,
+            printed: None,
+        };
+    }
+    let memory = guard.as_mut().expect("loaded above");
+    let changed = step(memory);
+    let printed = if changed {
+        Some(print_nova_component(
+            &memory.component_name,
+            &memory.doc.root_clone(),
+            Some(&memory.props),
+            Some(&memory.state),
+        ))
+    } else {
+        None
+    };
+    ReversalOutcome {
+        no_doc: false,
+        changed,
+        document: document_tree_json(&memory.doc.root_clone(), None),
+        can_undo: memory.doc.can_undo(),
+        can_redo: memory.doc.can_redo(),
+        printed,
+    }
+}
+
+async fn api_undo_post(state: Arc<DevServerState>, socket: &mut TcpStream) {
+    let outcome = run_reversal(&state, |memory| memory.doc.undo());
+    if outcome.no_doc {
+        write_response(
+            socket,
+            "400 Bad Request",
+            &json_headers(),
+            b"{\"success\":false,\"error\":\"No active document\"}",
+        )
+        .await;
+        return;
+    }
+    if let Some(printed) = &outcome.printed {
+        if let Some(entry_path) = state.entry_path.clone() {
+            let _ = std::fs::write(&entry_path, printed);
+            *state.source.write().expect("source lock") = printed.clone();
+        }
+        let _ = state.reload_tx.send("reload");
+    }
+    let payload = serde_json::json!({
+        "success": true,
+        "undone": outcome.changed,
+        "document": outcome.document,
+        "canUndo": outcome.can_undo,
+        "canRedo": outcome.can_redo,
+    });
+    write_response(
+        socket,
+        "200 OK",
+        &json_headers(),
+        serde_json::to_string(&payload).expect("json").as_bytes(),
+    )
+    .await;
+}
+
+async fn api_redo_post(state: Arc<DevServerState>, socket: &mut TcpStream) {
+    let outcome = run_reversal(&state, |memory| memory.doc.redo());
+    if outcome.no_doc {
+        write_response(
+            socket,
+            "400 Bad Request",
+            &json_headers(),
+            b"{\"success\":false,\"error\":\"No active document\"}",
+        )
+        .await;
+        return;
+    }
+    if let Some(printed) = &outcome.printed {
+        if let Some(entry_path) = state.entry_path.clone() {
+            let _ = std::fs::write(&entry_path, printed);
+            *state.source.write().expect("source lock") = printed.clone();
+        }
+        let _ = state.reload_tx.send("reload");
+    }
+    let payload = serde_json::json!({
+        "success": true,
+        "redone": outcome.changed,
+        "document": outcome.document,
+        "canUndo": outcome.can_undo,
+        "canRedo": outcome.can_redo,
+    });
+    write_response(
+        socket,
+        "200 OK",
+        &json_headers(),
+        serde_json::to_string(&payload).expect("json").as_bytes(),
     )
     .await;
 }

@@ -739,6 +739,12 @@ pub use render::{
 pub mod print;
 pub use print::{print_nova_component, print_nova_element, MAX_SERIALIZE_DEPTH};
 
+/// The editable document model (`ProjectDocument` from `@nova/project-model`):
+/// the five visual-edit operations with the inverse-recorded undo/redo
+/// history, feeding the `/__nova_api/operation|undo|redo` endpoints.
+pub mod document;
+pub use document::{OpRequest, ProjectDocument, TransactionResult};
+
 /// The native dev server (tokio): the standalone-entry preview slice of the
 /// TS `DevServer` plus the full `compileToHtml` document shell (see serve.rs).
 pub mod serve;
