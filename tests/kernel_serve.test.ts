@@ -3,7 +3,7 @@ import { execFileSync, spawn } from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import * as net from "node:net";
-import { Parser, Tokenizer } from "@nova/language";
+import { Parser, Tokenizer, printNovaComponent } from "@nova/language";
 import { WebCompiler, renderStudioHtml } from "@nova/web-engine";
 import { computeTextHash } from "@nova/diagnostics";
 import type { ElementNode } from "@nova/project-model";
@@ -445,6 +445,95 @@ describe.skipIf(!kernelReady)("the kernel Studio core serves the TS surfaces", (
       other.stop();
     }
   });
+});
+
+describe.skipIf(!kernelReady)("the kernel .nv serializer matches printNovaComponent", () => {
+  const corpus: { name: string; source: string; componentName?: string }[] = [
+    { name: "minimal", source: 'component App { render { view { text(content: "Hello") } } }' },
+    {
+      name: "props + state",
+      source:
+        'component Counter(count: 0, label: "Click \\"me\\" and\\nstuff") {\n  state ten = 10\n  state title = "Hi"\n  render { view { text(content: "{label} {count} {ten}") } }\n}',
+    },
+    {
+      name: "style + attributes",
+      source:
+        'component App { render { view(style_color: "red", padding: 24) { text(content: "x", color: "#111") } } }',
+    },
+    {
+      name: "if/else",
+      source:
+        'component App { render { view { if (count > 0) { text(content: "pos") } else { text(content: "neg") } } } }',
+    },
+    {
+      name: "if without else",
+      source: 'component App { render { if (ready) { text(content: "go") } } }',
+    },
+    {
+      name: "for with loop options",
+      source:
+        'component App { render { for (item in rows, virtual: "40", overscan: "5") { text(content: "{item}") } } }',
+    },
+    {
+      name: "empty container braces",
+      source: 'component App { render { view(padding: 1) {} } }',
+    },
+    {
+      name: "leaf void element",
+      source: 'component App { render { image(src: "/a.png", alt: "A") } }',
+    },
+    {
+      name: "custom component tag",
+      source: 'component App { render { view { FancyCard(title: "T") {} } } }',
+    },
+    {
+      name: "escape round-trip",
+      source:
+        'component App { render { text(content: "a\\\\b\\"c\\nd\\te\\rf\\bg\\vh\\0i") } }',
+    },
+    {
+      name: "componentName override",
+      source: 'component App { render { view { text(content: "{name}") } } }',
+      componentName: "RenamedPage",
+    },
+  ];
+
+  it.each(corpus.map((c) => [c.name, c.source, c.componentName] as const))(
+    "reprints %s byte-identically",
+    (name, source, componentNameOverride) => {
+      const tokens = new Tokenizer(source).tokenize();
+      const parsed = new Parser(tokens as never).parse() as unknown as {
+        root: ElementNode;
+        componentName: string;
+        props: { name: string; defaultValue?: unknown }[];
+        state: { name: string; initialValue: unknown }[];
+      };
+      expect(parsed.root, `${name}: the TS parser must produce a root`).toBeTruthy();
+      const ts = printNovaComponent(
+        componentNameOverride ?? parsed.componentName,
+        parsed.root,
+        parsed.props as never,
+        parsed.state as never
+      );
+      const stdin = `${source}\n\n\n${JSON.stringify(componentNameOverride ? { componentName: componentNameOverride } : {})}`;
+      const out = JSON.parse(execFileSync(EXE, ["print"], { input: stdin, encoding: "utf-8" })) as {
+        ok: boolean;
+        printed?: string;
+      };
+      expect(out.ok, name).toBe(true);
+      expect(out.printed, name).toBe(ts);
+
+      // And the canonical print re-parses identically (round-trip stability).
+      const reparsed = new Parser(new Tokenizer(out.printed!).tokenize() as never).parse() as unknown as {
+        root: ElementNode | null;
+      };
+      expect(reparsed.root, `${name}: the reprinted source must parse`).toBeTruthy();
+      const rerun = JSON.parse(
+        execFileSync(EXE, ["print"], { input: `${out.printed}\n\n\n{}`, encoding: "utf-8" })
+      ) as { printed: string };
+      expect(rerun.printed, `${name}: the print must be canonical (idempotent)`).toBe(out.printed);
+    }
+  );
 });
 
 describe.skipIf(!kernelReady)("the kernel capability gate (F-31)", () => {

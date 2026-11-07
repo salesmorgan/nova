@@ -733,6 +733,12 @@ pub use render::{
     split_responsive_style_key, safe_responsive_selector, ResponsiveRegistry, RESPONSIVE_MEDIA,
 };
 
+/// The .nv serializer: the canonical re-print of the tree (`printNovaComponent`
+/// / `printNovaElement` from `@nova/language`) behind the document-model write
+/// back (the operation/undo/redo slice).
+pub mod print;
+pub use print::{print_nova_component, print_nova_element, MAX_SERIALIZE_DEPTH};
+
 /// The native dev server (tokio): the standalone-entry preview slice of the
 /// TS `DevServer` plus the full `compileToHtml` document shell (see serve.rs).
 pub mod serve;

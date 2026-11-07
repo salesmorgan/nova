@@ -35,6 +35,41 @@ fn cli_mode(mode: &str, _rest: &[String]) {
             let result = parse_source(&source);
             println!("{}", serde_json::to_string(&result.to_json()).expect("serialize"));
         }
+        "print" => {
+            // The serializer differential wire: the `.nv` source, a `\n\n\n`
+            // marker, then optional JSON override {componentName}. The
+            // component name/props/state come from the parsed header.
+            let (nv, options_raw) = match source.split_once("\n\n\n") {
+                Some((a, b)) => (a.to_string(), b.to_string()),
+                None => (source.clone(), "{}".to_string()),
+            };
+            let options: Value =
+                serde_json::from_str(options_raw.trim()).unwrap_or(serde_json::json!({}));
+            let result = parse_source(&nv);
+            match result.root {
+                Some(root) => {
+                    let component_name = options
+                        .get("componentName")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string())
+                        .or(result.component_name)
+                        .unwrap_or_else(|| "App".to_string());
+                    let printed = nova_language_kernel::print_nova_component(
+                        &component_name,
+                        &root,
+                        Some(&result.props),
+                        Some(&result.state),
+                    );
+                    println!(
+                        "{{\"ok\":true,\"printed\":{}}}",
+                        serde_json::to_string(&printed).expect("serialize")
+                    );
+                }
+                None => {
+                    println!("{{\"ok\":false,\"kind\":\"no-root\"}}");
+                }
+            }
+        }
         "render" => {
             // Wire: the `.nv` source, then a `\n\n\n` marker, then an optional
             // document. A plain JSON object is the scope (insertion-ordered);
@@ -133,6 +168,7 @@ fn serve_mode(rest: &[String]) {
             std::process::exit(1);
         }
     };
+
     let title = std::path::Path::new(&entry)
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
