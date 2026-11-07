@@ -1131,6 +1131,15 @@ async fn handle_request(state: Arc<DevServerState>, socket: &mut TcpStream) {
         return;
     }
 
+    // Studio API: the manifest settings theme write (theme/preset/tokens/fonts).
+    if req.method == "POST" && decoded_path == "/__nova_api/theme" {
+        if maybe_respond_capability(&state, socket, &req).await {
+            return;
+        }
+        api_theme_post(state.clone(), socket, &req.body).await;
+        return;
+    }
+
     if req.method == "POST" && decoded_path == "/__nova_api/reload" {
         if maybe_respond_capability(&state, socket, &req).await {
             return;
@@ -2012,6 +2021,131 @@ async fn api_routes_post(state: Arc<DevServerState>, socket: &mut TcpStream, bod
         "200 OK",
         &json_headers(),
         serde_json::to_string(&payload).expect("json").as_bytes(),
+    )
+    .await;
+}
+
+/// Studio API: the manifest settings theme write (TS 19250). Updates
+/// `settings.theme`, `settings.themePreset` (a null or empty string deletes),
+/// `settings.themeTokens` and `settings.fonts` in `nova.project.json` and
+/// answers with the effective settings. The `memory` block of the TS answer
+/// (a `process.memoryUsage` probe) is a documented divergence; the kernel has
+/// no Node RSS to report.
+async fn api_theme_post(state: Arc<DevServerState>, socket: &mut TcpStream, body: &[u8]) {
+    let parsed: Value = match serde_json::from_slice(body) {
+        Ok(value) => value,
+        Err(_) => {
+            write_response(
+                socket,
+                "400 Bad Request",
+                &json_headers(),
+                b"{\"success\":false,\"error\":\"Malformed JSON body\"}",
+            )
+            .await;
+            return;
+        }
+    };
+
+    if let Some(project_dir) = &state.project_dir {
+        let manifest_path = project_dir.join("nova.project.json");
+        if manifest_path.exists() {
+            let Ok(raw) = std::fs::read_to_string(&manifest_path) else {
+                write_response(
+                    socket,
+                    "400 Bad Request",
+                    &json_headers(),
+                    b"{\"success\":false,\"error\":\"The manifest could not be read.\"}",
+                )
+                .await;
+                return;
+            };
+            let mut manifest: Value = match serde_json::from_str(&raw) {
+                Ok(manifest) => manifest,
+                Err(_) => serde_json::Value::Object(serde_json::Map::new()),
+            };
+            {
+                let settings = manifest
+                    .as_object_mut()
+                    .expect("manifest object")
+                    .entry("settings")
+                    .or_insert_with(|| Value::Object(serde_json::Map::new()));
+                let obj = settings.as_object_mut().expect("settings object");
+                if let Some(theme) = parsed.get("theme") {
+                    obj.insert("theme".to_string(), theme.clone());
+                }
+                if let Some(preset) = parsed.get("themePreset") {
+                    if preset.is_null() || preset.as_str() == Some("") {
+                        obj.remove("themePreset");
+                    } else {
+                        obj.insert("themePreset".to_string(), preset.clone());
+                    }
+                }
+                if let Some(tokens) = parsed.get("themeTokens") {
+                    obj.insert("themeTokens".to_string(), tokens.clone());
+                }
+                if let Some(fonts) = parsed.get("fonts") {
+                    obj.insert("fonts".to_string(), fonts.clone());
+                }
+            }
+            if std::fs::write(&manifest_path, serde_json::to_string_pretty(&manifest).expect("json")).is_err() {
+                write_response(
+                    socket,
+                    "400 Bad Request",
+                    &json_headers(),
+                    b"{\"success\":false,\"error\":\"The manifest could not be written.\"}",
+                )
+                .await;
+                return;
+            }
+            let _ = state.reload_tx.send("reload");
+        }
+    }
+
+    // The effective settings re-read from the (possibly updated) manifest.
+    let settings = state
+        .project_dir
+        .as_ref()
+        .map(|dir| dir.join("nova.project.json"))
+        .filter(|path| path.exists())
+        .and_then(|path| std::fs::read_to_string(path).ok())
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .map(|manifest| manifest.get("settings").cloned().unwrap_or_default())
+        .unwrap_or_default();
+    let mut payload = serde_json::Map::new();
+    payload.insert("success".to_string(), Value::Bool(true));
+    payload.insert(
+        "theme".to_string(),
+        Value::String(
+            settings
+                .get("theme")
+                .and_then(|v| v.as_str())
+                .filter(|v| !v.is_empty())
+                .unwrap_or("dark")
+                .to_string(),
+        ),
+    );
+    if let Some(preset) = settings.get("themePreset").filter(|v| !v.is_null()) {
+        payload.insert("themePreset".to_string(), preset.clone());
+    }
+    payload.insert(
+        "themeTokens".to_string(),
+        settings
+            .get("themeTokens")
+            .cloned()
+            .unwrap_or_else(|| serde_json::json!({})),
+    );
+    payload.insert(
+        "fonts".to_string(),
+        settings
+            .get("fonts")
+            .cloned()
+            .unwrap_or_else(|| serde_json::json!([])),
+    );
+    write_response(
+        socket,
+        "200 OK",
+        &json_headers(),
+        serde_json::to_string(&Value::Object(payload)).expect("json").as_bytes(),
     )
     .await;
 }

@@ -374,6 +374,77 @@ describe.skipIf(!kernelReady)("the kernel Studio core serves the TS surfaces", (
       "API endpoint '/__nova_api/snippets' not found."
     );
   });
+
+  it("persists the theme settings into the manifest", async () => {
+    const res = await fetch(`http://127.0.0.1:${server.port}/__nova_api/theme`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ theme: "light", themePreset: "ocean", themeTokens: { accentColor: "#ff0000" } }),
+    });
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as {
+      success: boolean;
+      theme: string;
+      themePreset?: string;
+      themeTokens: Record<string, string>;
+      fonts: unknown[];
+    };
+    expect(body.success).toBe(true);
+    expect(body.theme).toBe("light");
+    expect(body.themePreset).toBe("ocean");
+    expect(body.themeTokens).toEqual({ accentColor: "#ff0000" });
+    expect(body.fonts).toEqual([]);
+    const manifest = JSON.parse(
+      fs.readFileSync(path.join(dir, "project", "nova.project.json"), "utf-8")
+    ) as { settings: Record<string, unknown> };
+    expect(manifest.settings.theme).toBe("light");
+    expect(manifest.settings.themePreset).toBe("ocean");
+    expect(manifest.settings.themeTokens).toEqual({ accentColor: "#ff0000" });
+
+    // A null or empty preset clears the key; the response then omits it.
+    const cleared = await fetch(`http://127.0.0.1:${server.port}/__nova_api/theme`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ themePreset: null }),
+    });
+    expect(cleared.status).toBe(200);
+    const clearedBody = (await cleared.json()) as Record<string, unknown>;
+    expect(clearedBody).toEqual({
+      success: true,
+      theme: "light",
+      themeTokens: { accentColor: "#ff0000" },
+      fonts: [],
+    });
+    expect("themePreset" in clearedBody).toBe(false);
+    const after = JSON.parse(
+      fs.readFileSync(path.join(dir, "project", "nova.project.json"), "utf-8")
+    ) as { settings: Record<string, unknown> };
+    expect("themePreset" in after.settings).toBe(false);
+
+    // A fresh manifest without theme keys answers the defaults.
+    const otherDir = fs.mkdtempSync(path.join(process.env.TEMP ?? process.cwd(), "nova-theme-"));
+    const otherProject = path.join(otherDir, "project");
+    fs.mkdirSync(otherProject, { recursive: true });
+    fs.writeFileSync(path.join(otherProject, "App.nv"), entry);
+    fs.writeFileSync(path.join(otherProject, "nova.project.json"), JSON.stringify({ routes: {} }));
+    const other = await startKernelServer(path.join(otherProject, "App.nv"), ["--project", otherProject]);
+    try {
+      const defaults = await fetch(`http://127.0.0.1:${other.port}/__nova_api/theme`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({}),
+      });
+      expect(defaults.status).toBe(200);
+      expect((await defaults.json()) as Record<string, unknown>).toEqual({
+        success: true,
+        theme: "dark",
+        themeTokens: {},
+        fonts: [],
+      });
+    } finally {
+      other.stop();
+    }
+  });
 });
 
 describe.skipIf(!kernelReady)("the kernel capability gate (F-31)", () => {
