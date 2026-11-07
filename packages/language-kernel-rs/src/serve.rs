@@ -238,6 +238,38 @@ fn inject_capability_script(state: &DevServerState, html: &str) -> String {
     }
 }
 
+/// `URL.searchParams.get` semantics for the `?capability=` value: `%XX`
+/// decoded as UTF-8 and `+` as space (what `encodeURIComponent` sends).
+fn percent_decode_query(value: &str) -> String {
+    let bytes = value.as_bytes();
+    let mut decoded: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'%' if i + 2 < bytes.len() => {
+                let hi = (bytes[i + 1] as char).to_digit(16);
+                let lo = (bytes[i + 2] as char).to_digit(16);
+                if let (Some(hi), Some(lo)) = (hi, lo) {
+                    decoded.push(((hi << 4) | lo) as u8);
+                    i += 3;
+                } else {
+                    decoded.push(b'%');
+                    i += 1;
+                }
+            }
+            b'+' => {
+                decoded.push(b' ');
+                i += 1;
+            }
+            b => {
+                decoded.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&decoded).into_owned()
+}
+
 /// `checkStudioCapability`: `None` when the caller may proceed; otherwise the
 /// 401 error text. The header wins, then the `?capability=` query (GET only —
 /// EventSource can't set headers). Valid tokens get a sliding renewal.
@@ -256,7 +288,7 @@ fn check_capability(state: &DevServerState, req: &ParsedRequest) -> Option<&'sta
             .as_deref()
             .and_then(|q| {
                 q.split('&')
-                    .find_map(|pair| pair.split_once('=').filter(|(k, _)| *k == "capability").map(|(_, v)| v.to_string()))
+                    .find_map(|pair| pair.split_once('=').filter(|(k, _)| *k == "capability").map(|(_, v)| percent_decode_query(v)))
             });
     }
     match token {
@@ -1003,7 +1035,9 @@ async fn write_response(socket: &mut TcpStream, status: &str, headers: &[(&str, 
 }
 
 fn json_headers() -> Vec<(&'static str, &'static str)> {
-    vec![("Content-Type", "application/json; charset=utf-8")]
+    let mut headers = vec![("Content-Type", "application/json; charset=utf-8")];
+    headers.extend(api_cors_headers());
+    headers
 }
 
 fn preview_headers(status_label: &'static str) -> Vec<(&'static str, &'static str)> {

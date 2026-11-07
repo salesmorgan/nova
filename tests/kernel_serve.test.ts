@@ -174,8 +174,9 @@ async function startKernelServer(entryPath: string, extraArgs: string[]): Promis
   const deadline = Date.now() + 15_000;
   while (Date.now() < deadline && child.exitCode === null) {
     try {
+      // A 401 counts as up too: in gateReads mode even status is gated.
       const res = await fetch(`http://127.0.0.1:${port}/__nova_api/status`);
-      if (res.ok) {
+      if (res.ok || res.status === 401) {
         return {
           port,
           stop: () => {
@@ -436,6 +437,41 @@ describe.skipIf(!kernelReady)("the kernel capability gate (F-31)", () => {
       `http://127.0.0.1:${server.port}/__nova_api/source?capability=${encodeURIComponent(token)}`
     );
     expect(retry.status).toBe(200);
+  });
+});
+
+describe.skipIf(!kernelReady)("the kernel gate-reads mode (--gate-reads)", () => {
+  let dir: string;
+  let entryPath: string;
+  let server: KernelServer;
+
+  beforeAll(async () => {
+    dir = studioFixtureDir();
+    entryPath = path.join(dir, "project", "App.nv");
+    server = await startKernelServer(entryPath, ["--project", path.join(dir, "project"), "--gate-reads"]);
+  });
+
+  afterAll(() => {
+    server?.stop();
+  });
+
+  it("gates every API read behind the capability too", async () => {
+    const refused = await fetch(`http://127.0.0.1:${server.port}/__nova_api/source`);
+    expect(refused.status).toBe(401);
+    expect(((await refused.json()) as { error: string }).error).toBe("Capability token required");
+
+    // The studio page still serves (only API reads are gated) and carries the
+    // token that unlocks the reads.
+    const studio = await fetch(`http://127.0.0.1:${server.port}/__nova_studio`);
+    expect(studio.status).toBe(200);
+    const html = await studio.text();
+    const match = html.match(/window\.__NOVA_CAPABILITY__=("[^"]+")/);
+    expect(match).toBeTruthy();
+    const token = JSON.parse(match![1]) as string;
+    const allowed = await fetch(
+      `http://127.0.0.1:${server.port}/__nova_api/source?capability=${encodeURIComponent(token)}`
+    );
+    expect(allowed.status).toBe(200);
   });
 });
 
