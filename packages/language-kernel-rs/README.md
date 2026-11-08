@@ -273,3 +273,23 @@ ids, state survey, api_mutation + TS parity print revert, 404/400 refusals,
 default motion doc, valid motion persist/mani-fest round trip, invalid motion
 diagnostics shape, font catalog with installed flags). Next: big Studio
 endpoints (snippets/assets/export), then terminal/assets-SSE/media/plugins.
+Slice 6b (Studio snippets + assets, commit 0e3c039): snippets.rs carries the
+TS `STUDIO_COMPONENT_LIBRARY` byte-copied (eight draggable sections, the
+`libraryCategoryOf` regex buckets) - `GET /__nova_api/snippets` returns the
+index with byte sizes, `POST /__nova_api/snippet` parses the picked source
+through the bare auto-entry (500 with "Snippet is malformed (library bug)"
+when it fails to parse) and regenerates collision-free ids
+(`lib-<stamp36>-<n>-<tag>`, 404 with "Unknown library snippet" on a miss).
+assets.rs is the `@nova/assets` AST-01 port: kind buckets by extension,
+`sanitizeFileName` with the Windows reserved-name guard, sha256 content
+hashes (the new `sha2` dependency), the conservative reference scan (a
+source references an asset by its path or base name), duplicate detection by
+hash, `importAsset`'s dedupe-with-suffix storage, and `removeAsset`'s
+referenced-file guard. Serve grows `GET /__nova_api/snippets|assets` (no
+capability gate, matching TS) and `POST /__nova_api/snippet|assets/import|
+assets/remove` (import/remove behind the gate; 409 with `referencedBy` on a
+referenced file, 404 elsewhere, 413 above the 64 MB upload limit). The gate:
+"the kernel Studio snippets and assets mirror the TS backend" (5 socket
+tests: the library index byte-equal to the TS catalog, fresh-id snippet
+nodes across two picks + 404, the asset index with usage/duplicates/kinds,
+dedupe/subdir import + refusals, and the remove guards including force).
