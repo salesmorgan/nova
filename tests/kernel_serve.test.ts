@@ -1230,3 +1230,147 @@ describe.skipIf(!kernelReady)("the kernel Studio snippets and assets mirror the 
   });
 });
 
+describe.skipIf(!kernelReady)("the kernel export endpoint mirrors the TS export pipeline", () => {
+  let dir: string;
+  let server: KernelServer;
+  const photoHash = crypto.createHash("sha256").update("photo-bytes").digest("hex");
+
+  beforeAll(async () => {
+    dir = fs.mkdtempSync(path.join(process.env.TEMP ?? process.cwd(), "nova-export-"));
+    const project = path.join(dir, "project");
+    fs.mkdirSync(project, { recursive: true });
+    fs.writeFileSync(
+      path.join(project, "App.nv"),
+      'component App { render { view { image(src: "photo.jpg", alt: "Photo") } } }'
+    );
+    fs.writeFileSync(
+      path.join(project, "About.nv"),
+      'component About { render { view { text(content: "About page") } } }'
+    );
+    fs.writeFileSync(path.join(project, "photo.jpg"), "photo-bytes");
+    fs.writeFileSync(
+      path.join(project, "nova.project.json"),
+      JSON.stringify({ name: "Export App", entry: "App.nv", routes: { "/about": "About.nv" } }, null, 2)
+    );
+    server = await startKernelServer(path.join(project, "App.nv"), ["--project", project]);
+  });
+
+  afterAll(() => {
+    server?.stop();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  function api(name: string, body?: unknown): Promise<Response> {
+    return fetch(`http://127.0.0.1:${server.port}/__nova_api/${name}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+  }
+
+  it("exports the minified index.html with hashed assets and the build manifest", async () => {
+    const res = await api("export", {});
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as {
+      success: boolean;
+      outDir: string;
+      diagnostics: unknown[];
+      memory: { rssMB: string; underBudget: boolean };
+    };
+    expect(body.success).toBe(true);
+    expect(body.outDir).toBe("dist");
+    expect(body.diagnostics).toEqual([]);
+    expect(body.memory.underBudget).toBe(true);
+    expect(Number(body.memory.rssMB)).toBeGreaterThanOrEqual(0);
+
+    const project = path.join(dir, "project");
+    const dist = path.join(project, "dist");
+    const html = fs.readFileSync(path.join(dist, "index.html"), "utf-8");
+    expect(html).toContain("__nova_routes");
+    expect(html).toContain(`data-nova-route="/about"`);
+    // The asset copy pass: the src becomes the hashed copy (base.8.ext).
+    expect(html).toContain(` src="assets/photo.${photoHash.slice(0, 8)}.jpg"`);
+    expect(fs.existsSync(path.join(dist, "assets", `photo.${photoHash.slice(0, 8)}.jpg`))).toBe(true);
+
+    // The build manifest records the emitted files.
+    const manifest = JSON.parse(
+      fs.readFileSync(path.join(dist, "nova.manifest.json"), "utf-8")
+    ) as {
+      version: number;
+      entry: string;
+      files: { path: string; kind: string; bytes: number; hash: string }[];
+    };
+    expect(manifest.version).toBe(1);
+    expect(manifest.entry).toBe("index.html");
+    const paths = manifest.files.map((f) => f.path).sort();
+    expect(paths).toContain("index.html");
+    expect(paths).toContain(`assets/photo.${photoHash.slice(0, 8)}.jpg`);
+    expect(manifest.files.find((f) => f.path === "index.html")?.kind).toBe("entry");
+    expect(manifest.files.find((f) => f.path.startsWith("assets/photo."))?.kind).toBe("asset");
+  });
+
+  it("re-prunes stale hashed files between exports and honors minify:false", async () => {
+    const project = path.join(dir, "project");
+    const dist = path.join(project, "dist");
+    // A stale artifact the previous build "generated" but this one does not.
+    const staleName = `photo.junk${photoHash.slice(0, 8)}.jpg`;
+    fs.writeFileSync(path.join(dist, "assets", staleName), "stale");
+    fs.writeFileSync(
+      path.join(dist, "nova.manifest.json"),
+      JSON.stringify({
+        version: 1,
+        entry: "index.html",
+        files: [
+          { path: "index.html", hash: "x", bytes: 1, kind: "entry" },
+          { path: `assets/${staleName}`, hash: "x", bytes: 5, kind: "asset" },
+        ],
+      })
+    );
+
+    const res = await api("export", { minify: false });
+    expect(res.status).toBe(200);
+    expect(((await res.json()) as { success: boolean }).success).toBe(true);
+    expect(fs.existsSync(path.join(dist, "assets", staleName))).toBe(false);
+    // Unminified: the raw component markup and attribute spacing survive.
+    const html = fs.readFileSync(path.join(dist, "index.html"), "utf-8");
+    expect(html).toContain(` src="assets/photo.${photoHash.slice(0, 8)}.jpg"`);
+    expect(html.length).toBeGreaterThan(500);
+  });
+
+  it("answers 200 success:false when the project manifest is missing", async () => {
+    const orphan = fs.mkdtempSync(path.join(process.env.TEMP ?? process.cwd(), "nova-orphan-"));
+    fs.mkdirSync(path.join(orphan, "project"), { recursive: true });
+    fs.writeFileSync(
+      path.join(orphan, "project", "App.nv"),
+      'component App { render { view { text(content: "Hi") } } }'
+    );
+    const orphanServer = await startKernelServer(path.join(orphan, "project", "App.nv"), [
+      "--project",
+      path.join(orphan, "project"),
+    ]);
+    try {
+      const res = await fetch(`http://127.0.0.1:${orphanServer.port}/__nova_api/export`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: "{}",
+      });
+      expect(res.status).toBe(200);
+      const body = (await res.json()) as {
+        success: boolean;
+        diagnostics: { id: string }[];
+      };
+      expect(body.success).toBe(false);
+      expect(body.diagnostics[0]?.id).toBe("diag-no-manifest");
+    } finally {
+      orphanServer.stop();
+      fs.rmSync(orphan, { recursive: true, force: true });
+    }
+  });
+
+  it("refuses an outDir that escapes the project", async () => {
+    const res = await api("export", { outDir: "../outside" });
+    expect(res.status).toBe(400);
+    expect(((await res.json()) as { success: boolean }).success).toBe(false);
+  });
+});
+

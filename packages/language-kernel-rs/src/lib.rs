@@ -747,6 +747,7 @@ pub mod motion;
 pub mod fonts;
 pub mod snippets;
 pub mod assets;
+pub mod export;
 pub use document::{OpRequest, ProjectDocument, TransactionResult};
 
 /// The native dev server (tokio): the standalone-entry preview slice of the

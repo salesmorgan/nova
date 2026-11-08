@@ -257,6 +257,16 @@ fn serve_mode(rest: &[String]) {
                 if let Some(manifest_stores) = manifest.get("stores") {
                     state.stores = Some(manifest_stores.clone());
                 }
+                // The manifest routes join the preview/route table (the TS
+                // routes GET merges `manifest.routes` exactly this way).
+                if let Some(manifest_routes) = manifest.get("routes").and_then(|v| v.as_object()) {
+                    let mut table = state.routes.write().expect("routes lock");
+                    for (path, file) in manifest_routes {
+                        if let Some(file) = file.as_str() {
+                            table.push((path.clone(), file.to_string()));
+                        }
+                    }
+                }
             }
         }
     }

@@ -293,3 +293,25 @@ referenced file, 404 elsewhere, 413 above the 64 MB upload limit). The gate:
 tests: the library index byte-equal to the TS catalog, fresh-id snippet
 nodes across two picks + 404, the asset index with usage/duplicates/kinds,
 dedupe/subdir import + refusals, and the remove guards including force).
+
+Slice 6c (the export pipeline, commit this gate): export.rs ports
+`minifyHtml`/`stripJsComments` (the pre/textarea shield, style + script body
+collapse, comment removal and the whitespace collapse with the token
+restore), the `optimizeAssets` hash-copy pass (`base.<8-hex>.<ext>` names
+with the TS split/join replacement semantics), and the F-08 build kill pair:
+`nova.manifest.json` write/read/prune with `buildFileKindOf` +
+`NOVA_GENERATED_ARTIFACT_RE`. The ungated `POST /__nova_api/export` renders
+the entry through the full document shell, inlines the non-split route
+templates plus the `window.__nova_routes` registry before the first body
+close, copies referenced assets with content hashes, writes `index.html`
+atomically (tmp-rename), prunes the previous build's stale generated files
+and re-records the manifest. The TS API-03 shape holds: a missing project
+manifest answers 200 with `success: false`; an escaping `outDir` is refused
+with 400. The `memory` block reports the kernel's documented flat
+`rssMB: "0.00"` (no Node RSS probe); the island bundling, image ladder,
+split fragments and ISR cache stay TS-only. main.rs also joins the boot
+parity: `manifest.routes` loads into the route table so routes GET/preview
+see the manifest exactly like TS. "the kernel export endpoint mirrors the
+TS export pipeline" (4 socket tests: the minified artifact with hashed
+assets + build manifest, the stale-prune/`minify:false` replay, the
+missing-manifest `success: false`, and the outDir escape refusal).

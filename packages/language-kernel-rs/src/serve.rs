@@ -1202,6 +1202,12 @@ async fn handle_request(state: Arc<DevServerState>, socket: &mut TcpStream) {
         api_assets_remove(state.clone(), socket, &req.body).await;
         return;
     }
+
+    // Studio API: Production Static Export (NOT capability-gated, like TS).
+    if req.method == "POST" && decoded_path == "/__nova_api/export" {
+        api_export(state.clone(), socket, &req.body).await;
+        return;
+    }
     if req.method == "POST" && decoded_path == "/__nova_api/theme" {
         if maybe_respond_capability(&state, socket, &req).await {
             return;
@@ -2108,6 +2114,253 @@ async fn api_routes_post(state: Arc<DevServerState>, socket: &mut TcpStream, bod
         "pageFile": file_name,
         "componentName": comp_name,
         "routes": manifest_routes,
+    });
+    write_response(
+        socket,
+        "200 OK",
+        &json_headers(),
+        serde_json::to_string(&payload).expect("json").as_bytes(),
+    )
+    .await;
+}
+
+/// Studio API: Production Static Export (the TS `ProjectPipeline.exportAsync`
+/// endpooint port, slice 6c). Renders the entry with the kernel's own
+/// parser + emitter, inlines the route templates exactly like the TS
+/// non-split path, copies referenced assets with content hashes, minifies,
+/// writes `index.html` atomically, prunes stale build files and records the
+/// build manifest.
+///
+/// Documented divergences: the island bundling (F-82/F-84), the responsive
+/// image ladder, the split fragments and the ISR cache are TS-only; the
+/// `diagnostics` list is the kernel parse stream (empty on the happy path —
+/// the TS list is the full runAsync diagnostic set); the `memory` block
+/// reports the kernel's flat `rssMB: "0.00", underBudget: true` because the
+/// kernel has no Node RSS probe (the regression tests assert
+/// `success`/`outDir`/artifact only, like the TS API-03 suite).
+async fn api_export(state: Arc<DevServerState>, socket: &mut TcpStream, body: &[u8]) {
+    let parsed: Value = match serde_json::from_slice(body) {
+        Ok(value) => value,
+        Err(_) => {
+            write_response(
+                socket,
+                "400 Bad Request",
+                &json_headers(),
+                b"{\"success\":false,\"error\":\"Malformed JSON body\"}",
+            )
+            .await;
+            return;
+        }
+    };
+    let Some(project_dir) = state.project_dir.clone() else {
+        // Documented divergence: the TS falls back to `process.cwd()` (it
+        // always runs with a workspace loaded); the kernel export is a
+        // project-first surface.
+        write_response(
+            socket,
+            "400 Bad Request",
+            &json_headers(),
+            b"{\"success\":false,\"error\":\"No project directory available\"}",
+        )
+        .await;
+        return;
+    };
+
+    let out_dir_value = parsed.get("outDir").and_then(|v| v.as_str());
+    let out_dir = out_dir_value.unwrap_or("dist").to_string();
+    let minify = match parsed.get("minify") {
+        Some(Value::Bool(flag)) => *flag,
+        Some(Value::Number(n)) => n.as_f64().unwrap_or(0.0) != 0.0,
+        Some(Value::Null) | None => true,
+        Some(Value::String(s)) => !s.is_empty(),
+        _ => true,
+    };
+    let optimize_assets = !matches!(
+        parsed.get("optimizeAssets"),
+        Some(Value::Bool(false))
+    );
+
+    // `assertPathInside(projectDir, outDir, "Output directory")` — the lexical
+    // form: any `..` component in the joined path escapes the project root.
+    let target_out = project_dir.join(&out_dir);
+    if target_out
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir) || c.as_os_str() == "..")
+        || !page_file_inside_project(&project_dir, &target_out)
+    {
+        write_response(
+            socket,
+            "400 Bad Request",
+            &json_headers(),
+            b"{\"success\":false,\"error\":\"Output directory must stay inside the project.\"}",
+        )
+        .await;
+        return;
+    }
+
+    // The missing-manifest gate of `runAsync` (the API-03 regression shape:
+    // the endpoint answers 200 with `success: false`).
+    let manifest_path = project_dir.join("nova.project.json");
+    if !manifest_path.exists() {
+        let payload = serde_json::json!({
+            "success": false,
+            "outDir": out_dir,
+            "diagnostics": [serde_json::json!({
+                "id": "diag-no-manifest",
+                "code": "NOVA-PROJ-0002",
+                "codeKind": "error",
+                "severity": "error",
+                "impact": "blocking",
+                "recovery": "needs-user-action",
+                "origin": "nova-project-pipeline",
+                "title": "Missing project manifest",
+                "message": format!("No 'nova.project.json' found in {}", project_dir.display()),
+                "primary": { "uri": "nova.project.json", "start": 0, "end": 0 },
+            })],
+            "memory": { "rssMB": "0.00", "underBudget": true },
+        });
+        write_response(
+            socket,
+            "200 OK",
+            &json_headers(),
+            serde_json::to_string(&payload).expect("json").as_bytes(),
+        )
+        .await;
+        return;
+    }
+
+    let previous = crate::export::read_build_manifest(&target_out);
+    let mut emitted: Vec<String> = vec!["index.html".to_string()];
+
+    // The entry render (TS `runAsync`'s compiler.compileToHtmlAsync stand-in).
+    let source = state.source.read().expect("source lock").clone();
+    let scope = document_render_scope(state.stores.as_ref(), state.state.as_ref());
+    let Ok((entry_body, registry)) = html_body_for_document(&source, &scope, None, true) else {
+        write_response(
+            socket,
+            "400 Bad Request",
+            &json_headers(),
+            b"{\"success\":false,\"error\":\"The entry could not be rendered.\"}",
+        )
+        .await;
+        return;
+    };
+
+    // The non-split route templates (web-engine 9382-9510): every manifest
+    // route renders to an inline `<template data-nova-route>` plus the
+    // `window.__nova_routes` registry, spliced before the first `</body>`.
+    let mut route_infos = serde_json::Map::new();
+    let mut templates: Vec<String> = Vec::new();
+    for (route, file) in state.routes.read().expect("routes lock").iter() {
+        let Some(route_source) = std::fs::read_to_string(project_dir.join(file)).ok() else {
+            continue;
+        };
+        let parsed_route = crate::parse_source(&route_source);
+        let state_entries: Vec<Value> = parsed_route
+            .state
+            .iter()
+            .map(|s| {
+                let mut obj = serde_json::json!({ "name": s.name });
+                match &s.initial_value {
+                    crate::parser::AttrValue::Str(v) => {
+                        obj["initialValue"] = Value::String(v.clone())
+                    }
+                    crate::parser::AttrValue::Bool(v) => obj["initialValue"] = Value::Bool(*v),
+                    crate::parser::AttrValue::Num(v) => obj["initialValue"] = json!(v),
+                }
+                if let Some(load) = &s.load {
+                    obj["load"] = Value::String(load.clone());
+                }
+                obj
+            })
+            .collect();
+        let (route_state, route_loads) =
+            crate::export::initial_state_of_json(&Value::Array(state_entries));
+        route_infos.insert(
+            route.clone(),
+            serde_json::json!({ "loads": route_loads, "state": route_state }),
+        );
+        let route_scope =
+            document_render_scope(state.stores.as_ref(), Some(&route_state));
+        if let Ok((route_body, _)) = html_body_for_document(&route_source, &route_scope, None, false)
+        {
+            templates.push(format!(
+                "<template data-nova-route=\"{}\">{}</template>",
+                escape_page_text(route),
+                route_body
+            ));
+        }
+    }
+
+    // The reactivity script: emitted when the entry carries state or the
+    // project has routes (the TS `enableReactivity` decision).
+    let mut reactivity = reactivity_inputs(&state);
+    reactivity.enable = reactivity.state.is_some() || !route_infos.is_empty();
+    let mut html = compose_document(
+        &escape_page_text(&state.title),
+        &entry_body,
+        false,
+        false,
+        &registry,
+        &reactivity,
+    );
+    if !route_infos.is_empty() {
+        let mut script = String::from("<script>window.__nova_routes=");
+        script.push_str(&safe_json_str(&value_json(&Value::Object(route_infos))));
+        script.push_str(";</script>");
+        let joined = format!("{}\n{}\n</body>", templates.join(""), script);
+        if let Some(pos) = html.find("</body>") {
+            html.replace_range(pos..pos + 7, &joined);
+        } else {
+            html.push_str(&format!("{}{}", templates.join(""), script));
+        }
+    }
+
+    if optimize_assets {
+        let (html_optimized, asset_files) =
+            crate::export::optimize_assets(&html, &project_dir, &target_out.join("assets"));
+        html = html_optimized;
+        emitted.extend(asset_files);
+    }
+
+    if minify {
+        html = crate::export::minify_html(&html);
+    }
+
+    // The atomic index.html write (TS 10237): a `.tmp` sibling then rename,
+    // with the temp file unlinked when the rename fails.
+    let _ = std::fs::create_dir_all(&target_out);
+    let stamp_ms = crate::assets::now_ms();
+    let rand = state.started_at.elapsed().as_nanos();
+    let tmp_path = target_out.join(format!(
+        "index.html.{}.{}.{}.tmp",
+        stamp_ms,
+        rand % 1_000_000_u128,
+        state.request_count.load(Ordering::Relaxed)
+    ));
+    let write_ok = std::fs::write(&tmp_path, &html).is_ok() && std::fs::rename(&tmp_path, target_out.join("index.html")).is_ok();
+    if !write_ok {
+        let _ = std::fs::remove_file(&tmp_path);
+        write_response(
+            socket,
+            "400 Bad Request",
+            &json_headers(),
+            b"{\"success\":false,\"error\":\"The build output could not be written.\"}",
+        )
+        .await;
+        return;
+    }
+
+    // F-08: prune what the previous build generated and this one did not,
+    // then manifest what the artifact contains.
+    let _pruned = crate::export::prune_stale_build_files(&target_out, previous, &emitted);
+    crate::export::write_build_manifest(&target_out);
+
+    let payload = serde_json::json!({
+        "success": true,
+        "outDir": out_dir,
+        "diagnostics": [],
+        "memory": { "rssMB": "0.00", "underBudget": true },
     });
     write_response(
         socket,
@@ -3735,11 +3988,50 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
     }
 
     #[tokio::test]
+    async fn export_prunes_stale_build_files_at_server_level() {
+        let dir = std::env::temp_dir().join("nova-serve-export-prune");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("project");
+        std::fs::write(dir.join("App.nv"), GOOD).expect("entry");
+        std::fs::write(
+            dir.join("nova.project.json"),
+            r#"{"name":"P","entry":"App.nv","routes":{}}"#,
+        )
+        .expect("manifest");
+        let mut config = DevServerState::new(GOOD, "App.nv");
+        config.project_dir = Some(dir.clone());
+        let state = Arc::new(config);
+        let port = nova_serve(state, 0).await.expect("bind");
+
+        // First export creates dist + the manifest.
+        let (head1, body1) = post(port, "/__nova_api/export", "{}").await;
+        assert!(head1.contains("200 OK"), "{body1}");
+        assert!(body1.contains("\"success\":true"), "{body1}");
+        let dist = dir.join("dist");
+        assert!(dist.join("index.html").exists());
+
+        // A stale artifact the next build must prune.
+        let stale = dist.join("assets").join("nova.deadbeef.js");
+        std::fs::create_dir_all(stale.parent().unwrap()).expect("assets dir");
+        std::fs::write(&stale, "stale").expect("stale");
+        std::fs::write(
+            dist.join("nova.manifest.json"),
+            r#"{"version":1,"entry":"index.html","files":[{"path":"index.html","hash":"x","bytes":1,"kind":"entry"},{"path":"assets/nova.deadbeef.js","hash":"x","bytes":5,"kind":"runtime"}]}"#,
+        )
+        .expect("manifest");
+
+        let (_head, body2) = post(port, "/__nova_api/export", "{\"minify\":false}").await;
+        assert!(body2.contains("\"success\":true"), "{body2}");
+        assert!(!stale.exists(), "the stale hashed chunk was not pruned");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+
+    #[tokio::test]
     async fn unknown_api_route_is_404_json() {
         let (port, _state) = start(GOOD).await;
         let (head, body) = get(port, "/__nova_api/nope").await;
-        assert!(head.contains("404"));
-        assert!(body.contains("API endpoint"));
+        assert!(head.contains("404"));        assert!(body.contains("API endpoint"));
     }
 
     #[tokio::test]
