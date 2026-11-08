@@ -4,7 +4,8 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import * as net from "node:net";
 import { Parser, Tokenizer, printNovaComponent } from "@nova/language";
-import { WebCompiler, renderStudioHtml, novaFontCatalog } from "@nova/web-engine";
+import { WebCompiler, renderStudioHtml, novaFontCatalog, STUDIO_COMPONENT_LIBRARY } from "@nova/web-engine";
+import * as crypto from "node:crypto";
 import { computeTextHash } from "@nova/diagnostics";
 import type { ElementNode } from "@nova/project-model";
 
@@ -368,10 +369,10 @@ describe.skipIf(!kernelReady)("the kernel Studio core serves the TS surfaces", (
   });
 
   it("404s the unknown API endpoints with the TS shape", async () => {
-    const res = await fetch(`http://127.0.0.1:${server.port}/__nova_api/snippets`);
+    const res = await fetch(`http://127.0.0.1:${server.port}/__nova_api/nope-missing`);
     expect(res.status).toBe(404);
     expect(((await res.json()) as { error: string }).error).toBe(
-      "API endpoint '/__nova_api/snippets' not found."
+      "API endpoint '/__nova_api/nope-missing' not found."
     );
   });
 
@@ -1037,6 +1038,195 @@ describe.skipIf(!kernelReady)("the kernel Studio medium endpoints mirror the TS 
     const notInstalled = body.families.filter((f) => f.installed);
     expect(roboto?.installed).toBe(true);
     expect(notInstalled.map((f) => f.family)).toEqual(["Roboto"]);
+  });
+});
+
+describe.skipIf(!kernelReady)("the kernel Studio snippets and assets mirror the TS backend", () => {
+  let dir: string;
+  let entryPath: string;
+  let server: KernelServer;
+  const entry =
+    'component App { render { view { image(src: "assets/photo.jpg", alt: "Photo") } } }';
+
+  beforeAll(async () => {
+    dir = fs.mkdtempSync(path.join(process.env.TEMP ?? process.cwd(), "nova-assets-"));
+    const project = path.join(dir, "project");
+    fs.mkdirSync(path.join(project, "assets"), { recursive: true });
+    fs.writeFileSync(path.join(project, "App.nv"), entry);
+    // One referenced file and two content-identical unused duplicates.
+    const photo = crypto.createHash("sha256").update("photo-bytes").digest("hex");
+    fs.writeFileSync(path.join(project, "assets", "photo.jpg"), "photo-bytes");
+    fs.writeFileSync(path.join(project, "assets", "hash-check.txt"), photo);
+    fs.writeFileSync(path.join(project, "assets", "dup-a.png"), "same-content");
+    fs.writeFileSync(path.join(project, "assets", "dup-b.png"), "same-content");
+    fs.writeFileSync(
+      path.join(project, "nova.project.json"),
+      JSON.stringify({ name: "Assets", entry: "App.nv", routes: {} }, null, 2)
+    );
+    entryPath = path.join(project, "App.nv");
+    server = await startKernelServer(entryPath, ["--project", project]);
+  });
+
+  afterAll(() => {
+    server?.stop();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  function api(name: string, body?: unknown): Promise<Response> {
+    return fetch(`http://127.0.0.1:${server.port}/__nova_api/${name}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+  }
+
+  it("mirrors the component library index byte-for-byte", async () => {
+    const res = await fetch(`http://127.0.0.1:${server.port}/__nova_api/snippets`);
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as {
+      success: boolean;
+      snippets: { name: string; category: string; bytes: number }[];
+    };
+    expect(body.success).toBe(true);
+    const tsSnippets = Object.entries(STUDIO_COMPONENT_LIBRARY).map(([name, source]) => ({
+      name,
+      category: /nav|footer/i.test(name)
+        ? "Layout"
+        : /form/i.test(name)
+          ? "Forms"
+          : /pricing|cta|hero/i.test(name)
+            ? "Marketing"
+            : "Content",
+      bytes: source.length,
+    }));
+    expect(body.snippets).toEqual(tsSnippets);
+  });
+
+  it("hands back a fresh-id snippet node and 404s unknown names", async () => {
+    const first = await api("snippet", { name: "Hero section" });
+    expect(first.status).toBe(200);
+    const firstBody = (await first.json()) as {
+      success: boolean;
+      name: string;
+      node: { id: string; tag: string; children: { id: string }[] };
+    };
+    expect(firstBody.success).toBe(true);
+    expect(firstBody.name).toBe("Hero section");
+    expect(firstBody.node.tag).toBe("view");
+    expect(firstBody.node.id).toMatch(/^lib-[0-9a-z]+-0-view$/);
+
+    const second = await api("snippet", { name: "Hero section" });
+    const secondBody = (await second.json()) as { node: { id: string; children: { id: string }[] } };
+    expect(secondBody.node.id).not.toBe(firstBody.node.id);
+    expect(secondBody.node.children[0].id).not.toBe(firstBody.node.children[0].id);
+
+    const unknown = await api("snippet", { name: "Not in the library" });
+    expect(unknown.status).toBe(404);
+    expect(((await unknown.json()) as { error: string }).error).toBe("Unknown library snippet");
+  });
+
+  it("serves the asset index with usage and duplicates", async () => {
+    const res = await fetch(`http://127.0.0.1:${server.port}/__nova_api/assets`);
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as {
+      success: boolean;
+      assetsDir: string;
+      count: number;
+      unused: string[];
+      duplicates: string[][];
+      stale: boolean;
+      refreshing: boolean;
+      assets: { path: string; kind: string; size: number; hash: string; used: boolean; referencedBy: string[] }[];
+    };
+    expect(body.success).toBe(true);
+    expect(body.assetsDir).toBe("assets");
+    expect(body.count).toBe(4);
+    expect(body.unused).toEqual(["assets/dup-a.png", "assets/dup-b.png", "assets/hash-check.txt"]);
+    expect(body.stale).toBe(false);
+    expect(body.refreshing).toBe(false);
+
+    const photo = body.assets.find((a) => a.path === "assets/photo.jpg");
+    expect(photo?.used).toBe(true);
+    expect(photo?.referencedBy).toEqual(["App.nv"]);
+    expect(photo?.kind).toBe("image");
+    expect(photo?.hash).toBe(crypto.createHash("sha256").update("photo-bytes").digest("hex"));
+    expect(body.assets.find((a) => a.path === "assets/hash-check.txt")?.kind).toBe("other");
+
+    const duplicatePaths = body.duplicates.flat().sort();
+    expect(duplicatePaths).toEqual(["assets/dup-a.png", "assets/dup-b.png"]);
+  });
+
+  it("imports assets with dedupe, subdir and the refusals", async () => {
+    const base64 = Buffer.from("hello-asset").toString("base64");
+    const res = await api("assets/import", { name: "hello.bin", dataBase64: base64 });
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as {
+      success: boolean;
+      created: boolean;
+      asset: { path: string; hash: string; size: number };
+    };
+    expect(body.success).toBe(true);
+    expect(body.created).toBe(true);
+    expect(body.asset.path).toBe("assets/hello.bin");
+    expect(body.asset.size).toBe(11);
+    expect(body.asset.hash).toBe(crypto.createHash("sha256").update("hello-asset").digest("hex"));
+
+    // Identical content under the same name reuses the file.
+    const again = await api("assets/import", { name: "hello.bin", dataBase64: base64 });
+    const againBody = (await again.json()) as { created: boolean };
+    expect(againBody.created).toBe(false);
+
+    // Identical content under a new name, and a subdir slot, both store.
+    const renamed = await api("assets/import", { name: "copy.bin", dataBase64: base64 });
+    expect(((await renamed.json()) as { created: boolean }).created).toBe(true);
+    const subdir = await api("assets/import", {
+      name: "hello.bin",
+      dataBase64: base64,
+      subdir: "media",
+    });
+    expect(((await subdir.json()) as { asset: { path: string } }).asset.path).toBe(
+      "assets/media/hello.bin"
+    );
+
+    const missing = await api("assets/import", { name: "x.bin" });
+    expect(missing.status).toBe(400);
+    expect(((await missing.json()) as { error: string }).error).toBe(
+      "name and dataBase64 are required"
+    );
+
+    const empty = await api("assets/import", { name: "x.bin", dataBase64: "!!" });
+    expect(empty.status).toBe(400);
+    expect(((await empty.json()) as { error: string }).error).toBe("decoded payload is empty");
+
+    expect(fs.readFileSync(path.join(dir, "project", "assets", "hello.bin"), "utf-8")).toBe(
+      "hello-asset"
+    );
+  });
+
+  it("removes assets with reference and existence guards", async () => {
+    const referenced = await api("assets/remove", { path: "assets/photo.jpg" });
+    expect(referenced.status).toBe(409);
+    const refBody = (await referenced.json()) as { success: boolean; referencedBy: string[] };
+    expect(refBody.success).toBe(false);
+    expect(refBody.referencedBy).toEqual(["App.nv"]);
+
+    const forced = await api("assets/remove", { path: "assets/photo.jpg", force: true });
+    expect(forced.status).toBe(200);
+    expect(((await forced.json()) as { removed: boolean }).removed).toBe(true);
+    expect(fs.existsSync(path.join(dir, "project", "assets", "photo.jpg"))).toBe(false);
+
+    const missing = await api("assets/remove", { path: "assets/photo.jpg" });
+    expect(missing.status).toBe(404);
+    expect(((await missing.json()) as { error: string }).error).toBe("Asset not found");
+
+    const outside = await api("assets/remove", { path: "App.nv" });
+    expect(outside.status).toBe(404);
+
+    const plain = await api("assets/remove", { path: "assets/hello.bin" });
+    expect(plain.status).toBe(200);
+    expect(((await plain.json()) as { removed: boolean }).removed).toBe(true);
+
+    expect(fs.existsSync(path.join(dir, "project", "assets", "media", "hello.bin"))).toBe(true);
   });
 });
 

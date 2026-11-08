@@ -25,6 +25,7 @@ default = []
 addon = ["dep:napi", "dep:napi-derive"]
 
 [dependencies]
+sha2 = "0.10"
 # The napi-rs bridge: `load_node.rs` exports tokenize/parse to Node.
 # Building the addon requires the napi-rs CLI (`pnpm build:kernel-addon`);
 # without it this is just an unused dependency of the rlib.

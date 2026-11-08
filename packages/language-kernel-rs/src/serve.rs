@@ -1176,6 +1176,32 @@ async fn handle_request(state: Arc<DevServerState>, socket: &mut TcpStream) {
         api_fonts_get(state.clone(), socket).await;
         return;
     }
+    if req.method == "GET" && decoded_path == "/__nova_api/snippets" {
+        api_snippets_get(state.clone(), socket).await;
+        return;
+    }
+    if req.method == "POST" && decoded_path == "/__nova_api/snippet" {
+        api_snippet_post(state.clone(), socket, &req.body).await;
+        return;
+    }
+    if req.method == "GET" && decoded_path == "/__nova_api/assets" {
+        api_assets_get(state.clone(), socket).await;
+        return;
+    }
+    if req.method == "POST" && decoded_path == "/__nova_api/assets/import" {
+        if maybe_respond_capability(&state, socket, &req).await {
+            return;
+        }
+        api_assets_import(state.clone(), socket, &req.body).await;
+        return;
+    }
+    if req.method == "POST" && decoded_path == "/__nova_api/assets/remove" {
+        if maybe_respond_capability(&state, socket, &req).await {
+            return;
+        }
+        api_assets_remove(state.clone(), socket, &req.body).await;
+        return;
+    }
     if req.method == "POST" && decoded_path == "/__nova_api/theme" {
         if maybe_respond_capability(&state, socket, &req).await {
             return;
@@ -3196,6 +3222,372 @@ async fn api_motion_post(state: Arc<DevServerState>, socket: &mut TcpStream, bod
         "motion": motion,
         "diagnostics": validation.diagnostics,
     });
+    write_response(
+        socket,
+        "200 OK",
+        &json_headers(),
+        serde_json::to_string(&payload).expect("json").as_bytes(),
+    )
+    .await;
+}
+
+/// The base64 decoder matching `Buffer.from(value, "base64")` semantics:
+/// invalid characters and padding are skipped, so a broken payload decode
+/// never throws (an empty result reports the "decoded payload is empty" 400).
+fn base64_decode_lenient(input: &str) -> Vec<u8> {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out: Vec<u8> = Vec::with_capacity(input.len() / 4 * 3);
+    let mut buffer: u32 = 0;
+    let mut bits: u32 = 0;
+    for ch in input.chars() {
+        if ch == '=' || ch.is_whitespace() {
+            continue;
+        }
+        let byte = ch as u8;
+        let Some(idx) = ALPHABET.iter().position(|b| *b == byte) else {
+            continue;
+        };
+        buffer = (buffer << 6) | idx as u32;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buffer >> bits) & 0xFF) as u8);
+        }
+    }
+    out
+}
+
+/// The TS wire shape of a library snippet node: the parsed tree with fresh,
+/// collision-free ids (`lib-<stamp36>-<counter>-<tag>`) and no `parentId`
+/// (the parser tree, not a document tree).
+fn regenerator_json(node: &ElementNode, parent: Option<&str>) -> Value {
+    let mut map = serde_json::Map::new();
+    map.insert("id".to_string(), Value::String(node.id.clone()));
+    map.insert("tag".to_string(), Value::String(node.tag.clone()));
+    map.insert("attributes".to_string(), node.attributes.to_json());
+    map.insert("styles".to_string(), node.styles.to_json());
+    map.insert(
+        "children".to_string(),
+        Value::Array(
+            node.children
+                .iter()
+                .map(|c| regenerator_json(c, Some(&node.id)))
+                .collect::<Vec<Value>>(),
+        ),
+    );
+    if let Some(parent_id) = parent {
+        map.insert("parentId".to_string(), Value::String(parent_id.to_string()));
+    }
+    Value::Object(map)
+}
+
+/// The TS `STUDIO_DUPLICATE_ID_REGENERATOR`: fresh millisecond-stamped ids.
+fn regenerate_library_ids(root: &mut ElementNode) {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let stamp = ts_base36(crate::assets::now_ms(), &SEQ);
+    let mut counter: usize = 0;
+    walk_regen(root, &stamp, &mut counter);
+}
+
+fn walk_regen(node: &mut ElementNode, stamp: &str, counter: &mut usize) {
+    let id = format!("lib-{}-{}-{}", stamp, counter, node.tag);
+    *counter += 1;
+    node.id = id;
+    for child in node.children.iter_mut() {
+        walk_regen(child, stamp, counter);
+    }
+}
+
+/// A millisecond timestamp in base36 (the TS `Date.now().toString(36)`).
+fn ts_base36(value: u64, seq: &std::sync::atomic::AtomicU64) -> String {
+    // Two picks inside one millisecond must not collide; the atomic folds a
+    // sub-millisecond sequence into the stamp's low digits.
+    let seq = seq.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    base36((value & !0xFFF) | (seq & 0xFFF))
+}
+
+
+/// `GET /__nova_api/snippets`: the component library index (name/category/
+/// byte size per entry).
+async fn api_snippets_get(state: Arc<DevServerState>, socket: &mut TcpStream) {
+    let _ = &state;
+    let snippets: Vec<Value> = crate::snippets::LIBRARY
+        .iter()
+        .map(|s| {
+            json!({
+                "name": s.name,
+                "category": crate::snippets::library_category_of(s.name),
+                "bytes": s.source.len(),
+            })
+        })
+        .collect();
+    let payload = json!({ "success": true, "snippets": snippets });
+    write_response(
+        socket,
+        "200 OK",
+        &json_headers(),
+        serde_json::to_string(&payload).expect("json").as_bytes(),
+    )
+    .await;
+}
+
+/// `POST /__nova_api/snippet`: resolve a library source, parse it through the
+/// bare auto-entry, regenerate collision-free ids and hand the node back.
+async fn api_snippet_post(state: Arc<DevServerState>, socket: &mut TcpStream, body: &[u8]) {
+    let _ = &state;
+    let parsed_body: Value = match serde_json::from_slice(body) {
+        Ok(value) => value,
+        Err(_) => {
+            write_response(
+                socket,
+                "400 Bad Request",
+                &json_headers(),
+                b"{\"success\":false,\"error\":\"Malformed JSON body\"}",
+            )
+            .await;
+            return;
+        }
+    };
+    let name = parsed_body
+        .get("name")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let Some(snippet) = crate::snippets::snippet_by_name(name) else {
+        write_response(
+            socket,
+            "404 Not Found",
+            &json_headers(),
+            b"{\"success\":false,\"error\":\"Unknown library snippet\"}",
+        )
+        .await;
+        return;
+    };
+    let parse = crate::parse_source(snippet.source);
+    // A parse with any diagnostic or no root is a library bug (the corpus is
+    // maintained byte-identical to the TS and must parse clean).
+    if parse.root.is_none() || !parse.diagnostics.is_empty() {
+        write_response(
+            socket,
+            "500 Internal Server Error",
+            &json_headers(),
+            b"{\"success\":false,\"error\":\"Snippet is malformed (library bug)\"}",
+        )
+        .await;
+        return;
+    }
+    let mut root = parse.root.expect("checked above");
+    regenerate_library_ids(&mut root);
+    let node = regenerator_json(&root, None);
+    let payload = json!({ "success": true, "name": name, "node": node });
+    write_response(
+        socket,
+        "200 OK",
+        &json_headers(),
+        serde_json::to_string(&payload).expect("json").as_bytes(),
+    )
+    .await;
+}
+
+/// `GET /__nova_api/assets`: the asset index (the AST-01 scan; the scheduler
+/// `stale`/`refreshing` flags respond fresh — a documented divergence).
+async fn api_assets_get(state: Arc<DevServerState>, socket: &mut TcpStream) {
+    let Some(project_dir) = state.project_dir.clone() else {
+        write_response(
+            socket,
+            "400 Bad Request",
+            &json_headers(),
+            b"{\"success\":false,\"error\":\"No project directory available\"}",
+        )
+        .await;
+        return;
+    };
+    if !project_dir.exists() {
+        write_response(
+            socket,
+            "400 Bad Request",
+            &json_headers(),
+            b"{\"success\":false,\"error\":\"No project directory available\"}",
+        )
+        .await;
+        return;
+    }
+    let index = crate::assets::scan_assets(&project_dir);
+    let unused: Vec<&String> = index.assets.iter().filter(|a| !a.used).map(|a| &a.path).collect();
+    let payload = json!({
+        "success": true,
+        "assetsDir": index.assets_dir.clone(),
+        "count": index.assets.len(),
+        "unused": unused,
+        "duplicates": crate::assets::duplicate_groups_json(&index),
+        "stale": false,
+        "refreshing": false,
+        "assets": crate::assets::assets_json(&index),
+    });
+    write_response(
+        socket,
+        "200 OK",
+        &json_headers(),
+        serde_json::to_string(&payload).expect("json").as_bytes(),
+    )
+    .await;
+}
+
+/// `POST /__nova_api/assets/import`: store a base64 payload under `assets/`
+/// (de-duplicating by name + content hash).
+async fn api_assets_import(state: Arc<DevServerState>, socket: &mut TcpStream, body: &[u8]) {
+    let Some(project_dir) = state.project_dir.clone() else {
+        write_response(
+            socket,
+            "400 Bad Request",
+            &json_headers(),
+            b"{\"success\":false,\"error\":\"No project directory available\"}",
+        )
+        .await;
+        return;
+    };
+    let parsed_body: Value = match serde_json::from_slice(body) {
+        Ok(value) => value,
+        Err(_) => {
+            write_response(
+                socket,
+                "400 Bad Request",
+                &json_headers(),
+                b"{\"success\":false,\"error\":\"Malformed JSON body\"}",
+            )
+            .await;
+            return;
+        }
+    };
+    let name = parsed_body
+        .get("name")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let data_base64 = parsed_body
+        .get("dataBase64")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    if name.is_empty() || data_base64.is_empty() {
+        write_response(
+            socket,
+            "400 Bad Request",
+            &json_headers(),
+            b"{\"success\":false,\"error\":\"name and dataBase64 are required\"}",
+        )
+        .await;
+        return;
+    }
+    let bytes = base64_decode_lenient(data_base64);
+    if bytes.is_empty() {
+        write_response(
+            socket,
+            "400 Bad Request",
+            &json_headers(),
+            b"{\"success\":false,\"error\":\"decoded payload is empty\"}",
+        )
+        .await;
+        return;
+    }
+    if bytes.len() > crate::assets::MAX_ASSET_UPLOAD_BYTES {
+        let payload = json!({
+            "success": false,
+            "error": "asset exceeds the 64 MB upload limit",
+        });
+        write_response(
+            socket,
+            "413 Payload Too Large",
+            &json_headers(),
+            serde_json::to_string(&payload).expect("json").as_bytes(),
+        )
+        .await;
+        return;
+    }
+    let subdir = parsed_body
+        .get("subdir")
+        .and_then(|v| v.as_str())
+        .filter(|v| !v.is_empty());
+    let stored = crate::assets::import_asset(&project_dir, name, &bytes, subdir);
+    let payload = json!({
+        "success": true,
+        "created": stored.created,
+        "asset": { "path": stored.path, "hash": stored.hash, "size": bytes.len() },
+    });
+    write_response(
+        socket,
+        "200 OK",
+        &json_headers(),
+        serde_json::to_string(&payload).expect("json").as_bytes(),
+    )
+    .await;
+}
+
+/// `POST /__nova_api/assets/remove`: delete an asset, refusing referenced
+/// files with their referencing sources (409) and missing paths (404).
+async fn api_assets_remove(state: Arc<DevServerState>, socket: &mut TcpStream, body: &[u8]) {
+    let parsed_body: Value = match serde_json::from_slice(body) {
+        Ok(value) => value,
+        Err(_) => {
+            write_response(
+                socket,
+                "400 Bad Request",
+                &json_headers(),
+                b"{\"success\":false,\"error\":\"Malformed JSON body\"}",
+            )
+            .await;
+            return;
+        }
+    };
+    let Some(project_dir) = state.project_dir.clone() else {
+        write_response(
+            socket,
+            "400 Bad Request",
+            &json_headers(),
+            b"{\"success\":false,\"error\":\"No project directory available\"}",
+        )
+        .await;
+        return;
+    };
+    let asset_path = parsed_body
+        .get("path")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    if asset_path.is_empty() {
+        write_response(
+            socket,
+            "400 Bad Request",
+            &json_headers(),
+            b"{\"success\":false,\"error\":\"path is required\"}",
+        )
+        .await;
+        return;
+    }
+    let force = parsed_body.get("force").and_then(|v| v.as_bool()).unwrap_or(false);
+    let result = crate::assets::remove_asset(&project_dir, asset_path, force);
+    if !result.removed {
+        if !result.referenced_by.is_empty() {
+            let payload = json!({
+                "success": false,
+                "error": "Asset is referenced",
+                "referencedBy": result.referenced_by,
+            });
+            write_response(
+                socket,
+                "409 Conflict",
+                &json_headers(),
+                serde_json::to_string(&payload).expect("json").as_bytes(),
+            )
+            .await;
+        } else {
+            write_response(
+                socket,
+                "404 Not Found",
+                &json_headers(),
+                b"{\"success\":false,\"error\":\"Asset not found\"}",
+            )
+            .await;
+        }
+        return;
+    }
+    let payload = json!({ "success": true, "removed": true });
     write_response(
         socket,
         "200 OK",

@@ -745,6 +745,8 @@ pub use print::{print_nova_component, print_nova_element, MAX_SERIALIZE_DEPTH};
 pub mod document;
 pub mod motion;
 pub mod fonts;
+pub mod snippets;
+pub mod assets;
 pub use document::{OpRequest, ProjectDocument, TransactionResult};
 
 /// The native dev server (tokio): the standalone-entry preview slice of the
