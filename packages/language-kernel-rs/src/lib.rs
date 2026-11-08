@@ -1,4 +1,4 @@
-﻿//! The .nv tokenizer + parser, ported 1:1 from
+//! The .nv tokenizer + parser, ported 1:1 from
 //! `packages/language/src/index.ts` (`class Tokenizer` / `class Parser`).
 //! Token and AST shapes, UTF-16 offsets and the `NOVA-LANG-*` diagnostic
 //! `(code, start, end)` stream must be byte-identical to the TypeScript
@@ -495,7 +495,7 @@ mod tests {
         assert_eq!(types("App2 my-var")[0], "IDENTIFIER");
     }
 
-    // â”€â”€ parser â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+    // ── parser ────────────────────────────────────────────────────────────
 
     use crate::parser::{parse_tokens, AttrValue};
 
@@ -743,6 +743,8 @@ pub use print::{print_nova_component, print_nova_element, MAX_SERIALIZE_DEPTH};
 /// the five visual-edit operations with the inverse-recorded undo/redo
 /// history, feeding the `/__nova_api/operation|undo|redo` endpoints.
 pub mod document;
+pub mod motion;
+pub mod fonts;
 pub use document::{OpRequest, ProjectDocument, TransactionResult};
 
 /// The native dev server (tokio): the standalone-entry preview slice of the

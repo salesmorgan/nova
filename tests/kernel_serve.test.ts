@@ -4,7 +4,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import * as net from "node:net";
 import { Parser, Tokenizer, printNovaComponent } from "@nova/language";
-import { WebCompiler, renderStudioHtml } from "@nova/web-engine";
+import { WebCompiler, renderStudioHtml, novaFontCatalog } from "@nova/web-engine";
 import { computeTextHash } from "@nova/diagnostics";
 import type { ElementNode } from "@nova/project-model";
 
@@ -806,6 +806,237 @@ describe.skipIf(!kernelReady)("the kernel document operations drive the TS undo 
     const body = (await unknown.json()) as { success: boolean; error: string };
     expect(body.success).toBe(false);
     expect(body.error).toContain("Unknown operation type 'teleport'");
+  });
+});
+
+describe.skipIf(!kernelReady)("the kernel Studio medium endpoints mirror the TS Studio", () => {
+  let dir: string;
+  let entryPath: string;
+  let manifestPath: string;
+  let baseManifest: string;
+  let server: KernelServer;
+  let rootId = "";
+  let textId = "";
+  const entry = 'component App { state count = 1 render { view { text(content: "Hello") } } }';
+
+  /** The parsed TS tree of a source string (ids match the kernel parser). */
+  function parseTree(source: string): ElementNode {
+    const parsed = new Parser(new Tokenizer(source).tokenize(), "App.nv").parse();
+    return parsed.root as ElementNode;
+  }
+
+  beforeAll(async () => {
+    dir = fs.mkdtempSync(path.join(process.env.TEMP ?? process.cwd(), "nova-medium-"));
+    const project = path.join(dir, "project");
+    fs.mkdirSync(project, { recursive: true });
+    fs.writeFileSync(path.join(project, "App.nv"), entry);
+    fs.writeFileSync(
+      path.join(project, "About.nv"),
+      'component About { render { view { text(content: "About page") } } }'
+    );
+    manifestPath = path.join(project, "nova.project.json");
+    baseManifest = JSON.stringify(
+      {
+        name: "Nova App",
+        entry: "App.nv",
+        routes: {},
+        settings: {
+          theme: "midnight",
+          themeTokens: { "bg-base": "#101014" },
+          fonts: [{ family: "Roboto", category: "sans-serif", weights: [400, 700] }],
+        },
+      },
+      null,
+      2
+    );
+    fs.writeFileSync(manifestPath, baseManifest);
+    entryPath = path.join(project, "App.nv");
+    server = await startKernelServer(entryPath, ["--project", project]);
+    const tree = parseTree(entry);
+    rootId = tree.id;
+    textId = (tree.children as ElementNode[])[0].id;
+  });
+
+  afterAll(() => {
+    server?.stop();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  function api(name: string, body?: unknown): Promise<Response> {
+    return fetch(`http://127.0.0.1:${server.port}/__nova_api/${name}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+  }
+
+  it("serves the project snapshot for the Studio boot", async () => {
+    const res = await fetch(`http://127.0.0.1:${server.port}/__nova_api/project`);
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as {
+      success: boolean;
+      appName: string;
+      entryFile: string;
+      entryComponentName: string;
+      customComponents: string[];
+      props: { name: string }[];
+      state: { name: string; initialValue: number }[];
+      document: ElementNode;
+      canUndo: boolean;
+      canRedo: boolean;
+      theme: string;
+      themeTokens: Record<string, string>;
+      fonts: { family: string }[];
+      diagnostics: unknown[];
+    };
+    expect(body.success).toBe(true);
+    expect(body.appName).toBe("Nova App");
+    expect(body.entryFile).toBe("App.nv");
+    expect(body.entryComponentName).toBe("App");
+    expect(body.customComponents).toEqual(["About"]);
+    expect(body.props).toEqual([]);
+    expect(body.state).toEqual([{ name: "count", initialValue: 1 }]);
+    expect(body.document.id).toBe(rootId);
+    expect((body.document.children as ElementNode[])[0].id).toBe(textId);
+    expect(body.canUndo).toBe(false);
+    expect(body.canRedo).toBe(false);
+    expect(body.theme).toBe("midnight");
+    expect(body.themeTokens).toEqual({ "bg-base": "#101014" });
+    expect(body.fonts).toEqual([{ family: "Roboto", category: "sans-serif", weights: [400, 700] }]);
+    expect(body.diagnostics).toEqual([]);
+  });
+
+  it("serves the entry state and props survey", async () => {
+    const res = await fetch(`http://127.0.0.1:${server.port}/__nova_api/state`);
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as {
+      success: boolean;
+      componentName: string;
+      state: { name: string; initialValue: number }[];
+      props: unknown[];
+    };
+    expect(body.success).toBe(true);
+    expect(body.componentName).toBe("App");
+    expect(body.state).toEqual([{ name: "count", initialValue: 1 }]);
+    expect(body.props).toEqual([]);
+  });
+
+  it("mutates a state variable and persists the canonical reprint", async () => {
+    const res = await api("state", { key: "count", value: 7 });
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as {
+      success: boolean;
+      key: string;
+      value: number;
+      action: string;
+      state: { name: string; initialValue: number }[];
+    };
+    expect(body.success).toBe(true);
+    expect(body.key).toBe("count");
+    expect(body.value).toBe(7);
+    expect(body.action).toBe("api_mutation");
+    expect(body.state).toEqual([{ name: "count", initialValue: 7 }]);
+    expect(fs.readFileSync(entryPath, "utf-8")).toContain("state count = 7");
+
+    // Revert through the same endpoint (restores the fixture for later tests).
+    const revert = await api("state", { key: "count", value: 1 });
+    expect(((await revert.json()) as { state: { initialValue: number }[] }).state[0].initialValue).toBe(1);
+    expect(fs.readFileSync(entryPath, "utf-8")).toBe(
+      printNovaComponent("App", parseTree(entry), [], [{ name: "count", initialValue: 1 }])
+    );
+  });
+
+  it("refuses unknown state keys and missing key fields", async () => {
+    const missing = await api("state", { value: 1 });
+    expect(missing.status).toBe(400);
+    expect(((await missing.json()) as { error: string }).error).toBe(
+      "Missing or invalid 'key' parameter."
+    );
+
+    const unknown = await api("state", { key: "nope", value: 1 });
+    expect(unknown.status).toBe(404);
+    expect(((await unknown.json()) as { error: string }).error).toBe(
+      "No state entry 'nope' on component 'App'."
+    );
+  });
+
+  it("serves the default motion document when the manifest has none", async () => {
+    const res = await fetch(`http://127.0.0.1:${server.port}/__nova_api/motion`);
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { success: boolean; motion: { animations: unknown[] } };
+    expect(body.success).toBe(true);
+    expect(body.motion).toEqual({ animations: [] });
+  });
+
+  it("validates and persists a motion document into the manifest", async () => {
+    const raw = {
+      animations: [
+        {
+          name: "fade-in",
+          trigger: "load",
+          delay: 0,
+          duration: "300ms",
+          easing: "ease",
+          keyframes: [
+            { offset: 0, properties: { opacity: 0 } },
+            { offset: 1, properties: { opacity: 1 } },
+          ],
+        },
+      ],
+    };
+    const res = await api("motion", { motion: raw });
+    expect(res.status).toBe(200);
+    fetch;
+    const body = (await res.json()) as {
+      success: boolean;
+      motion: { animations: unknown[] };
+      diagnostics: unknown[];
+    };
+    expect(body.success).toBe(true);
+    expect(body.motion.animations[0]).toMatchObject({ name: "fade-in", trigger: "load" });
+
+    const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf-8")) as {
+      motion: unknown;
+      name: string;
+    };
+    expect(manifest.motion).toEqual(body.motion);
+    expect(manifest.name).toBe("Nova App");
+
+    const again = await fetch(`http://127.0.0.1:${server.port}/__nova_api/motion`);
+    expect(((await again.json()) as { motion: { animations: unknown[] } }).motion).toEqual(
+      body.motion
+    );
+  });
+
+  it("refuses invalid motion documents with the TS diagnostics", async () => {
+    fetch;
+    const res = await api("motion", { motion: { animations: [{ name: "bad-animation" }] } });
+    expect(res.status).toBe(400);
+    const body = (await res.json()) as {
+      success: boolean;
+      error: string;
+      diagnostics: { code: string; severity: string }[];
+    };
+    expect(body.success).toBe(false);
+    expect(body.error).toBe("Invalid motion document.");
+    expect(body.diagnostics.length).toBeGreaterThan(0);
+    expect(body.diagnostics[0].severity).toBe("error");
+    expect(body.diagnostics[0].code).toMatch(/^NOVA-MOT-/);
+  });
+
+  it("serves the font catalog with manifest-installed flags", async () => {
+    const res = await fetch(`http://127.0.0.1:${server.port}/__nova_api/fonts`);
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as {
+      success: boolean;
+      families: { family: string; installed: boolean }[];
+    };
+    expect(body.success).toBe(true);
+    expect(body.families.length).toBe(novaFontCatalog().length);
+    const roboto = body.families.find((f) => f.family === "Roboto");
+    const notInstalled = body.families.filter((f) => f.installed);
+    expect(roboto?.installed).toBe(true);
+    expect(notInstalled.map((f) => f.family)).toEqual(["Roboto"]);
   });
 });
 

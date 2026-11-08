@@ -32,6 +32,7 @@ use crate::generated_runtime::{
     REPLAY_RUNTIME_SCRIPT, STUDIO_BRIDGE_SCRIPT, STUDIO_SHELL_TEMPLATE,
 };
 use serde_json::Value;
+use serde_json::json;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -1148,6 +1149,33 @@ async fn handle_request(state: Arc<DevServerState>, socket: &mut TcpStream) {
     }
 
     // Studio API: the manifest settings theme write (theme/preset/tokens/fonts).
+    if req.method == "GET" && decoded_path == "/__nova_api/project" {
+        api_project_get(state.clone(), socket).await;
+        return;
+    }
+    if req.method == "GET" && decoded_path == "/__nova_api/state" {
+        api_state_get(state.clone(), socket).await;
+        return;
+    }
+    if req.method == "POST" && decoded_path == "/__nova_api/state" {
+        api_state_post(state.clone(), socket, &req.body).await;
+        return;
+    }
+    if req.method == "GET" && decoded_path == "/__nova_api/motion" {
+        api_motion_get(state.clone(), socket).await;
+        return;
+    }
+    if req.method == "POST" && decoded_path == "/__nova_api/motion" {
+        if maybe_respond_capability(&state, socket, &req).await {
+            return;
+        }
+        api_motion_post(state.clone(), socket, &req.body).await;
+        return;
+    }
+    if req.method == "GET" && decoded_path == "/__nova_api/fonts" {
+        api_fonts_get(state.clone(), socket).await;
+        return;
+    }
     if req.method == "POST" && decoded_path == "/__nova_api/theme" {
         if maybe_respond_capability(&state, socket, &req).await {
             return;
@@ -2756,6 +2784,458 @@ async fn api_redo_post(state: Arc<DevServerState>, socket: &mut TcpStream) {
     )
     .await;
 }
+
+/// The name-shaped component id (`/^[A-Z][A-Za-z0-9_]*$/`, the TS regex the
+/// project scan applies to the page basenames).
+fn is_component_case_name(value: &str) -> bool {
+    let mut chars = value.chars();
+    match chars.next() {
+        Some(c) if c.is_ascii_uppercase() => {
+            chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+        }
+        _ => false,
+    }
+}
+
+/// The `AttrValue` as the TS wire JSON (`string | number | boolean`).
+pub fn attr_value_json(value: &AttrValue) -> Value {
+    match value {
+        AttrValue::Str(s) => Value::String(s.clone()),
+        AttrValue::Bool(b) => Value::Bool(*b),
+        AttrValue::Num(n) => json!(n),
+    }
+}
+
+/// The parsed props list as the TS wire JSON (`defaultValue` only when set).
+fn props_json(props: &[ComponentProp]) -> Value {
+    let entries: Vec<Value> = props
+        .iter()
+        .map(|prop| {
+            let mut map = serde_json::Map::new();
+            map.insert("name".to_string(), Value::String(prop.name.clone()));
+            if let Some(default) = &prop.default_value {
+                map.insert("defaultValue".to_string(), attr_value_json(default));
+            }
+            Value::Object(map)
+        })
+        .collect();
+    Value::Array(entries)
+}
+
+/// The parsed state list as the TS wire JSON (`load` only when declared).
+fn state_json(entries: &[ComponentState]) -> Value {
+    let list: Vec<Value> = entries
+        .iter()
+        .map(|entry| {
+            let mut map = serde_json::Map::new();
+            map.insert("name".to_string(), Value::String(entry.name.clone()));
+            map.insert("initialValue".to_string(), attr_value_json(&entry.initial_value));
+            if let Some(load) = &entry.load {
+                map.insert("load".to_string(), Value::String(load.clone()));
+            }
+            Value::Object(map)
+        })
+        .collect();
+    Value::Array(list)
+}
+
+/// The raw `nova.project.json` when the project dir has one.
+fn manifest_json(state: &DevServerState) -> Option<Value> {
+    let path = state.project_dir.as_ref()?.join("nova.project.json");
+    let raw = std::fs::read_to_string(path).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+/// `GET /__nova_api/project`: the Studio boot snapshot (the TS component
+/// survey of name/pages/registry/theme/document state; the `memory` block and
+/// the boot-diagnostics list stay documented divergences).
+async fn api_project_get(state: Arc<DevServerState>, socket: &mut TcpStream) {
+    // The document slot mirrors the TS `currentDocument` (a load happens when
+    // nothing is loaded; the props/state come from the same parse).
+    let (tree_json, can_undo, can_redo, props, state_list, component_name) = {
+        let mut guard = state.document.lock().expect("document lock");
+        if ensure_document(&state, &mut guard).is_err() {
+            // A broken source: TS reports the last loaded document; the
+            // kernel reports nothing loaded.
+            (Value::Null, false, false, Value::Array(vec![]), Value::Array(vec![]), String::new())
+        } else {
+            let memory = guard.as_mut().expect("loaded above");
+            (
+                document_tree_json(&memory.doc.root_clone(), None),
+                memory.doc.can_undo(),
+                memory.doc.can_redo(),
+                props_json(&memory.props),
+                state_json(&memory.state),
+                memory.component_name.clone(),
+            )
+        }
+    };
+
+    // The project pages scan (+ custom components filter).
+    let mut custom: Vec<String> = Vec::new();
+    if let Some(project_dir) = &state.project_dir {
+        if project_dir.exists() {
+            let mut files: Vec<String> = Vec::new();
+            list_nova_files(project_dir, project_dir, &mut files);
+            for file in files {
+                let stem = std::path::Path::new(&file)
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().to_string())
+                    .unwrap_or_default();
+                if is_component_case_name(&stem)
+                    && stem != component_name
+                    && !custom.contains(&stem)
+                {
+                    custom.push(stem);
+                }
+            }
+        }
+    }
+    custom.sort();
+
+    // effective settings off the manifest (the TS `manifest?.settings`).
+    let manifest = manifest_json(&state).unwrap_or(Value::Null);
+    let settings = manifest.get("settings").cloned().unwrap_or(Value::Null);
+    let app_name = manifest
+        .get("name")
+        .and_then(|v| v.as_str())
+        .filter(|v| !v.is_empty())
+        .map(|v| v.to_string())
+        .unwrap_or_else(|| {
+            if component_name.is_empty() {
+                "Nova App".to_string()
+            } else {
+                component_name.clone()
+            }
+        });
+    let mut payload = serde_json::Map::new();
+    payload.insert("success".to_string(), Value::Bool(true));
+    payload.insert("appName".to_string(), Value::String(app_name));
+    payload.insert(
+        "entryFile".to_string(),
+        Value::String(state.entry_name.clone()),
+    );
+    payload.insert("entryComponentName".to_string(), Value::String(component_name));
+    payload.insert("customComponents".to_string(), json!(custom));
+    payload.insert("props".to_string(), props);
+    payload.insert("state".to_string(), state_list);
+    payload.insert("document".to_string(), tree_json);
+    payload.insert("canUndo".to_string(), Value::Bool(can_undo));
+    payload.insert("canRedo".to_string(), Value::Bool(can_redo));
+    payload.insert(
+        "theme".to_string(),
+        Value::String(
+            settings
+                .get("theme")
+                .and_then(|v| v.as_str())
+                .filter(|v| !v.is_empty())
+                .unwrap_or("dark")
+                .to_string(),
+        ),
+    );
+    if let Some(preset) = settings.get("themePreset").filter(|v| !v.is_null()) {
+        payload.insert("themePreset".to_string(), preset.clone());
+    }
+    payload.insert(
+        "themeTokens".to_string(),
+        settings.get("themeTokens").cloned().unwrap_or_else(|| json!({})),
+    );
+    payload.insert(
+        "fonts".to_string(),
+        settings.get("fonts").cloned().unwrap_or_else(|| json!([])),
+    );
+    payload.insert("diagnostics".to_string(), json!([]));
+    write_response(
+        socket,
+        "200 OK",
+        &json_headers(),
+        serde_json::to_string(&Value::Object(payload)).expect("json").as_bytes(),
+    )
+    .await;
+}
+
+/// `GET /__nova_api/state`: the entry component's name + parsed prop/state
+/// lists (offsets: the type declarations stay the TS shapes).
+async fn api_state_get(state: Arc<DevServerState>, socket: &mut TcpStream) {
+    let source = state.source.read().expect("source lock").clone();
+    let parsed = crate::parse_source(&source);
+    let payload = json!({
+        "success": true,
+        "componentName": parsed.component_name.unwrap_or_default(),
+        "state": state_json(&parsed.state),
+        "props": props_json(&parsed.props),
+    });
+    write_response(
+        socket,
+        "200 OK",
+        &json_headers(),
+        serde_json::to_string(&payload).expect("json").as_bytes(),
+    )
+    .await;
+}
+
+/// `POST /__nova_api/state`: swap one state variable's `initialValue` (the
+/// TS api_mutation), then persist the canonical reprint like the journal
+/// operations do. The TS endpoint is NOT capability-gated.
+async fn api_state_post(state: Arc<DevServerState>, socket: &mut TcpStream, body: &[u8]) {
+    let parsed: Value = match serde_json::from_slice(body) {
+        Ok(value) => value,
+        Err(_) => {
+            write_response(
+                socket,
+                "400 Bad Request",
+                &json_headers(),
+                b"{\"success\":false,\"error\":\"Malformed JSON body\"}",
+            )
+            .await;
+            return;
+        }
+    };
+    let key = parsed.get("key").and_then(|v| v.as_str()).unwrap_or("");
+    if key.is_empty() {
+        write_response(
+            socket,
+            "400 Bad Request",
+            &json_headers(),
+            b"{\"success\":false,\"error\":\"Missing or invalid 'key' parameter.\"}",
+        )
+        .await;
+        return;
+    }
+
+    // Sync phase (all lock-held work -> defer the response writes).
+    enum StateOutcome {
+        NotFound(String),
+        Mutated(String),
+    }
+    let outcome = {
+        let mut guard = state.document.lock().expect("document lock");
+        if ensure_document(&state, &mut guard).is_err() {
+            StateOutcome::NotFound("No active document loaded".to_string())
+        } else {
+            let memory = guard.as_mut().expect("loaded above");
+            match memory.state.iter_mut().find(|s| s.name == key) {
+                None => StateOutcome::NotFound(format!(
+                    "No state entry '{}' on component '{}'.",
+                    key, memory.component_name
+                )),
+                Some(entry) => {
+                    let value = parsed.get("value").cloned().unwrap_or(Value::Null);
+                    // The TS type keeps `string | number | boolean`; anything
+                    // else lands as the TS `String(value)` spelling of it.
+                    entry.initial_value = match &value {
+                        Value::String(s) => AttrValue::Str(s.clone()),
+                        Value::Number(_) | Value::Bool(_) => {
+                            attr_from_json(Some(&value))
+                                .unwrap_or(AttrValue::Str(value.to_string()))
+                        }
+                        other => AttrValue::Str(ts_string_of_state(other)),
+                    };
+
+                    let printed = print_nova_component(
+                        &memory.component_name,
+                        &memory.doc.root_clone(),
+                        Some(&memory.props),
+                        Some(&memory.state),
+                    );
+                    if let Some(entry_path) = state.entry_path.clone() {
+                        let _ = std::fs::write(&entry_path, &printed);
+                        *state.source.write().expect("source lock") = printed;
+                    }
+                    let _ = state.reload_tx.send("reload");
+
+                    let payload = json!({
+                        "success": true,
+                        "key": key,
+                        "value": value,
+                        "action": parsed
+                            .get("action")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("api_mutation"),
+                        "state": state_json(&memory.state),
+                    });
+                    StateOutcome::Mutated(serde_json::to_string(&payload).expect("json"))
+                }
+            }
+        }
+    };
+    match outcome {
+        StateOutcome::NotFound(error) => {
+            let (status, payload) = if error == "No active document loaded" {
+                (
+                    "400 Bad Request",
+                    json!({ "success": false, "error": error }).to_string(),
+                )
+            } else {
+                (
+                    "404 Not Found",
+                    json!({ "success": false, "error": error }).to_string(),
+                )
+            };
+            write_response(socket, status, &json_headers(), payload.as_bytes()).await;
+        }
+        StateOutcome::Mutated(body) => {
+            write_response(socket, "200 OK", &json_headers(), body.as_bytes()).await;
+        }
+    }
+}
+
+/// The `initialValue` spelling of an exotic JSON value (the TS `String(value)`).
+fn ts_string_of_state(value: &Value) -> String {
+    match value {
+        Value::Object(_) => "[object Object]".to_string(),
+        Value::Array(items) => items
+            .iter()
+            .map(|item| match item {
+                Value::String(s) => s.clone(),
+                Value::Number(n) => n.to_string(),
+                Value::Bool(b) => b.to_string(),
+                Value::Null => "null".to_string(),
+                Value::Object(_) => "[object Object]".to_string(),
+                Value::Array(inner) => inner
+                    .iter()
+                    .map(|v| match v {
+                        Value::String(s) => s.clone(),
+                        Value::Number(n) => n.to_string(),
+                        Value::Bool(b) => b.to_string(),
+                        _ => String::new(),
+                    })
+                    .collect::<Vec<_>>()
+                    .join(","),
+            })
+            .collect::<Vec<_>>()
+            .join(","),
+        _ => value.to_string(),
+    }
+}
+
+/// `GET /__nova_api/motion`: the effective motion document (the boot-validated
+/// TS `projectMotion`; the kernel re-validates the manifest per request, a
+/// staleness nuance only under external manifest edits).
+async fn api_motion_get(state: Arc<DevServerState>, socket: &mut TcpStream) {
+    let manifest = manifest_json(&state);
+    let raw_motion = manifest.as_ref().and_then(|m| m.get("motion"));
+    let validation = crate::motion::validate_motion(raw_motion, "nova.project.json", 1);
+    // The TS boot keeps `projectMotion` only when the validation passed; an
+    // invalid manifest motion serves the default empty document.
+    let motion = if validation.valid {
+        validation.motion
+    } else {
+        None
+    }
+    .unwrap_or_else(|| json!({ "animations": [] }));
+    let payload = json!({ "success": true, "motion": motion });
+    write_response(
+        socket,
+        "200 OK",
+        &json_headers(),
+        serde_json::to_string(&payload).expect("json").as_bytes(),
+    )
+    .await;
+}
+
+/// `POST /__nova_api/motion`: validate + persist the normalized document into
+/// the manifest (the TS keeps the raw order; only `motion` is assigned) and
+/// broadcast the reload.
+async fn api_motion_post(state: Arc<DevServerState>, socket: &mut TcpStream, body: &[u8]) {
+    let parsed: Value = match serde_json::from_slice(body) {
+        Ok(value) => value,
+        Err(_) => {
+            write_response(
+                socket,
+                "400 Bad Request",
+                &json_headers(),
+                b"{\"success\":false,\"error\":\"Malformed JSON body\"}",
+            )
+            .await;
+            return;
+        }
+    };
+    let validation = crate::motion::validate_motion(
+        parsed.get("motion").filter(|v| !v.is_null()),
+        "nova.project.json",
+        1,
+    );
+    if !validation.valid {
+        let payload = json!({
+            "success": false,
+            "error": "Invalid motion document.",
+            "diagnostics": validation.diagnostics,
+        });
+        write_response(
+            socket,
+            "400 Bad Request",
+            &json_headers(),
+            serde_json::to_string(&payload).expect("json").as_bytes(),
+        )
+        .await;
+        return;
+    }
+    let motion = validation.motion.clone().expect("valid has motion");
+
+    if let Some(project_dir) = &state.project_dir {
+        let manifest_path = project_dir.join("nova.project.json");
+        if manifest_path.exists() {
+            if let Ok(raw) = std::fs::read_to_string(&manifest_path) {
+                if let Ok(mut manifest) = serde_json::from_str::<Value>(&raw) {
+                    if let Some(object) = manifest.as_object_mut() {
+                        object.insert("motion".to_string(), motion.clone());
+                    }
+                    let _ = std::fs::write(
+                        &manifest_path,
+                        serde_json::to_string_pretty(&manifest).expect("json"),
+                    );
+                    let _ = state.reload_tx.send("reload");
+                }
+            }
+        }
+    }
+
+    let payload = json!({
+        "success": true,
+        "motion": motion,
+        "diagnostics": validation.diagnostics,
+    });
+    write_response(
+        socket,
+        "200 OK",
+        &json_headers(),
+        serde_json::to_string(&payload).expect("json").as_bytes(),
+    )
+    .await;
+}
+
+/// `GET /__nova_api/fonts`: the catalog families + the manifest `installed`
+/// flags (the TS F-40 surface; the downloader-facing `fonts/add` is a later
+/// network slice).
+async fn api_fonts_get(state: Arc<DevServerState>, socket: &mut TcpStream) {
+    let manifest = manifest_json(&state);
+    let installed: Vec<String> = manifest
+        .as_ref()
+        .and_then(|m| m.get("settings"))
+        .and_then(|s| s.get("fonts"))
+        .and_then(|f| f.as_array())
+        .map(|fonts| {
+            fonts
+                .iter()
+                .filter_map(|font| font.get("family").and_then(|f| f.as_str()).map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    let payload = json!({
+        "success": true,
+        "families": crate::fonts::font_catalog_json(&installed),
+    });
+    write_response(
+        socket,
+        "200 OK",
+        &json_headers(),
+        serde_json::to_string(&payload).expect("json").as_bytes(),
+    )
+    .await;
+}
+
+
 
 /// The entry-file watcher (slice 2, the TS watcher -> `notifyUpdate`): poll
 /// the entry file's (mtime, len) signature; on change re-read the source
