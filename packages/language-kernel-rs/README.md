@@ -248,3 +248,28 @@ only when something changed). The gate: `tests/kernel_serve.test.ts` "document
 operations drive the TS undo journal" (5 socket tests: set-property + TS-print
 byte parity, undo/redo cycle with exhausted-stack no-ops, insert/remove chain,
 SYNC-4004 refusal leaving the file untouched, malformed/unknown bodies).
+
+Slice 6a (the Studio medium endpoints, commit 74e0fd6): serve answers the
+Studio boot surfaces behind no capability gate (matching TS) - 
+`GET /__nova_api/project` (the snapshot: appName/entryFile/entryComponentName,
+the `.nv` project-page scan filtered to `/^[A-Z][A-Za-z0-9_]*$/` basenames,
+the document-tree state off the journal slot, manifest theme/preset/tokens/fonts
+defaults), `GET/POST /__nova_api/state` (the current prop/state survey and the
+`api_mutation` single-variable setValue flow: locate by name (404 with the
+exact TS error string on miss), coerce `initialValue` through the TS
+`String(value)` semantics, persist the canonical reprint and broadcast reload),
+`GET/POST /__nova_api/motion` (motion.rs is the full `@nova/motion`
+`validateMotion` port - the exact diagnostic ids (`NOVA-MOT-1001..1004`,
+`NOVA-PERF-9002`), triggers/fill/direction whitelists, duration percent +
+`expensive_property` compositing checks, keyframe normalization, and the
+normalized-document semantics of dropping error-flagged animations; POST
+validates then assigns `motion` into `nova.project.json` (pretty-persisted,
+order-preserving) and broadcasts reload - the only one of the four that lives
+behind the capability gate, as TS), and `GET /__nova_api/fonts` (fonts.rs is
+the whole 173-family catalog with weights/styles plus the manifest
+`settings.fonts` installed flags). The gate: "the kernel Studio medium
+endpoints mirror the TS Studio" (8 socket tests: project snapshot vs parse
+ids, state survey, api_mutation + TS parity print revert, 404/400 refusals,
+default motion doc, valid motion persist/mani-fest round trip, invalid motion
+diagnostics shape, font catalog with installed flags). Next: big Studio
+endpoints (snippets/assets/export), then terminal/assets-SSE/media/plugins.
