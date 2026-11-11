@@ -70,6 +70,10 @@ test("the palette inserts an element and the inspector takes over", async ({ pag
 
   await page.goto(`${BASE}/__nova_studio?panel=0`, { waitUntil: "domcontentloaded" });
 
+  // The palette and the component tree live in the Elements view (the
+  // Explorer is the default side bar, VS Code-style).
+  await page.locator("#ab-elements").click();
+
   // The document and the preview are there.
   const frame = page.frameLocator("#preview-frame");
   await expect(frame.locator("text=Editor target")).toBeVisible({ timeout: 20_000 });
@@ -99,6 +103,7 @@ test("the palette inserts an element and the inspector takes over", async ({ pag
 
 test("the inspector edits a style and the change lands in the source", async ({ page }) => {
   await page.goto(`${BASE}/__nova_studio?panel=0`, { waitUntil: "domcontentloaded" });
+  await page.locator("#ab-elements").click();
   const frame = page.frameLocator("#preview-frame");
   await expect(frame.locator("text=Editor target")).toBeVisible({ timeout: 20_000 });
 

@@ -3335,9 +3335,193 @@ pub const STUDIO_SHELL_TEMPLATE: &str = r##"<!DOCTYPE html>
     .workspace {
       display: flex;
       flex: 1;
-      height: calc(100vh - 48px);
+      height: calc(100vh - 84px);
       overflow: hidden;
     }
+    /* VS Code-style top menu bar */
+    .menubar {
+      height: 36px;
+      background: #181818;
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      padding: 0 8px;
+      gap: 4px;
+      z-index: 20;
+    }
+    .nova-logo {
+      color: #3b82f6;
+      font-size: 16px;
+      font-weight: 800;
+      padding: 0 6px 0 4px;
+      user-select: none;
+    }
+    .menus {
+      display: flex;
+      align-items: center;
+    }
+    .menu {
+      position: relative;
+    }
+    .menu-btn {
+      background: transparent;
+      border: none;
+      color: #cccccc;
+      font-size: 12.5px;
+      padding: 5px 9px;
+      cursor: pointer;
+      border-radius: 4px;
+      font-family: inherit;
+    }
+    .menu-btn:hover, .menu.open .menu-btn {
+      background: var(--bg-hover);
+      color: #ffffff;
+    }
+    .menu-dropdown {
+      display: none;
+      position: absolute;
+      top: 30px;
+      left: 0;
+      min-width: 230px;
+      background: #1f1f1f;
+      border: 1px solid #454545;
+      border-radius: 6px;
+      box-shadow: 0 8px 24px rgba(0,0,0,0.55);
+      padding: 5px;
+      z-index: 100;
+    }
+    .menu.open .menu-dropdown { display: block; }
+    .menu-item {
+      display: flex;
+      justify-content: space-between;
+      gap: 20px;
+      width: 100%;
+      background: transparent;
+      border: none;
+      color: #cccccc;
+      font-size: 12.5px;
+      padding: 5px 10px;
+      cursor: pointer;
+      text-align: left;
+      border-radius: 4px;
+      font-family: inherit;
+    }
+    .menu-item:hover { background: #04395e; color: #ffffff; }
+    .menu-item[disabled] { opacity: 0.4; cursor: default; }
+    .menu-item[disabled]:hover { background: transparent; color: #cccccc; }
+    .menu-item .key { color: #8b8b8b; font-size: 11px; }
+    .menu-sep { height: 1px; background: #454545; margin: 5px 8px; }
+    .nav-arrows {
+      display: flex;
+      align-items: center;
+      gap: 2px;
+      margin-left: 10px;
+    }
+    .nav-arrow {
+      background: transparent;
+      border: none;
+      color: #cccccc;
+      font-size: 14px;
+      padding: 4px 7px;
+      cursor: pointer;
+      border-radius: 4px;
+    }
+    .nav-arrow:disabled { opacity: 0.3; cursor: default; }
+    .nav-arrow:hover:not(:disabled) { background: var(--bg-hover); }
+    .menubar-search {
+      flex: 1;
+      max-width: 480px;
+      margin: 0 auto;
+      display: flex;
+      justify-content: center;
+    }
+    .menubar-search input {
+      width: 100%;
+      background: #2a2a2a;
+      border: 1px solid #454545;
+      color: #cccccc;
+      border-radius: 6px;
+      padding: 4px 12px;
+      font-size: 12px;
+      outline: none;
+      font-family: inherit;
+    }
+    .menubar-search input:focus { border-color: #3b82f6; }
+    .menubar-right {
+      display: flex;
+      align-items: center;
+      gap: 2px;
+      margin-left: auto;
+    }
+    .layout-toggle {
+      background: transparent;
+      border: none;
+      color: #cccccc;
+      font-size: 14px;
+      padding: 4px 8px;
+      cursor: pointer;
+      border-radius: 4px;
+      line-height: 1;
+    }
+    .layout-toggle:hover { background: var(--bg-hover); }
+    .layout-toggle.active { background: #04395e; color: #ffffff; }
+    /* Activity bar (the far-left icon rail) */
+    .activitybar {
+      width: 44px;
+      background: #181818;
+      border-right: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      padding-top: 6px;
+      gap: 2px;
+    }
+    .activity-btn {
+      width: 40px;
+      height: 40px;
+      background: transparent;
+      border: none;
+      color: #858585;
+      font-size: 17px;
+      cursor: pointer;
+      border-radius: 6px;
+      position: relative;
+    }
+    .activity-btn:hover { color: #ffffff; }
+    .activity-btn.active { color: #ffffff; }
+    .activity-btn.active::before {
+      content: "";
+      position: absolute;
+      left: -2px;
+      top: 8px;
+      bottom: 8px;
+      width: 2px;
+      background: #3b82f6;
+    }
+    /* File explorer tree */
+    .explorer-section { flex: 1; display: flex; flex-direction: column; overflow: hidden; }
+    .file-tree { flex: 1; overflow: auto; padding: 4px 0; }
+    .tree-row {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      padding: 3px 10px;
+      cursor: pointer;
+      color: #cccccc;
+      font-size: 12.5px;
+      white-space: nowrap;
+      border: none;
+      background: transparent;
+      width: 100%;
+      text-align: left;
+      font-family: inherit;
+    }
+    .tree-row:hover { background: #2a2d2e; }
+    .tree-row.active-file { background: #04395e; color: #ffffff; }
+    .tree-row .twistie { width: 12px; display: inline-block; text-align: center; font-size: 10px; color: #8b8b8b; }
+    .tree-row .icon { font-size: 12px; }
+    .tree-children[hidden] { display: none; }
+    .sidebar.hidden, .activitybar.hidden, .inspector-sidebar.hidden { display: none; }
     .sidebar {
       width: 280px;
       background: var(--bg-panel);
@@ -4425,6 +4609,94 @@ pub const STUDIO_SHELL_TEMPLATE: &str = r##"<!DOCTYPE html>
   </style>
 </head>
 <body>
+  <div class="menubar" id="menubar">
+    <span class="nova-logo">◈</span>
+    <nav class="menus" id="menus">
+      <div class="menu" data-menu>
+        <button class="menu-btn">File</button>
+        <div class="menu-dropdown">
+          <button class="menu-item" onclick="menuAction(() => promptNewRoute())">New Page Route<span class="key">Ctrl+N</span></button>
+          <button class="menu-item" onclick="menuAction(() => openAssetsPanel())">Open Assets</button>
+          <div class="menu-sep"></div>
+          <button class="menu-item" onclick="menuAction(() => saveEditorSource())">Save<span class="key">Ctrl+S</span></button>
+          <button class="menu-item" onclick="menuAction(() => exportProject())">Export Project…</button>
+          <div class="menu-sep"></div>
+          <button class="menu-item" onclick="menuAction(() => window.close())">Exit</button>
+        </div>
+      </div>
+      <div class="menu" data-menu>
+        <button class="menu-btn">Edit</button>
+        <div class="menu-dropdown">
+          <button class="menu-item" onclick="menuAction(() => clickBtn('btn-undo'))">Undo<span class="key">Ctrl+Z</span></button>
+          <button class="menu-item" onclick="menuAction(() => clickBtn('btn-redo'))">Redo<span class="key">Ctrl+Y</span></button>
+          <div class="menu-sep"></div>
+          <button class="menu-item" onclick="menuAction(() => editorExec('selectAll'))">Select All<span class="key">Ctrl+A</span></button>
+        </div>
+      </div>
+      <div class="menu" data-menu>
+        <button class="menu-btn">Selection</button>
+        <div class="menu-dropdown">
+          <button class="menu-item" onclick="menuAction(() => editorExec('selectAll'))">Select All<span class="key">Ctrl+A</span></button>
+          <button class="menu-item" onclick="menuAction(() => editorExec('expandSelection'))">Expand Selection<span class="key">Shift+Alt+]</span></button>
+          <button class="menu-item" onclick="menuAction(() => editorExec('copy'))">Copy<span class="key">Ctrl+C</span></button>
+        </div>
+      </div>
+      <div class="menu" data-menu>
+        <button class="menu-btn">View</button>
+        <div class="menu-dropdown">
+          <button class="menu-item" onclick="menuAction(() => viewMode('canvas'))">Browser<span class="key">Ctrl+2</span></button>
+          <button class="menu-item" onclick="menuAction(() => viewMode('split'))">Code + Browser<span class="key">Ctrl+3</span></button>
+          <button class="menu-item" onclick="menuAction(() => viewMode('code'))">Code<span class="key">Ctrl+1</span></button>
+          <div class="menu-sep"></div>
+          <button class="menu-item" onclick="menuAction(() => toggleSidebarPanel())">Toggle Primary Side Bar</button>
+          <button class="menu-item" onclick="menuAction(() => toggleInspectorPanel())">Toggle Secondary Side Bar</button>
+          <button class="menu-item" onclick="menuAction(() => toggleExplorerElements())">Explorer ⇄ Elements</button>
+        </div>
+      </div>
+      <div class="menu" data-menu>
+        <button class="menu-btn">Go</button>
+        <div class="menu-dropdown">
+          <button class="menu-item" onclick="menuAction(() => navGo(-1))">Back<span class="key">Alt+←</span></button>
+          <button class="menu-item" onclick="menuAction(() => navGo(1))">Forward<span class="key">Alt+→</span></button>
+          <div class="menu-sep"></div>
+          <button class="menu-item" onclick="menuAction(() => focusExplorer())">Go to File…<span class="key">Ctrl+P</span></button>
+        </div>
+      </div>
+      <div class="menu" data-menu>
+        <button class="menu-btn">Run</button>
+        <div class="menu-dropdown">
+          <button class="menu-item" onclick="menuAction(() => clickBtn('btn-refresh'))">Reload Canvas<span class="key">Ctrl+R</span></button>
+          <button class="menu-item" onclick="menuAction(() => runTerminalCommand('nova build --minify'))">Run Build</button>
+        </div>
+      </div>
+      <div class="menu" data-menu>
+        <button class="menu-btn">Terminal</button>
+        <div class="menu-dropdown">
+          <button class="menu-item" onclick="menuAction(() => runTerminalCommand(''))">New Terminal<span class="key">Ctrl+`</span></button>
+          <button class="menu-item" onclick="menuAction(() => runTerminalCommand('nova build --minify'))">Run Task: Build</button>
+        </div>
+      </div>
+      <div class="menu" data-menu>
+        <button class="menu-btn">Help</button>
+        <div class="menu-dropdown">
+          <button class="menu-item" onclick="menuAction(showAbout)">About Nova Studio</button>
+        </div>
+      </div>
+    </nav>
+    <div class="nav-arrows">
+      <button class="nav-arrow" id="nav-back" onclick="navGo(-1)" title="Back (Alt+Left)" disabled>←</button>
+      <button class="nav-arrow" id="nav-forward" onclick="navGo(1)" title="Forward (Alt+Right)" disabled>→</button>
+    </div>
+    <div class="menubar-search">
+      <input id="command-search" type="search" placeholder="Search files and commands" oninput="onCommandSearch(this.value)" onkeydown="onSearchKeydown(event)">
+    </div>
+    <div class="menubar-right">
+      <button class="layout-toggle" id="lt-sidebar" onclick="toggleSidebarPanel()" title="Toggle Primary Side Bar">◧</button>
+      <button class="layout-toggle" id="lt-inspector" onclick="toggleInspectorPanel()" title="Toggle Secondary Side Bar">◨</button>
+      <span class="file-pill" style="margin-left:6px;">ENTRYHTML</span>
+    </div>
+  </div>
+
   <header>
     <div class="brand">
       <span>Nova Studio</span>
@@ -4458,7 +4730,22 @@ pub const STUDIO_SHELL_TEMPLATE: &str = r##"<!DOCTYPE html>
   </header>
 
   <div class="workspace">
+    <nav class="activitybar" id="activitybar">
+      <button class="activity-btn active" id="ab-explorer" onclick="activityShow('explorer')" title="Explorer (Ctrl+Shift+E)">📁</button>
+      <button class="activity-btn" id="ab-elements" onclick="activityShow('elements')" title="Elements">🧩</button>
+      <button class="activity-btn" id="ab-assets" onclick="activityShow('assets')" title="Assets">🖼</button>
+      <button class="activity-btn" id="ab-search" onclick="focusExplorer()" title="Search files">🔍</button>
+    </nav>
     <aside class="sidebar">
+      <div class="explorer-section" id="explorer-view">
+        <div class="panel-section" style="padding-bottom: 6px;">
+          <div class="panel-section-title" id="explorer-root-label">EXPLORER</div>
+        </div>
+        <div class="file-tree" id="file-tree">
+          <div class="empty-state">Loading project files...</div>
+        </div>
+      </div>
+      <div id="elements-view" style="display: none; flex-direction: column; flex: 1; overflow: hidden;">
       <div class="panel-section">
         <div class="panel-section-title">Element Palette</div>
         <div class="palette-grid">
@@ -4510,6 +4797,7 @@ pub const STUDIO_SHELL_TEMPLATE: &str = r##"<!DOCTYPE html>
       </div>
       <div class="tree-scroll" id="tree-container">
         <div class="empty-state">Loading document hierarchy...</div>
+      </div>
       </div>
     </aside>
 
@@ -4849,6 +5137,270 @@ pub const STUDIO_SHELL_TEMPLATE: &str = r##"<!DOCTYPE html>
     // the dominant colour, until the real image has loaded.
     const lqipSeen = new WeakSet();
     let lqipEnabled = true;
+
+    // ------------------------------------------------------------------
+    // VS Code-style shell: menus, activity bar, file explorer, nav history.
+    // ------------------------------------------------------------------
+
+    function menuAction(fn) {
+      closeAllMenus();
+      try { fn(); } catch (err) { console.error(err); }
+    }
+    function clickBtn(id) {
+      const btn = document.getElementById(id);
+      if (btn) btn.click();
+    }
+    function closeAllMenus() {
+      document.querySelectorAll('.menu.open').forEach(m => m.classList.remove('open'));
+    }
+    function showAbout() {
+      alert('Nova Studio — the visual engine for the Nova platform.\nProjects are self-hosted; nothing leaves the machine.');
+    }
+    function editorExec(cmd) {
+      const ta = document.getElementById('code-textarea') || document.querySelector('#editor-wrapper textarea');
+      if (!ta) return;
+      ta.focus();
+      if (cmd === 'selectAll') { ta.select(); return; }
+      if (cmd === 'copy') { try { document.execCommand('copy'); } catch (e) {} return; }
+    }
+    function viewMode(mode) {
+      const btns = { canvas: 'btn-view-canvas', split: 'btn-view-split', code: 'btn-view-code' };
+      clickBtn(btns[mode]);
+    }
+    function exportProject() {
+      runTerminalCommand('nova export --minify');
+    }
+    function runTerminalCommand(cmd) {
+      // In the desktop shell the terminal lives in the parent window; forward
+      // the command there. In the browser Studio this is a no-op hint.
+      try {
+        if (window.parent && window.parent !== window) {
+          window.parent.postMessage({ type: 'nova:run_command', command: cmd }, '*');
+          return;
+        }
+      } catch (e) {}
+      alert(cmd ? 'Run in the project terminal:\n  ' + cmd : 'The integrated terminal lives in the desktop shell.');
+    }
+
+    // Menus open on click; one open at a time; click-away closes.
+    document.querySelectorAll('.menu').forEach(menu => {
+      menu.querySelector('.menu-btn').addEventListener('click', (event) => {
+        event.stopPropagation();
+        const isOpen = menu.classList.contains('open');
+        closeAllMenus();
+        if (!isOpen) menu.classList.add('open');
+      });
+    });
+    document.addEventListener('click', (event) => {
+      if (!event.target.closest('.menu')) closeAllMenus();
+    });
+
+    // Route navigation history (the back/forward arrows).
+    let navStack = ['/'];
+    let navIndex = 0;
+    let navBrowsing = false;
+    const origSwitchRoute = switchRoute;
+    switchRoute = function (route) {
+      if (!navBrowsing) {
+        navStack = navStack.slice(0, navIndex + 1);
+        navStack.push(route);
+        navIndex = navStack.length - 1;
+      }
+      updateNavArrows();
+      return origSwitchRoute(route);
+    };
+    function updateNavArrows() {
+      const back = document.getElementById('nav-back');
+      const forward = document.getElementById('nav-forward');
+      if (back) back.disabled = navIndex <= 0;
+      if (forward) forward.disabled = navIndex >= navStack.length - 1;
+    }
+    function navGo(dir) {
+      const next = navIndex + dir;
+      if (next < 0 || next >= navStack.length) return;
+      navIndex = next;
+      navBrowsing = true;
+      try { origSwitchRoute(navStack[navIndex]); } finally { navBrowsing = false; }
+      updateNavArrows();
+    }
+    updateNavArrows();
+
+    // Layout toggles (the icons at the bar's right edge).
+    function toggleSidebarPanel() {
+      const bar = document.getElementById('activitybar');
+      const sidebar = document.querySelector('.workspace > .sidebar');
+      const hidden = !sidebar.classList.contains('hidden');
+      sidebar.classList.toggle('hidden', hidden);
+      if (bar) bar.classList.toggle('hidden', hidden);
+      const btn = document.getElementById('lt-sidebar');
+      if (btn) btn.classList.toggle('active', hidden);
+    }
+    function toggleInspectorPanel() {
+      const inspector = document.querySelector('.workspace > .inspector-sidebar');
+      if (!inspector) return;
+      const hidden = !inspector.classList.contains('hidden');
+      inspector.classList.toggle('hidden', hidden);
+      const btn = document.getElementById('lt-inspector');
+      if (btn) btn.classList.toggle('active', hidden);
+    }
+    function toggleExplorerElements() {
+      const active = document.getElementById('explorer-view').style.display !== 'none';
+      activityShow(active ? 'elements' : 'explorer');
+    }
+
+    // Activity bar: Explorer / Elements / Assets.
+    function activityShow(which) {
+      const explorer = document.getElementById('explorer-view');
+      const elements = document.getElementById('elements-view');
+      if (!explorer || !elements) return;
+      const sidebar = document.querySelector('.workspace > .sidebar');
+      if (sidebar.classList.contains('hidden')) toggleSidebarPanel();
+      explorer.style.display = which === 'explorer' ? 'flex' : 'none';
+      elements.style.display = which === 'elements' ? 'flex' : 'none';
+      for (const [id, key] of [['ab-explorer', 'explorer'], ['ab-elements', 'elements']]) {
+        const btn = document.getElementById(id);
+        if (btn) btn.classList.toggle('active', key === which || (which === 'assets' && id === 'ab-assets'));
+      }
+      if (which === 'assets') {
+        explorer.style.display = 'none';
+        elements.style.display = 'none';
+        openAssetsPanel();
+        for (const id of ['ab-explorer', 'ab-elements']) {
+          const btn = document.getElementById(id);
+          if (btn) btn.classList.remove('active');
+        }
+      }
+    }
+    function focusExplorer() {
+      const search = document.getElementById('command-search');
+      if (search) { search.focus(); search.select(); }
+    }
+
+    // The file explorer tree.
+    let projectFiles = [];
+    let activeTreePath = '';
+    async function loadFileTree() {
+      try {
+        const res = await fetch('/__nova_api/files');
+        if (!res.ok) return;
+        const data = await res.json();
+        if (!data.success) return;
+        projectFiles = data.files || [];
+        const label = document.getElementById('explorer-root-label');
+        if (label) label.textContent = (data.root || 'PROJECT').toUpperCase() + ' — EXPLORER';
+        renderFileTree('');
+      } catch (err) {
+        console.error('Failed to load the file tree:', err);
+      }
+    }
+    function buildTree(items) {
+      const root = { dirs: new Map(), files: [] };
+      for (const item of items) {
+        const parts = item.path.split('/');
+        let node = root;
+        for (let i = 0; i < parts.length - 1; i++) {
+          if (!node.dirs.has(parts[i])) node.dirs.set(parts[i], { dirs: new Map(), files: [] });
+          node = node.dirs.get(parts[i]);
+        }
+        node.files.push(item);
+      }
+      return root;
+    }
+    function fileIcon(name) {
+      const ext = name.slice(name.lastIndexOf('.') + 1).toLowerCase();
+      if (ext === 'nv' || ext === 'nova') return '📄';
+      if (ext === 'json' || ext === 'toml') return '⚙';
+      if (ext === 'md') return '📘';
+      if (ext === 'css') return '🎨';
+      if (ext === 'js' || ext === 'mjs' || ext === 'ts') return '📜';
+      if (['png', 'jpg', 'jpeg', 'webp', 'avif', 'gif', 'svg'].includes(ext)) return '🖼';
+      return '📄';
+    }
+    function renderTreeInto(container, node, depth) {
+      container.innerHTML = '';
+      const dirNames = [...node.dirs.keys()].sort((a, b) => a.localeCompare(b));
+      for (const name of dirNames) {
+        const row = document.createElement('div');
+        row.className = 'tree-row';
+        row.style.paddingLeft = (10 + depth * 14) + 'px';
+        row.innerHTML = '<span class="twistie">▸</span><span class="icon">📁</span><span>' + escapeHtml(name) + '</span>';
+        const children = document.createElement('div');
+        children.className = 'tree-children';
+        children.hidden = true;
+        row.addEventListener('click', () => {
+          children.hidden = !children.hidden;
+          row.querySelector('.twistie').textContent = children.hidden ? '▸' : '▾';
+        });
+        container.appendChild(row);
+        container.appendChild(children);
+        renderTreeInto(children, node.dirs.get(name), depth + 1);
+      }
+      for (const file of node.files.sort((a, b) => a.name.localeCompare(b.name))) {
+        const row = document.createElement('button');
+        row.className = 'tree-row' + (file.path === activeTreePath ? ' active-file' : '');
+        row.style.paddingLeft = (10 + depth * 14) + 'px';
+        row.innerHTML = '<span class="twistie"></span><span class="icon">' + fileIcon(file.name) + '</span><span>' + escapeHtml(file.name) + '</span>';
+        row.addEventListener('click', () => openProjectFile(file.path, row));
+        container.appendChild(row);
+      }
+    }
+    function renderFileTree(filter) {
+      const container = document.getElementById('file-tree');
+      if (!container) return;
+      const items = filter
+        ? projectFiles.filter(f => !f.dir && f.path.toLowerCase().indexOf(filter.toLowerCase()) !== -1)
+        : projectFiles;
+      if (filter) {
+        container.innerHTML = '';
+        for (const file of items.slice(0, 200)) {
+          const row = document.createElement('button');
+          row.className = 'tree-row';
+          row.innerHTML = '<span class="twistie"></span><span class="icon">' + fileIcon(file.name) + '</span><span>' + escapeHtml(file.path) + '</span>';
+          row.addEventListener('click', () => openProjectFile(file.path, row));
+          container.appendChild(row);
+        }
+        if (!items.length) container.innerHTML = '<div class="empty-state">No files match.</div>';
+        return;
+      }
+      renderTreeInto(container, buildTree(items), 0);
+    }
+    async function openProjectFile(filePath, rowEl) {
+      activeTreePath = filePath;
+      document.querySelectorAll('.tree-row.active-file').forEach(r => r.classList.remove('active-file'));
+      if (rowEl) rowEl.classList.add('active-file');
+      const stem = filePath.slice(filePath.lastIndexOf('/') + 1).replace(/\.(nv|nova)$/i, '');
+      // Component files live under src/ or components/; load them in the editor.
+      const name = stem.charAt(0).toUpperCase() + stem.slice(1);
+      await loadEditorSource(name);
+      const editorMode = document.getElementById('btn-view-code');
+      if (editorMode) viewMode('code');
+      if (filePath.endsWith('.json') || filePath.endsWith('.toml') || filePath.endsWith('.md')) {
+        // Non-component files open as read-only text in the editor.
+        try {
+          const res = await fetch('/__nova_api/source');
+          if (res.ok) {
+            const data = await res.json();
+            const ta = document.getElementById('code-textarea') || document.querySelector('#editor-wrapper textarea');
+            if (ta && data.success) {
+              ta.value = '// ' + filePath + ' (read-only preview)\n' + (data.source || '');
+              ta.readOnly = true;
+              setTimeout(() => { ta.readOnly = false; }, 0);
+            }
+          }
+        } catch (e) {}
+      }
+    }
+    function onCommandSearch(value) {
+      renderFileTree(value.trim());
+      if (value.trim()) activityShow('explorer');
+    }
+    function onSearchKeydown(event) {
+      if (event.key === 'Enter') {
+        const first = document.querySelector('#file-tree .tree-row');
+        if (first) first.click();
+      }
+    }
+    loadFileTree();
 
     function toggleLqip() {
       lqipEnabled = !lqipEnabled;

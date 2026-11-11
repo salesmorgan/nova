@@ -74,6 +74,9 @@ test("a palette drag inserts the element where it is dropped", async ({ page }) 
   page.on("pageerror", (error) => errors.push(error.message));
 
   await page.goto(`${BASE}/__nova_studio?panel=0`, { waitUntil: "domcontentloaded" });
+  // The palette and the tree live in the Elements view (the Explorer is the
+  // default side bar, VS Code-style).
+  await page.locator("#ab-elements").click();
   const frame = page.frameLocator("#preview-frame");
   await expect(frame.locator("text=LooseItem")).toBeVisible({ timeout: 20_000 });
   await expect(page.locator("#tree-container .empty-state")).toBeHidden();
@@ -109,6 +112,7 @@ test("a tree drag moves a node into a container", async ({ page }) => {
   page.on("pageerror", (error) => errors.push(error.message));
 
   await page.goto(`${BASE}/__nova_studio`, { waitUntil: "domcontentloaded" });
+  await page.locator("#ab-elements").click();
   const frame = page.frameLocator("#preview-frame");
   await expect(frame.locator("text=LooseItem")).toBeVisible({ timeout: 20_000 });
   // The tree is rendered client-side after the first document snapshot: wait

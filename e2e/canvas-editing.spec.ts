@@ -68,6 +68,8 @@ test("the library inserts a snippet section into the document", async ({ page })
   page.on("pageerror", (error) => errors.push(error.message));
 
   await page.goto(`${BASE}/__nova_studio?panel=0`, { waitUntil: "domcontentloaded" });
+  // The library lives in the Elements view (the Explorer is the default side bar).
+  await page.locator("#ab-elements").click();
   const frame = page.frameLocator("#preview-frame");
   await expect(frame.locator("text=Edit me")).toBeVisible({ timeout: 20_000 });
 
