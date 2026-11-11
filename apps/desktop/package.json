@@ -16,6 +16,6 @@
     "update:host": "node scripts/serve-update-manifest.mjs"
   },
   "devDependencies": {
-    "@tauri-apps/cli": "^2.0.0"
+    "@tauri-apps/cli": "^2.12.4"
   }
 }

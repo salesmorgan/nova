@@ -111,6 +111,20 @@ console.log('OK');
 
 ## 7. Authenticode (the installer binaries themselves)
 
+### 7.0 Toolchain requirements (Windows)
+
+- Build the desktop shell with the **MSVC** toolchain
+  (`rustup default stable-x86_64-pc-windows-msvc`). The GNU toolchain's
+  `windres` fails on repository paths containing spaces (e.g.
+  `Downloads\my own techstack`); MSVC uses `rc.exe` and is unaffected.
+- Verified locally (2026-11-11): `node scripts/build-installer.mjs --unsigned`
+  from `apps/desktop` produces both bundles —
+  `Nova_0.1.0_x64_en-US.msi` (43.75 MiB) and
+  `Nova_0.1.0_x64-setup.exe` (30.37 MiB) — with the self-contained runtime
+  (bundled Node 24 + sidecar, SHA-256 pinned in `runtime/runtime.json`).
+
+### 7.1 Signing
+
 The update channel protects *delivery*; the installer binaries are separately
 signed with Authenticode so SmartScreen and the OS trust the file:
 
