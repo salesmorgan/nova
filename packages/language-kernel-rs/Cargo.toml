@@ -26,6 +26,10 @@ addon = ["dep:napi", "dep:napi-derive"]
 
 [dependencies]
 sha2 = "0.10"
+base64 = "0.21"
+# The font downloader (the fonts/add network slice): Google Fonts CSS +
+# woff2 fetches, self-hosted into the project's assets.
+reqwest = { version = "0.12", default-features = false, features = ["native-tls"] }
 # The napi-rs bridge: `load_node.rs` exports tokenize/parse to Node.
 # Building the addon requires the napi-rs CLI (`pnpm build:kernel-addon`);
 # without it this is just an unused dependency of the rlib.

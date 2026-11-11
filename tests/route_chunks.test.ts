@@ -259,6 +259,7 @@ function missingArtifactFilesOf(dir: string, manifest: ReturnType<typeof readBui
 
 interface NavHarness {
   window: Record<string, any>;
+  document: Record<string, any>;
   calls: string[];
   events: { type: string; detail: any }[];
   fail: (url: string) => void;
@@ -332,6 +333,7 @@ function navigationHarness(fragments: Record<string, string>): NavHarness {
 
   return {
     window: windowStub,
+    document: documentStub,
     calls,
     events,
     fail: (url) => failures.add(url),
@@ -407,5 +409,41 @@ describe("route splitting: the runtime", () => {
     await tick();
 
     expect(runtime.window.__nova_state.counter).toBe(9);
+  });
+
+  it("runs the swap inside a view transition when the browser has one", async () => {
+    const runtime = navigationHarness({
+      "routes/about.11111111.html": "<p>About page</p>",
+    });
+    runtime.window.__nova_routes = {
+      "/about": { src: "routes/about.11111111.html", loads: {}, state: {} },
+    };
+    const transitions: unknown[] = [];
+    runtime.document.startViewTransition = (apply: () => void) => {
+      transitions.push(apply);
+      apply();
+      return { finished: Promise.resolve() };
+    };
+
+    runtime.window.__nova_navigate("/about", true);
+    await tick();
+
+    expect(transitions).toHaveLength(1);
+    expect(runtime.events.some((e) => e.type === "nova:navigated")).toBe(true);
+  });
+
+  it("swaps synchronously when the browser has no view transitions", async () => {
+    const runtime = navigationHarness({
+      "routes/about.11111111.html": "<p>About page</p>",
+    });
+    runtime.window.__nova_routes = {
+      "/about": { src: "routes/about.11111111.html", loads: {}, state: {} },
+    };
+
+    runtime.window.__nova_navigate("/about", true);
+    await tick();
+
+    expect(runtime.document.startViewTransition).toBeUndefined();
+    expect(runtime.events.some((e) => e.type === "nova:navigated")).toBe(true);
   });
 });

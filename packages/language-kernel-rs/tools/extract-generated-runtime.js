@@ -113,6 +113,7 @@ const specs = [
   ["const liveReloadScript = options.enableLiveReload", "LIVE_RELOAD_SCRIPT"],
   ["const studioBridgeScript = options.enableStudioBridge", "STUDIO_BRIDGE_SCRIPT"],
   ["const islandsRuntimeScript = bodyHtml.indexOf(\"data-nova-widget-src\") >= 0", "ISLANDS_RUNTIME_SCRIPT"],
+  ["const mediaRuntimeScript = `", "MEDIA_RUNTIME_SCRIPT"],
   ["const reactivityScript = hasReactivity", "REACTIVITY_RUNTIME_BODY"],
   ["const actionDispatcherScript = `", "ACTION_DISPATCHER_SCRIPT"],
   ["export const FLAG_RUNTIME_SCRIPT = `", "FLAG_RUNTIME_SCRIPT"],

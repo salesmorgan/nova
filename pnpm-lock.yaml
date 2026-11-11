@@ -143,7 +143,23 @@ importers:
         specifier: ^5.8.0
         version: 5.9.3
 
+  packages/metrics:
+    devDependencies:
+      typescript:
+        specifier: ^5.8.0
+        version: 5.9.3
+
   packages/motion:
+    dependencies:
+      '@nova/diagnostics':
+        specifier: workspace:*
+        version: link:../diagnostics
+    devDependencies:
+      typescript:
+        specifier: ^5.8.0
+        version: 5.9.3
+
+  packages/plugins:
     dependencies:
       '@nova/diagnostics':
         specifier: workspace:*
@@ -202,9 +218,15 @@ importers:
       '@nova/media':
         specifier: workspace:*
         version: link:../media
+      '@nova/metrics':
+        specifier: workspace:*
+        version: link:../metrics
       '@nova/motion':
         specifier: workspace:*
         version: link:../motion
+      '@nova/plugins':
+        specifier: workspace:*
+        version: link:../plugins
       '@nova/project-model':
         specifier: workspace:*
         version: link:../project-model

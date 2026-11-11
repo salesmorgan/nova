@@ -20,7 +20,9 @@
       "@nova/language": ["packages/language/src/index.ts"],
       "@nova/web-engine": ["packages/web-engine/src/index.ts"],
       "@nova/testing": ["packages/testing/src/index.ts"],
-      "@nova/cli": ["packages/cli/src/index.ts"]
+      "@nova/cli": ["packages/cli/src/index.ts"],
+      "@nova/plugins": ["packages/plugins/src/index.ts"],
+      "@nova/metrics": ["packages/metrics/src/index.ts"]
     }
   },
   "include": ["tests/**/*.ts"]

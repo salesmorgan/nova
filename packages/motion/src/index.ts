@@ -496,6 +496,92 @@ export function parseAnimationNames(value: string | number | boolean | undefined
     );
 }
 
+// ---------------------------------------------------------------------------
+// Spring easing (the motion model gains a spring)
+// ---------------------------------------------------------------------------
+
+/** The parameters a `spring(...)` easing carries. */
+export interface SpringParams {
+  /** Stiffness (the pull toward the target). Default 170. */
+  tension: number;
+  /** Damping (how quickly the oscillation dies). Default 26. */
+  friction: number;
+  /** Inertia. Default 1. */
+  mass: number;
+}
+
+const SPRING_EASING_RE = /^spring\(\s*([0-9.]+)\s*(?:,\s*([0-9.]+)\s*(?:,\s*([0-9.]+)\s*)?)?\)$/;
+
+/** Parses an `spring(tension, friction, mass)` easing string; undefined otherwise. */
+export function parseSpringEasing(easing: string | undefined): SpringParams | undefined {
+  if (!easing) return undefined;
+  const m = SPRING_EASING_RE.exec(easing.trim());
+  if (!m) return undefined;
+  const tension = parseFloat(m[1]);
+  const friction = m[2] !== undefined ? parseFloat(m[2]) : 26;
+  const mass = m[3] !== undefined ? parseFloat(m[3]) : 1;
+  if (!Number.isFinite(tension) || !Number.isFinite(friction) || !Number.isFinite(mass)) return undefined;
+  if (tension <= 0 || friction < 0 || mass <= 0) return undefined;
+  return { tension, friction, mass };
+}
+
+/**
+ * Samples the unit step response of a damped harmonic oscillator (the
+ * physics spring) with semi-implicit Euler over `durationMs`. The samples
+ * are the easing's progress at equal time steps; an underdamped spring
+ * overshoots past 1 and settles back.
+ */
+export function springSamples(params: SpringParams, durationMs = 800, sampleCount = 48): number[] {
+  const tension = Math.min(params.tension, 100000);
+  const friction = Math.max(params.friction, 0);
+  const mass = Math.min(Math.max(params.mass, 0.01), 1000);
+  const dt = Math.max(durationMs, 1) / 1000 / sampleCount;
+  // A stiff damper makes the naive step explode (friction*dt/m > 1); the
+  // integration is substepped until every substep is stable.
+  const maxStep = (0.5 * mass) / (friction + tension * dt * 0.25 + 1e-9);
+  const substeps = Math.max(1, Math.ceil(dt / Math.min(dt, Math.max(maxStep, 1e-6))));
+  const step = dt / substeps;
+  let x = 0;
+  let v = 0;
+  const out: number[] = [0];
+  for (let i = 0; i < sampleCount; i += 1) {
+    for (let s = 0; s < substeps; s += 1) {
+      // Semi-implicit Euler: velocity first, then position — deterministic.
+      v += (tension * (1 - x) - friction * v) * (step / mass);
+      x += v * step;
+    }
+    out.push(x);
+  }
+  // The easing must land exactly on its target whatever the parameters.
+  out[out.length - 1] = 1;
+  return out;
+}
+
+/** A sampled easing as the CSS/WAAPI `linear(...)` timing function. */
+export function springToLinearEasing(params: SpringParams, durationMs = 800, sampleCount = 48): string {
+  const samples = springSamples(params, durationMs, sampleCount);
+  const stops = samples.map((s) => `${Math.round(s * 10000) / 100}%`);
+  return `linear(${stops.join(", ")})`;
+}
+
+/**
+ * The animation's timing function for CSS and WAAPI: a `spring(...)`
+ * easing becomes a sampled `linear(...)`; anything else passes through.
+ */
+export function resolveAnimationEasing(
+  easing: string | undefined,
+  durationMs = 800
+): string {
+  const spring = parseSpringEasing(easing);
+  if (spring) return springToLinearEasing(spring, durationMs);
+  return easing || "ease";
+}
+
+/** True when the easing string is a spring() spec (kept verbatim in output). */
+export function isSpringEasing(easing: string | undefined): boolean {
+  return parseSpringEasing(easing) !== undefined;
+}
+
 function toMs(value: number | string | undefined, fallback = 0): number {
   if (value === undefined) return fallback;
   if (typeof value === "number") return value >= 0 ? value : fallback;
@@ -527,7 +613,7 @@ function animationShorthand(anim: AnimationDef): string {
   const parts = [
     keyframesName(anim.name),
     duration,
-    anim.easing || "ease",
+    resolveAnimationEasing(anim.easing, toMs(anim.duration, 800)),
     `${delay}ms`,
     iterations,
     anim.direction || "normal",
@@ -553,7 +639,9 @@ export function compileMotionToCss(motion: MotionDocument | undefined): string {
       const decls = Object.entries(kf.properties)
         .map(([p, v]) => `${p}: ${sanitizeCssValue(v)}`)
         .join("; ");
-      const easing = kf.easing ? `animation-timing-function: ${sanitizeCssValue(kf.easing)}; ` : "";
+      const easing = kf.easing
+        ? `animation-timing-function: ${sanitizeCssValue(resolveAnimationEasing(kf.easing, toMs(anim.duration, 800)))}; `
+        : "";
       frames.push(`${offsetToPercent(kf.offset)} { ${easing}${decls} }`);
     }
     blocks.push(`@keyframes ${keyframesName(anim.name)} { ${frames.join(" ")} }`);
@@ -611,16 +699,17 @@ export function compileMotionToWaapi(motion: MotionDocument | undefined): Record
   const out: Record<string, WaapiAnimationConfig> = {};
   if (!motion) return out;
   for (const anim of motion.animations) {
+    const durationMs = toMs(anim.duration, 800);
     out[anim.name] = {
       keyframes: anim.keyframes.map((kf) => ({
         offset: typeof kf.offset === "number" ? kf.offset : kf.offset === "from" ? 0 : kf.offset === "to" ? 1 : parseFloat(kf.offset) / 100,
-        easing: kf.easing,
+        easing: kf.easing ? resolveAnimationEasing(kf.easing, durationMs) : undefined,
         properties: kf.properties,
       })),
       options: {
-        duration: toMs(anim.duration, 0),
+        duration: durationMs,
         delay: toMs(anim.delay, 0),
-        easing: anim.easing || "ease",
+        easing: resolveAnimationEasing(anim.easing, durationMs),
         iterations: anim.iterations ?? 1,
         direction: anim.direction || "normal",
         fill: anim.fill || "none",

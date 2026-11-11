@@ -55,6 +55,9 @@ media_fixes*
 
 # Agent orchestration scratch (BRIEFING/DISPATCH/handoff notes)
 .agents/
+# Old milestone-review archive (kept out of the repo; a local copy sits in the
+# session temp dir if it is ever needed again)
+_agents_teamwork_archive/
 
 # VS Code extension build output (rebuild with editors/vscode/package.json)
 editors/vscode/out/

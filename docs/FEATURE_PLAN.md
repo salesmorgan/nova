@@ -50,6 +50,8 @@ not direction**.
 | Runtime conditionals and repeats over loaded state (`if`/`else`, `for`), with escaped values | **Built** | GAP-APP-01, `tests/app_runtime.test.ts` |
 | Component SDK surface (`defineComponent`, registry) | **Built** | `packages/project-model/src/component-sdk.ts` |
 | Component SDK slots + prop defaults (`resolve()`, `data-nova-slot`) | **Built** | `component-sdk.ts` + `@nova/web-engine` expansion |
+| Plugin framework + sandboxed runtime | **Built** | `@nova/plugins` (spec/validation/bridge/dispatch: the SDK derives `PluginSpec`s from runtime manifests) + `PluginHost` (worker execution, capability checks `NOVA-EXT-8002`) |
+| Plugin page surface | **Built** | declarative `contributes.components` → `nova:sdk/<Name>` graph entries (declared `packages` only, opt-in); page→worker calls via `load("plugin:<pkg>.<op>")` → `POST /__nova_api/plugin/call` (`plugin:` sources exempt from `NOVA-PROJ-3006`); hot-reload SSE (`/__nova_api/plugin/hot-reload`) + the SDK sink registry both driven by asset events; plugin auto-discovery (`/__nova_api/plugins` serves the runtime + SDK views) |
 | Security foundation docs + runtime safeguards | **Built** | `GAP-SEC-01/02` |
 | Recovery journal / crash-safe writes | **Built** | `GAP-RT-03` |
 
@@ -307,12 +309,22 @@ Rules (non-negotiable):
 - **Plugs in:** `onnxruntime-node`, MED-01, the MediaEngine governor, the asset
   manager.
 
-### 3.7 `GAP-AI-01` — AI editing (structured operations)
+### 3.7 `GAP-AI-01` — AI editing (structured operations) — **IMPORTANT, planned for a future update**
+
+> Deliberately deferred, not dropped: this is one of the platform's flagship
+> differentiators and stays at the top of the backlog. It plugs into the
+> already-shipped document journal (§5d) and diagnostics with no rework.
+
 - **Build:** provider adapters (OpenAI / Anthropic / Ollama / llama.cpp) that **only emit your atomic operations**: prompt → JSON op list → validate against the schema → render a diff → accept/reject/rollback. The core works offline with a deterministic fallback.
 - **Use:** "Make this a pricing page" → Nova proposes operations → review the diff → apply; every change is undoable.
 - **Plugs in:** the operations engine, `@nova/diagnostics` (validation), any LLM provider, local Ollama.
 
-### 3.8 `GAP-AI-02` — Text-to-video
+### 3.8 `GAP-AI-02` — Text-to-video — **IMPORTANT, planned for a future update**
+
+> Deliberately deferred, not dropped: it reuses AI-01's job-queue
+> infrastructure and MED-02, so it is a thin orchestration layer on shipped
+> parts. Kept as an important roadmap item.
+
 - **Build:** orchestrate an external generator (Replicate/Runway/Pika) or local (ComfyUI + AnimateDiff/SVD), then hand the result to MED-02 for transcode/compress, then insert as an asset; job queue + progress.
 - **Use:** "8-second looping hero video of clouds" → job → preview → insert.
 - **Plugs in:** provider APIs, MED-02, the asset manager, AI-01's job infrastructure.
@@ -337,10 +349,14 @@ Rules (non-negotiable):
   <package>` takes it away again. A package that cannot be resolved is reported
   as **`NOVA-EXT-8001`** — the code that was reserved when DIAG-07 audited the
   catalog.
-- **Phase 2 (the permission model):** the capability manifest, the approval store
-  and the sandboxed bridge - a plugin runs in a worker and every privileged call
-  is checked against the approved capabilities (`NOVA-EXT-8002`). Nothing from a
-  package is *executed* yet: this phase installs, it does not run.
+- **Phase 2 (the permission model — done):** the capability manifest, the
+  approval store (`nova.toml` grants) and the sandboxed bridge. A plugin runs
+  in a **worker**; every privileged call (`fs.read`, `network.fetch`) is checked
+  against the approved capabilities (`NOVA-EXT-8002` when refused), and a read
+  stays inside the project whatever the grant says. The page and the worker
+  meet at `POST /__nova_api/plugin/call` and the `load("plugin:<pkg>.<op>")`
+  data-source scheme; declarative `contributes.components` register into the
+  project graph as `nova:sdk/<Name>` entries for the declared packages.
 
 ### 3.11 `GAP-APP-01` — The app layer (data, forms, API calls) — **Phase 1 done**
 - **Build:** let a compiled page call an API of its own: a state declares a

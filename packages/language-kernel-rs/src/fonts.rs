@@ -242,3 +242,349 @@ pub fn font_catalog_json(installed: &[String]) -> Vec<Value> {
         })
         .collect()
 }
+
+// ---------------------------------------------------------------------------
+// The font downloader (the TS `font-download.ts` port, slice 7)
+// ---------------------------------------------------------------------------
+
+/// A file-safe name for a family: "Playfair Display" -> "playfair-display".
+pub fn font_slug(family: &str) -> String {
+    let mut slug = String::new();
+    let mut last_sep = false;
+    for ch in family.trim().chars() {
+        if ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch.is_ascii_uppercase() {
+            slug.push(ch.to_ascii_lowercase());
+            last_sep = false;
+        } else if !last_sep {
+            slug.push('-');
+            last_sep = true;
+        }
+    }
+    while slug.starts_with('-') {
+        slug.remove(0);
+    }
+    while slug.ends_with('-') {
+        slug.pop();
+    }
+    slug
+}
+
+/// The catalog entry for a family name (TS `findNovaFontFamily`).
+pub fn find_nova_font_family(name: &str) -> Option<&'static Family> {
+    let wanted = name.trim().to_ascii_lowercase();
+    nova_font_catalog()
+        .into_iter()
+        .find(|font| font.family.to_ascii_lowercase() == wanted)
+}
+
+/// The Google Fonts host (the `NOVA_FONT_FETCH_BASE` env only swaps it in
+/// the kernel's socket suite — the TS suite injects its fetchImpl on the
+/// same code path; the shipped flow always uses the real host).
+const GOOGLE_FONTS_BASE: &str = "https://fonts.googleapis.com";
+
+/// The browser UA Google Fonts keys its woff2 delivery on.
+const BROWSER_UA: &str =
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36";
+
+fn fetch_url_for(url: &str) -> String {
+    let Ok(base) = std::env::var("NOVA_FONT_FETCH_BASE") else {
+        return url.to_string();
+    };
+    if base.is_empty() {
+        return url.to_string();
+    }
+    let trimmed = base.trim_end_matches('/');
+    if let Some(rest) = url.strip_prefix(GOOGLE_FONTS_BASE) {
+        format!("{trimmed}{rest}")
+    } else if url.starts_with("https://") {
+        // The @font-face URLs come from the stylesheet byte-for-byte (the TS
+        // fetchImpl follows them into the mock too); rewrite the whole host
+        // onto the fetch base, not just the Google one.
+        let Some(slash) = url[8..].find('/') else {
+            return trimmed.to_string();
+        };
+        format!("{trimmed}{}", &url[8 + slash..])
+    } else {
+        url.to_string()
+    }
+}
+
+/// The CSS request for a family (TS `googleFontsCssUrl`).
+pub fn google_fonts_css_url(family: &str, weights: Option<&[u16]>, styles: &[&str]) -> String {
+    let name = family.trim().replace(char::is_whitespace, "+");
+    let axis = if styles.len() > 1 {
+        let mut parts = Vec::new();
+        for _style in styles {
+            let list = weights
+                .filter(|w| !w.is_empty())
+                .map(|w| {
+                    w.iter()
+                        .map(|n| n.to_string())
+                        .collect::<Vec<_>>()
+                        .join(";")
+                })
+                .unwrap_or_default();
+            parts.push(format!("ital,wght{list}"));
+        }
+        parts.join(",")
+    } else {
+        let weights_part = weights
+            .filter(|w| !w.is_empty())
+            .map(|w| {
+                w.iter()
+                    .map(|n| n.to_string())
+                    .collect::<Vec<_>>()
+                    .join(";")
+            })
+            .unwrap_or_default();
+        format!("wght@{weights_part}")
+    };
+    format!("{GOOGLE_FONTS_BASE}/css2?family={name}:{axis}&display=swap")
+}
+
+/// The woff2 face in one `@font-face` block.
+pub struct FontFace {
+    pub url: String,
+    pub weight: String,
+    pub style: String,
+}
+
+/// The woff2 URLs in a Google Fonts stylesheet (TS `parseFontFaceUrls`).
+pub fn parse_font_face_urls(css: &str) -> Vec<FontFace> {
+    let mut faces = Vec::new();
+    for block in css.split("@font-face").skip(1) {
+        let Some(url) = find_woff2_url(block) else { continue };
+        let weight = match_css_property(block, "font-weight");
+        let style = match_css_property(block, "font-style");
+        faces.push(FontFace {
+            url,
+            weight: weight.unwrap_or_else(|| "400".to_string()),
+            style: style.unwrap_or_else(|| "normal".to_string()),
+        });
+    }
+    faces
+}
+
+/// The `url(…woff2)` capture, when present (the TS
+/// `/url\((https:\/\/[^)]+\.woff2)\)/` regex; `http://` is accepted too so
+/// the socket suite's mock origin is followed the same way the TS fetch
+/// follows it).
+fn find_woff2_url(block: &str) -> Option<String> {
+    let idx = block.find("url(http")?;
+    let rest = &block[idx + 4..];
+    let end = rest.find(')')?;
+    let url = &rest[..end];
+    if url.ends_with(".woff2") {
+        Some(url.to_string())
+    } else {
+        None
+    }
+}
+
+/// The `font-weight:` / `font-style:` capture of the TS regexes.
+fn match_css_property(block: &str, property: &str) -> Option<String> {
+    let idx = block.find(property)?;
+    let after = block[idx + property.len()..].strip_prefix(':')?;
+    let after = after.trim_start();
+    let end = after.find([';', '}'])?;
+    Some(after[..end].trim().to_string())
+}
+
+/// The family name in a Google Fonts stylesheet (TS `parseFontFamily`).
+pub fn parse_font_family(css: &str) -> Option<String> {
+    let idx = css.find("font-family:")?;
+    let after = css[idx + "font-family:".len()..].trim_start();
+    let after = after.strip_prefix('\'')?;
+    let end = after.find('\'')?;
+    Some(after[..end].to_string())
+}
+
+/// The exact `f.style === "normal" && f.weight === String(weight)` match.
+fn face_matches(face: &FontFace, weight: u16) -> bool {
+    face.style == "normal" && face.weight == weight.to_string()
+}
+
+/// `downloadFontFile`'s result record.
+pub struct DownloadResult {
+    pub ok: bool,
+    pub family: String,
+    pub source: String,
+    pub bytes: u64,
+    pub error: Option<String>,
+}
+
+fn download_error(family: &str, message: impl Into<String>) -> DownloadResult {
+    DownloadResult {
+        ok: false,
+        family: family.to_string(),
+        source: String::new(),
+        bytes: 0,
+        error: Some(message.into()),
+    }
+}
+
+async fn http_get(url: &str) -> Result<(u16, Vec<u8>), String> {
+    let response = reqwest::Client::new()
+        .get(fetch_url_for(url))
+        .header("User-Agent", BROWSER_UA)
+        .send()
+        .await
+        .map_err(|err| err.to_string())?;
+    let status = response.status().as_u16();
+    let body = response.bytes().await.map_err(|err| err.to_string())?;
+    Ok((status, body.to_vec()))
+}
+
+/// Download a family and store it in the project's assets — the exact TS
+/// `downloadFontFile` flow: catalog match -> stylesheet -> the normal-style
+/// face for the weight (else the first face) -> the woff2 file -> self-hosted
+/// `<root>/assets/fonts` storage.
+pub async fn download_font_file(
+    project_dir: &std::path::Path,
+    family: &str,
+    weight: Option<u16>,
+) -> DownloadResult {
+    let family = family.trim();
+    if family.is_empty() {
+        return download_error("", "A family name is required.");
+    }
+    let known = find_nova_font_family(family);
+    let weight = weight.filter(|w| *w > 0).unwrap_or(400);
+    let styles: Vec<&str> = match known {
+        Some(entry) => entry.styles.to_vec(),
+        None => vec!["normal"],
+    };
+
+    let (status, css_bytes) = match http_get(&google_fonts_css_url(
+        known.map(|entry| entry.family).unwrap_or(family),
+        Some(&[weight]),
+        &styles,
+    ))
+    .await
+    {
+        Ok(pair) => pair,
+        Err(message) => {
+            return download_error(family, format!("Could not fetch the font '{family}': {message}"))
+        }
+    };
+    if !(200..300).contains(&status) {
+        return download_error(family, format!("Could not fetch the font '{family}' (HTTP {status})."));
+    }
+    let Ok(css) = String::from_utf8(css_bytes) else {
+        return download_error(
+            family,
+            format!("Could not fetch the font '{family}': the stylesheet is not UTF-8."),
+        );
+    };
+
+    let real_family = parse_font_family(&css)
+        .unwrap_or_else(|| known.map(|entry| entry.family).unwrap_or(family).to_string());
+    let faces = parse_font_face_urls(&css);
+    let Some(face) = faces
+        .iter()
+        .find(|f| face_matches(f, weight))
+        .or_else(|| faces.first())
+    else {
+        return download_error(
+            &real_family,
+            format!("The font '{family}' was found, but it has no downloadable file."),
+        );
+    };
+
+    let (status, woff2) = match http_get(&face.url).await {
+        Ok(pair) => pair,
+        Err(message) => {
+            return download_error(&real_family, format!("Could not download the font file: {message}"))
+        }
+    };
+    if !(200..300).contains(&status) {
+        return download_error(&real_family, format!("Could not download the font file (HTTP {status})."));
+    }
+    if woff2.is_empty() {
+        return download_error(&real_family, "The downloaded font file was empty.");
+    }
+
+    let assets_dir = project_dir.join("assets").join("fonts");
+    let _ = std::fs::create_dir_all(&assets_dir);
+    let file_name = format!("{}-{}.woff2", font_slug(&real_family), weight);
+    let bytes_len = woff2.len() as u64;
+    if std::fs::write(assets_dir.join(&file_name), &woff2).is_err() {
+        return download_error(&real_family, "The font file could not be written.");
+    }
+
+    DownloadResult {
+        ok: true,
+        family: real_family,
+        source: format!("assets/fonts/{file_name}"),
+        bytes: bytes_len,
+        error: None,
+    }
+}
+
+/// Point the manifest at a self-hosted font (the TS `addFontToManifest`).
+pub fn add_font_to_manifest(
+    project_dir: &std::path::Path,
+    family: &str,
+    source: &str,
+    weights: &[u16],
+) -> Result<(), String> {
+    let manifest_path = project_dir.join("nova.project.json");
+    if !manifest_path.exists() {
+        return Err("No nova.project.json found.".to_string());
+    }
+    let Ok(raw) = std::fs::read_to_string(&manifest_path) else {
+        return Err("Could not read the manifest.".to_string());
+    };
+    let mut manifest: Value = match serde_json::from_str(&raw) {
+        Ok(manifest) => manifest,
+        Err(err) => return Err(format!("Could not read the manifest: {err}")),
+    };
+    let settings = manifest
+        .as_object_mut()
+        .expect("manifest object")
+        .entry("settings")
+        .or_insert_with(|| json!({}));
+    let fonts = settings
+        .as_object_mut()
+        .expect("settings object")
+        .entry("fonts")
+        .or_insert_with(|| json!([]));
+    if !fonts.is_array() {
+        *fonts = json!([]);
+    }
+    let entry = json!({
+        "family": family,
+        "source": source,
+        "weights": weights.iter().collect::<Vec<_>>(),
+        "style": "normal",
+        "display": "swap",
+    });
+    let mut list = fonts.as_array().cloned().unwrap_or_default();
+    let existing = list.iter().position(|font| {
+        font.get("family")
+            .and_then(|f| f.as_str())
+            .map(|f| f == family)
+            .unwrap_or(false)
+    });
+    match existing {
+        Some(pos) => {
+            let mut update = list[pos].as_object().cloned().unwrap_or_default();
+            if let Value::Object(entry_obj) = &entry {
+                for (k, v) in entry_obj {
+                    update.insert(k.clone(), v.clone());
+                }
+            }
+            list[pos] = Value::Object(update);
+        }
+        None => list.push(entry),
+    }
+    *fonts = Value::Array(list);
+    std::fs::write(
+        &manifest_path,
+        format!(
+            "{}\n",
+            serde_json::to_string_pretty(&manifest).ok().unwrap_or_default()
+        ),
+    )
+    .map_err(|err| format!("Could not write the manifest: {err}"))
+}

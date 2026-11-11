@@ -133,6 +133,52 @@ describe("Studio API: /__nova_api/assets import & remove", () => {
   });
 });
 
+describe("Studio API: /__nova_api/media list & upload", () => {
+  function post(pathname: string, payload: unknown): Promise<Response> {
+    return fetch(`http://127.0.0.1:${PORT}${pathname}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+  }
+
+  it("lists media files from assets/media", async () => {
+    const mediaDir = path.join(dir, "assets", "media");
+    fs.mkdirSync(mediaDir, { recursive: true });
+    fs.writeFileSync(path.join(mediaDir, "clip.mp4"), "0123456789");
+    const res = await fetch(`http://127.0.0.1:${PORT}/__nova_api/media`);
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as any;
+    expect(body.success).toBe(true);
+    expect(body.media).toEqual([{ name: "clip.mp4", size: 10, kind: "media" }]);
+  });
+
+  it("uploads a base64 file into assets/media", async () => {
+    const res = await post("/__nova_api/media/upload", {
+      name: "hello.txt",
+      dataBase64: Buffer.from("media-bytes").toString("base64"),
+    });
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as any;
+    expect(body.success).toBe(true);
+    expect(body.name).toBe("hello.txt");
+    expect(body.size).toBe(11);
+    expect(fs.readFileSync(path.join(dir, "assets", "media", "hello.txt"), "utf8")).toBe("media-bytes");
+  });
+
+  it("rejects an upload without a name", async () => {
+    const res = await post("/__nova_api/media/upload", { dataBase64: "aGk=" });
+    expect(res.status).toBe(400);
+    expect((await res.json()).error).toMatch(/name/);
+  });
+
+  it("rejects an upload without dataBase64", async () => {
+    const res = await post("/__nova_api/media/upload", { name: "x.png" });
+    expect(res.status).toBe(400);
+    expect((await res.json()).error).toMatch(/dataBase64/);
+  });
+});
+
 describe("Studio API: /__nova_api/media/extract-frame", () => {
   it("rejects a missing sourcePath", async () => {
     const res = await fetch(`http://127.0.0.1:${PORT}/__nova_api/media/extract-frame`, {

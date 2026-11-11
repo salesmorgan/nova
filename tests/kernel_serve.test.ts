@@ -3,6 +3,7 @@ import { execFileSync, spawn } from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import * as net from "node:net";
+import * as http from "node:http";
 import { Parser, Tokenizer, printNovaComponent } from "@nova/language";
 import { WebCompiler, renderStudioHtml, novaFontCatalog, STUDIO_COMPONENT_LIBRARY } from "@nova/web-engine";
 import * as crypto from "node:crypto";
@@ -167,10 +168,11 @@ interface KernelServer {
 }
 
 /** Spawn the native dev server and wait for the status endpoint. */
-async function startKernelServer(entryPath: string, extraArgs: string[]): Promise<KernelServer> {
+async function startKernelServer(entryPath: string, extraArgs: string[], extraEnv?: Record<string, string>): Promise<KernelServer> {
   const port = await freePort();
   const child = spawn(EXE, ["serve", entryPath, "--port", String(port), ...extraArgs], {
     stdio: ["ignore", "ignore", "ignore"],
+    env: extraEnv ? { ...process.env, ...extraEnv } : process.env,
   });
   const deadline = Date.now() + 15_000;
   while (Date.now() < deadline && child.exitCode === null) {
@@ -1374,3 +1376,298 @@ describe.skipIf(!kernelReady)("the kernel export endpoint mirrors the TS export 
   });
 });
 
+
+describe.skipIf(!kernelReady)("the kernel fonts/add endpoint self-hosts downloaded fonts", () => {
+  let dir: string;
+  let server: KernelServer;
+  let token: string;
+  let mock: { server: import("node:http").Server; port: number };
+  const woff2Bytes = "woff2-bytes";
+
+  beforeAll(async () => {
+    dir = fs.mkdtempSync(path.join(process.env.TEMP ?? process.cwd(), "nova-fonts-"));
+    const project = path.join(dir, "project");
+    fs.mkdirSync(project, { recursive: true });
+    fs.writeFileSync(
+      path.join(project, "App.nv"),
+      'component App { render { view { text(content: "Hi") } } }'
+    );
+    fs.writeFileSync(
+      path.join(project, "nova.project.json"),
+      JSON.stringify({ name: "Fonts", entry: "App.nv", routes: {} }, null, 2)
+    );
+    mock = await new Promise((resolve) => {
+      const srv = http.createServer((req, res) => {
+        const url = req.url ?? "";
+        if (url.startsWith("/css2")) {
+          const css = [
+            "@font-face {",
+            "  font-family: 'Mock Serif';",
+            "  font-style: italic;",
+            "  font-weight: 400;",
+            `  src: url(http://127.0.0.1:${(srv.address() as { port: number }).port}/files/italic.woff2) format('woff2');`,
+            "}",
+            "@font-face {",
+            "  font-family: 'Mock Serif';",
+            "  font-style: normal;",
+            "  font-weight: 400;",
+            `  src: url(http://127.0.0.1:${(srv.address() as { port: number }).port}/files/mock.woff2) format('woff2');`,
+            "}",
+          ].join("\n");
+          res.writeHead(200, { "Content-Type": "text/css" });
+          res.end(css);
+          return;
+        }
+        if (url.startsWith("/files/mock.woff2")) {
+          res.writeHead(200, { "Content-Type": "font/woff2" });
+          res.end(woff2Bytes);
+          return;
+        }
+        res.writeHead(200, { "Content-Type": "font/woff2" });
+        res.end(woff2Bytes);
+      });
+      srv.listen(0, "127.0.0.1", () => {
+        resolve({ server: srv, port: (srv.address() as { port: number }).port });
+      });
+    });
+    server = await startKernelServer(
+      path.join(project, "App.nv"),
+      ["--project", project, "--studio-gate"],
+      { NOVA_FONT_FETCH_BASE: `http://127.0.0.1:${mock.port}` }
+    );
+    const studio = await fetch(`http://127.0.0.1:${server.port}/__nova_studio`);
+    token = JSON.parse((await studio.text()).match(/window\.__NOVA_CAPABILITY__=("[^"]+")/)![1]) as string;
+  });
+
+  afterAll(() => {
+    server?.stop();
+    mock?.server.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  function api(name: string, body?: unknown): Promise<Response> {
+    return fetch(`http://127.0.0.1:${server.port}/__nova_api/${name}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "x-nova-capability": token },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+  }
+
+  it("is behind the capability gate", async () => {
+    const res = await fetch(`http://127.0.0.1:${server.port}/__nova_api/fonts/add`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ family: "Mock Serif" }),
+    });
+    expect(res.status).toBe(401);
+    expect(((await res.json()) as { error: string }).error).toBe("Capability token required");
+  });
+
+  it("400s an empty family before any network", async () => {
+    const res = await api("fonts/add", { family: "   " });
+    expect(res.status).toBe(400);
+    expect(((await res.json()) as { error: string }).error).toBe("family is required");
+  });
+
+  it("downloads, self-hosts and records the font", async () => {
+    const project = path.join(dir, "project");
+    const res = await api("fonts/add", { family: "Mock Serif" });
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as {
+      success: boolean;
+      family: string;
+      source: string;
+      bytes: number;
+      fonts: { family: string; source: string; weights: number[]; style: string; display: string }[];
+    };
+    expect(body.success).toBe(true);
+    expect(body.family).toBe("Mock Serif");
+    expect(body.source).toBe("assets/fonts/mock-serif-400.woff2");
+    expect(body.bytes).toBe(woff2Bytes.length);
+    expect(body.fonts).toEqual([
+      { family: "Mock Serif", source: "assets/fonts/mock-serif-400.woff2", weights: [400], style: "normal", display: "swap" },
+    ]);
+    expect(fs.readFileSync(path.join(project, "assets", "fonts", "mock-serif-400.woff2"), "utf-8")).toBe(
+      woff2Bytes
+    );
+  });
+
+  it("updates an existing entry and re-downloads the file", async () => {
+    const project = path.join(dir, "project");
+    const manifestPath = path.join(project, "nova.project.json");
+    const beforeManifest = JSON.parse(fs.readFileSync(manifestPath, "utf-8"));
+    beforeManifest.settings.fonts[0].note = "kept";
+    fs.writeFileSync(manifestPath, JSON.stringify(beforeManifest, null, 2));
+
+    const res = await api("fonts/add", { family: "Mock Serif", weight: 700 });
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { fonts: { family: string; note: string }[] };
+    expect(body.fonts).toHaveLength(1);
+    expect(body.fonts[0].note).toBe("kept");
+    expect(body.fonts[0].family).toBe("Mock Serif");
+    expect(fs.existsSync(path.join(project, "assets", "fonts", "mock-serif-700.woff2"))).toBe(true);
+  });
+
+  it("answers the TS error when the project has no manifest", async () => {
+    const orphan = fs.mkdtempSync(path.join(process.env.TEMP ?? process.cwd(), "nova-fonts-orphan-"));
+    const project = path.join(orphan, "project");
+    fs.mkdirSync(project, { recursive: true });
+    fs.writeFileSync(path.join(project, "App.nv"), 'component App { render { view { text(content: "Hi") } } }');
+    const orphanServer = await startKernelServer(path.join(project, "App.nv"), ["--project", project], {
+      NOVA_FONT_FETCH_BASE: `http://127.0.0.1:${mock.port}`,
+    });
+    try {
+      const res = await fetch(`http://127.0.0.1:${orphanServer.port}/__nova_api/fonts/add`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ family: "Mock Serif" }),
+      });
+      expect(res.status).toBe(400);
+      expect(((await res.json()) as { error: string }).error).toBe("No nova.project.json found.");
+    } finally {
+      orphanServer.stop();
+      fs.rmSync(orphan, { recursive: true, force: true });
+    }
+  });
+});
+
+describe.skipIf(!kernelReady)("the kernel serves the metrics and plugin surfaces", () => {
+  let dir: string;
+  let server: KernelServer;
+
+  beforeAll(async () => {
+    dir = fs.mkdtempSync(path.join(process.env.TEMP ?? process.cwd(), "nova-surfaces-"));
+    const project = path.join(dir, "project");
+    fs.mkdirSync(project, { recursive: true });
+    fs.writeFileSync(path.join(project, "App.nv"), 'component App { render { view { text(content: "Hi") } } }');
+    fs.writeFileSync(
+      path.join(project, "nova.project.json"),
+      JSON.stringify({ name: "Surfaces", entry: "App.nv", routes: {} }, null, 2)
+    );
+    fs.mkdirSync(path.join(project, "assets"), { recursive: true });
+    fs.writeFileSync(path.join(project, "assets", "pic.png"), "abc");
+    const pluginDir = path.join(project, "node_modules", "test-helper-plugin");
+    fs.mkdirSync(pluginDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(pluginDir, "nova.plugin.json"),
+      JSON.stringify({ entry: "worker.js", apiVersion: 1, capabilities: { fs: ["App.nv"] } })
+    );
+    server = await startKernelServer(path.join(project, "App.nv"), ["--project", project]);
+  });
+
+  afterAll(() => {
+    server?.stop();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("serves the named metrics snapshot", async () => {
+    const res = await fetch(`http://127.0.0.1:${server.port}/__nova_api/metrics`);
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { entries: { name: string; value: unknown; unit?: string }[]; timestamp: number };
+    const names = body.entries.map((e) => e.name);
+    expect(names).toContain("server.version");
+    expect(names).toContain("server.uptime");
+    expect(names).toContain("server.requests");
+    expect(names).toContain("assets.count");
+    expect(names).toContain("assets.unused");
+    expect(names).toContain("fonts.count");
+    const assets = body.entries.find((e) => e.name === "assets.count")!;
+    expect(assets.value).toBe(1);
+    expect(assets.unit).toBe("count");
+  });
+
+  it("lists the discovered plugin packages with what they declare", async () => {
+    const res = await fetch(`http://127.0.0.1:${server.port}/__nova_api/plugins`);
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as {
+      success: boolean;
+      plugins: { name: string; declared: { fs: string[]; network: string[] }; apiVersion: number }[];
+    };
+    expect(body.success).toBe(true);
+    const plugin = body.plugins.find((p) => p.name === "test-helper-plugin")!;
+    expect(plugin).toBeDefined();
+    expect(plugin.declared.fs).toEqual(["App.nv"]);
+    expect(plugin.apiVersion).toBe(1);
+  });
+
+  it("refuses a plugin worker call explicitly (501)", async () => {
+    const res = await fetch(`http://127.0.0.1:${server.port}/__nova_api/plugin/call`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ package: "test-helper-plugin", operation: "ping", args: {} }),
+    });
+    expect(res.status).toBe(501);
+    expect((await res.json()).success).toBe(false);
+  });
+});
+
+describe.skipIf(!kernelReady)("the kernel hot-reload SSE feeds asset events", () => {
+  let dir: string;
+  let server: KernelServer;
+
+  beforeAll(async () => {
+    dir = fs.mkdtempSync(path.join(process.env.TEMP ?? process.cwd(), "nova-hotreload-"));
+    const project = path.join(dir, "project");
+    fs.mkdirSync(project, { recursive: true });
+    fs.writeFileSync(path.join(project, "App.nv"), 'component App { render { view { text(content: "Hi") } } }');
+    fs.writeFileSync(
+      path.join(project, "nova.project.json"),
+      JSON.stringify({ name: "HotReload", entry: "App.nv", routes: {} }, null, 2)
+    );
+    fs.mkdirSync(path.join(project, "assets"), { recursive: true });
+    server = await startKernelServer(path.join(project, "App.nv"), ["--project", project]);
+  });
+
+  afterAll(() => {
+    server?.stop();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("streams the import and remove of an asset", async () => {
+    const EventSourceMod: any = await import("eventsource");
+    const EventSource = EventSourceMod.EventSource ?? EventSourceMod.default;
+    const es = new EventSource(`http://127.0.0.1:${server.port}/__nova_api/plugin/hot-reload`);
+    try {
+      const messages: any[] = [];
+      es.onmessage = (ev: any) => {
+        // The polyfill also surfaces comment lines as messages.
+        if (!ev.data || !String(ev.data).startsWith("{")) return;
+        try {
+          messages.push(JSON.parse(ev.data));
+        } catch {
+          // A partial frame; the next one completes it.
+        }
+      };
+
+      await fetch(`http://127.0.0.1:${server.port}/__nova_api/assets/import`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name: "pixel.png", dataBase64: Buffer.from("bytes").toString("base64") }),
+      });
+      let deadline = Date.now() + 5000;
+      while (Date.now() < deadline && !messages.some((m) => m.action === "import")) {
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      const imported = messages.find((m) => m.action === "import")!;
+      expect(imported).toBeDefined();
+      expect(imported.type).toBe("plugin-hot-reload");
+      expect(imported.pluginId).toBe("assets");
+      expect(imported.path).toBe("assets/pixel.png");
+
+      await fetch(`http://127.0.0.1:${server.port}/__nova_api/assets/remove`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ path: "assets/pixel.png" }),
+      });
+      deadline = Date.now() + 5000;
+      while (Date.now() < deadline && !messages.some((m) => m.action === "remove")) {
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      const removed = messages.find((m) => m.action === "remove")!;
+      expect(removed).toBeDefined();
+      expect(removed.path).toBe("assets/pixel.png");
+    } finally {
+      es.close();
+    }
+  });
+});

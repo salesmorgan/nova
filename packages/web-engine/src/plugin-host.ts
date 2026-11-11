@@ -78,6 +78,11 @@ export interface DiscoveredPlugin {
   declared: { fs: string[]; network: string[] };
   /** The API version the plugin was written against. */
   apiVersion: number;
+  /**
+   * The raw manifest the package ships (the bridge into the `@nova/plugins`
+   * SDK derives its author-facing PluginSpec from exactly this).
+   */
+  manifest: PluginManifest;
 }
 
 export interface PluginHostOptions {
@@ -93,6 +98,37 @@ export interface PluginHostOptions {
    * must not cost a thread). 0 keeps the worker forever (default).
    */
   workerIdleTimeoutMs?: number;
+}
+
+/**
+ * Auto-discovers the installed plugin packages of a project.
+ *
+ * It starts from the names the manifest declares, then scans the project's
+ * `node_modules` (top-level and one `@scope` level deep) for any package
+ * shipping a `nova.plugin.json`. The result is sorted and de-duplicated, so
+ * a plugin installed without being declared still surfaces in the dev
+ * server's plugin surface.
+ */
+export function discoverPluginPackageNames(projectDir: string, declared: string[] = []): string[] {
+  const names = new Set<string>(declared);
+  const nodeModules = path.resolve(projectDir, "node_modules");
+  if (fs.existsSync(nodeModules)) {
+    for (const entry of fs.readdirSync(nodeModules, { withFileTypes: true })) {
+      if (!entry.isDirectory() || entry.name.startsWith(".")) continue;
+      if (entry.name.startsWith("@")) {
+        // A scoped package lives one level deeper.
+        const scopeDir = path.join(nodeModules, entry.name);
+        for (const sub of fs.readdirSync(scopeDir, { withFileTypes: true })) {
+          if (sub.isDirectory() && fs.existsSync(path.join(scopeDir, sub.name, "nova.plugin.json"))) {
+            names.add(`${entry.name}/${sub.name}`);
+          }
+        }
+      } else if (fs.existsSync(path.join(nodeModules, entry.name, "nova.plugin.json"))) {
+        names.add(entry.name);
+      }
+    }
+  }
+  return [...names].sort();
 }
 
 /** The error a denied call raises. */
@@ -341,6 +377,7 @@ export class PluginHost {
           network: Array.isArray(manifest.capabilities?.network) ? manifest.capabilities!.network! : [],
         },
         apiVersion: typeof manifest.apiVersion === "number" ? manifest.apiVersion : PLUGIN_API_VERSION,
+        manifest,
       });
     }
     return found;

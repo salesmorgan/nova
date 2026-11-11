@@ -203,6 +203,44 @@ pub const LIVE_RELOAD_SCRIPT: &str = r##"
           morphChildren(oldNode, newNode, firstInfra);
         }
 
+        // FLIP layout animation: an element that opts in with
+        // data-nova-flip animates from its old position to its new one
+        // when the DOM around it changes. The helper snapshots the rects,
+        // runs the mutation, and animates the inverse delta back to
+        // identity (First-Last-Invert-Play). Elements without the
+        // attribute cost one querySelectorAll and nothing else.
+        function __novaFlip(mutate) {
+          var els = document.querySelectorAll('[data-nova-flip]');
+          if (!els || els.length === 0) {
+            if (mutate) mutate();
+            return;
+          }
+          var first = new Map();
+          for (var i = 0; i < els.length; i++) {
+            if (els[i] && els[i].getBoundingClientRect) {
+              try { first.set(els[i], els[i].getBoundingClientRect()); } catch (e) {}
+            }
+          }
+          if (mutate) mutate();
+          for (var j = 0; j < els.length; j++) {
+            var el = els[j];
+            var from = first.get(el);
+            if (!from || !el.getBoundingClientRect || typeof el.animate !== 'function') continue;
+            var to;
+            try { to = el.getBoundingClientRect(); } catch (e) { continue; }
+            var dx = (from.left || 0) - (to.left || 0);
+            var dy = (from.top || 0) - (to.top || 0);
+            if (Math.abs(dx) < 1 && Math.abs(dy) < 1) continue;
+            try {
+              el.animate(
+                [{ transform: 'translate(' + dx + 'px, ' + dy + 'px)' }, { transform: 'translate(0px, 0px)' }],
+                { duration: 300, easing: 'cubic-bezier(0.22, 1, 0.36, 1)' }
+              );
+            } catch (e) {}
+          }
+        }
+        window.__novaFlip = __novaFlip;
+
         function hotPatch() {
           if (patching) { queued = true; return; }
           patching = true;
@@ -215,7 +253,7 @@ pub const LIVE_RELOAD_SCRIPT: &str = r##"
             .then(function (html) {
               var next = new DOMParser().parseFromString(html, 'text/html');
               if (!next.body) throw new Error('No body in fresh preview');
-              morphNode(document.body, next.body);
+              __novaFlip(function () { morphNode(document.body, next.body); });
               restoreState(state);
               try { window.dispatchEvent(new CustomEvent('nova:repatch')); } catch (e) {}
             })
@@ -779,6 +817,68 @@ pub const ISLANDS_RUNTIME_SCRIPT: &str = r##"
       })();
     </script>"##;
 
+pub const MEDIA_RUNTIME_SCRIPT: &str = r##"
+    <script id="__nova_media_runtime">
+      (function () {
+        function vendorMissing(kind) {
+          try {
+            window.dispatchEvent(new CustomEvent("nova:" + kind + "-missing", { detail: { kind: kind, src: "/assets/vendor/" + kind + ".js" } }));
+          } catch (e) {}
+          if (window.console && console.warn) console.warn("[nova] " + kind + " animation element found but /assets/vendor/" + kind + ".js is not served (self-host it in the assets folder).");
+        }
+        function loadVendor(kind, done, fail) {
+          if (kind === "lottie" && typeof window.lottie !== "undefined") { done(); return; }
+          if (kind === "rive" && typeof window.rive !== "undefined") { done(); return; }
+          var el = document.createElement("script");
+          el.src = "/assets/vendor/" + kind + ".js";
+          el.async = true;
+          el.onload = function () { done(); };
+          el.onerror = function () { fail(); };
+          (document.head || document.body).appendChild(el);
+        }
+        function playLotties(els) {
+          for (var i = 0; i < els.length; i++) {
+            var el = els[i];
+            try {
+              window.lottie.loadAnimation({
+                container: el,
+                renderer: "svg",
+                loop: el.getAttribute("data-nova-lottie-loop") !== "false",
+                autoplay: true,
+                path: el.getAttribute("data-nova-lottie")
+              });
+            } catch (e) {}
+          }
+        }
+        function playRives(els) {
+          for (var i = 0; i < els.length; i++) {
+            var el = els[i];
+            try {
+              var canvas = document.createElement("canvas");
+              el.appendChild(canvas);
+              var layout = new window.rive.Layout({ fit: window.rive.Fit.Cover });
+              new window.rive.Rive({ src: el.getAttribute("data-nova-rive"), canvas: canvas, layout: layout, autoplay: true });
+            } catch (e) {}
+          }
+        }
+        function boot() {
+          var lotties = document.querySelectorAll("[data-nova-lottie]");
+          var rives = document.querySelectorAll("[data-nova-rive]");
+          if (lotties.length) {
+            loadVendor("lottie", function () { playLotties(lotties); }, function () { vendorMissing("lottie"); });
+          }
+          if (rives.length) {
+            loadVendor("rive", function () { playRives(rives); }, function () { vendorMissing("rive"); });
+          }
+        }
+        if (document.readyState === "loading") {
+          document.addEventListener("DOMContentLoaded", boot);
+        } else {
+          boot();
+        }
+      })();
+    </script>"##;
+
 pub const REACTIVITY_RUNTIME_BODY: &str = r##"
     <script id="__nova_reactivity">
       (() => {
@@ -939,6 +1039,48 @@ pub const REACTIVITY_RUNTIME_BODY: &str = r##"
           var entry = __novaCacheEntry(url);
           entry.keys[key] = true;
 
+          // A plugin data source, load("plugin:pkg.op"), is not a GET of a
+          // project endpoint: it POSTs to the plugin call endpoint, which
+          // runs the plugin's op in its sandboxed worker and answers
+          // { success, value } or { success, error }. The page still only
+          // ever sees JSON — the worker boundary is not crossed.
+          if (url.indexOf('plugin:') === 0) {
+            var recipe = url.slice('plugin:'.length);
+            var separator = recipe.indexOf('.');
+            var pkg = separator === -1 ? recipe : recipe.slice(0, separator);
+            var operation = separator === -1 ? '' : recipe.slice(separator + 1);
+            entry.promise = fetch('/__nova_api/plugin/call', {
+              method: 'POST',
+              headers: { accept: 'application/json', 'content-type': 'application/json' },
+              credentials: 'same-origin',
+              body: JSON.stringify({ package: pkg, operation: operation, args: {} })
+            })
+              .then(function(res) {
+                if (!res.ok) {
+                  var statusErr = new Error('The plugin call ' + url + ' failed with status ' + res.status + '.');
+                  statusErr.status = res.status;
+                  throw statusErr;
+                }
+                return res.json();
+              })
+              .then(function(answer) {
+                if (!answer || answer.success !== true) {
+                  var refused = new Error((answer && answer.error) || ('The plugin call ' + url + ' failed.'));
+                  refused.status = 400;
+                  throw refused;
+                }
+                // A plugin's value carries no project-contract guarantee; skip the check.
+                entry.controller = null;
+                __novaPublish(url, false, answer.value, null);
+              })
+              .catch(function(err) {
+                if (err && err.name === 'AbortError') return;
+                entry.controller = null;
+                __novaPublish(url, false, null, err && err.message ? err.message : String(err));
+              });
+            return entry.promise;
+          }
+
           // A request that is replaced is cancelled.
           if (entry.controller) {
             try { entry.controller.abort(); } catch (e) {}
@@ -991,6 +1133,8 @@ pub const REACTIVITY_RUNTIME_BODY: &str = r##"
           if (cursor === undefined || cursor === null || cursor === '') return false;
           var base = url || __novaLoadUrls[key] || '';
           if (!base) return false;
+          // A plugin data source answers one value; it is not paginated.
+          if (base.indexOf('plugin:') === 0) return false;
           if (base.indexOf('http://') !== 0 && base.indexOf('https://') !== 0 && base.charAt(0) !== '/') return false;
           var target = base.indexOf('{cursor}') !== -1
             ? base.split('{cursor}').join(encodeURIComponent(String(cursor)))
@@ -1359,37 +1503,49 @@ pub const REACTIVITY_RUNTIME_BODY: &str = r##"
 
         function __novaSwapRoute(route, html, info, push) {
           __novaApplyRouteState(info);
-          var holder = __novaRouteHolder();
-          var content = document.createElement('div');
-          content.setAttribute('data-nova-route-content', '');
-          content.innerHTML = html;
-          var body = document.body;
-          var keep = [];
-          for (var i = 0; i < body.children.length; i++) {
-            var child = body.children[i];
-            if (child === holder) continue;
-            // The runtime scripts have to survive the swap.
-            if (child.tagName === 'SCRIPT') {
-              keep.push(child);
-              continue;
+          // View transitions: when the browser supports them, the whole swap
+          // (DOM replacement, runtime parts, bindings) runs inside the
+          // transition, so the old and the new route cross-fade and shared
+          // elements can animate. Without support the swap is synchronous,
+          // exactly as it always was.
+          var apply = function() {
+            var holder = __novaRouteHolder();
+            var content = document.createElement('div');
+            content.setAttribute('data-nova-route-content', '');
+            content.innerHTML = html;
+            var body = document.body;
+            var keep = [];
+            for (var i = 0; i < body.children.length; i++) {
+              var child = body.children[i];
+              if (child === holder) continue;
+              // The runtime scripts have to survive the swap.
+              if (child.tagName === 'SCRIPT') {
+                keep.push(child);
+                continue;
+              }
             }
-          }
-          body.innerHTML = '';
-          if (holder) body.appendChild(holder);
-          for (var j = 0; j < keep.length; j++) body.appendChild(keep[j]);
-          body.appendChild(content);
+            body.innerHTML = '';
+            if (holder) body.appendChild(holder);
+            for (var j = 0; j < keep.length; j++) body.appendChild(keep[j]);
+            body.appendChild(content);
 
-          if (push !== false && window.history && window.history.pushState) {
-            window.history.pushState({ route: route }, '', route);
+            if (push !== false && window.history && window.history.pushState) {
+              window.history.pushState({ route: route }, '', route);
+            }
+            // The route's runtime parts (branches, repeats, bindings) follow
+            // the state, the same way the first page's do.
+            try { __novaApplyRuntimeParts(content); } catch (e) {}
+            try { __novaRefreshBindings(content, undefined); } catch (e) {}
+            window.dispatchEvent(new CustomEvent('nova:navigated', {
+              detail: { route: route },
+              bubbles: true
+            }));
+          };
+          if (typeof document.startViewTransition === 'function') {
+            document.startViewTransition(apply);
+          } else {
+            apply();
           }
-          // The route's runtime parts (branches, repeats, bindings) follow
-          // the state, the same way the first page's do.
-          try { __novaApplyRuntimeParts(content); } catch (e) {}
-          try { __novaRefreshBindings(content, undefined); } catch (e) {}
-          window.dispatchEvent(new CustomEvent('nova:navigated', {
-            detail: { route: route },
-            bubbles: true
-          }));
         }
 
         window.__nova_navigate = function(route, push) {

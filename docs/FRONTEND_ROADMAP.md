@@ -123,8 +123,18 @@ bundler, the 3D engine, the icon set) get **integrated**.
    approved is refused ✅ and reported as `NOVA-EXT-8002` ✅. The read stays
    inside the project ✅ whatever the grant says ✅. `nova plugins list` ✅
    shows what each plugin declares and what the project has approved ✅.
-   **Left:** a plugin does not contribute to the page yet ✅ - it runs, and it is
-   sandboxed ✅, but the page does not call it ✅.
+    **Also done — the plugin's page surface:** a plugin contributes to a page in two
+    ways today ✅. (1) **Declarative components** ✅ - `contributes.components` in
+    `nova.plugin.json` registers `nova:sdk/<Name>` in the project graph (an
+    explicitly declared `packages` entry is required — a component that lands on
+    every page should be an opt-in, unlike the plugin *awareness* routes that
+    auto-discover) ✅. (2) **Calls into the sandboxed worker** ✅ - the page
+    declares a data source `state x = load("plugin:<pkg>.<op>")` ✅; the compile
+    exempts `plugin:` sources from the API-contract check (`NOVA-PROJ-3006`) ✅
+    because the sandboxed worker is their coverage ✅, and the runtime `__novaFetch`
+    POSTs `/__nova_api/plugin/call` ✅ - refusals and failures resolve into the
+    usual `{ loading, data, error }` state machine ✅. The bare kernel answers
+    `501` for plugin calls by design (the worker runtime is TS-only) ✅.
 2. **SEC-04 Phase B** - the preview in its own webview, with the capability token that a compromised renderer cannot read.
 3. **Runtime env config** - the same artifact promoted from staging to production without a rebuild.
 4. **A 401 handler** - a session that expires mid-session sends the user to the login and preserves the intended URL.
@@ -215,7 +225,7 @@ bundler, the 3D engine, the icon set) get **integrated**.
 | Video (HLS/DASH) | hls.js, video.js, mux | ✅ the adaptive stream |
 | Image optimization CDN | imgix, Cloudinary | ✅ (the ladder) |
 | Fonts | - | ❌ |
-| Audio | - | ❌ |
+| Audio | - | ✅ the transcode pipeline (`POST /__nova_api/media/audio-convert`, the media router's `audio.transcode` job) + the Studio dialog |
 | 3D assets | glTF/GLB, Draco, KTX2 | ❌ |
 
 **The Studio's media menu** ✅ - the right-click menu is the same for
@@ -240,8 +250,12 @@ specific entries ✅:
 
 **To do**
 1. **Fonts** - with the metrics-based fallback (no layout shift) ✓.
-2. **Audio** - a small element and the same pipeline the video uses ✓.
-3. **3D assets** - see §7 ✓.
+2. **3D assets** - see §7 ✓.
+
+**Audio is done** (2026-11-11): a small element and the same pipeline the
+video uses — `POST /__nova_api/media/audio-convert` runs the
+`audio.transcode` job through the media router's one-governor budget, and the
+Studio has the dialog.
 
 ---
 

@@ -71,7 +71,12 @@ import { generateImageLadder, generateImagePlaceholder, generateVideoRenditions,
 import { findNovaIcon, novaIconNames } from "./icons.js";
 import { novaFontCatalog } from "./font-catalog.js";
 import { downloadFontFile, addFontToManifest } from "./font-download.js";
-import { PluginHost, discoverPluginComponents, type CapabilityResolver } from "./plugin-host.js";
+  import { PluginHost, discoverPluginComponents, discoverPluginPackageNames, type CapabilityResolver } from "./plugin-host.js";
+import type { PluginHotReloadEvent } from "@nova/plugins";
+import { registerDiscoveredPlugins } from "@nova/plugins";
+import { emitHotReloadEvent } from "@nova/plugins";
+import { installExamplePluginHooks } from "@nova/plugins";
+import { collectServerMetrics, type Metrics } from "@nova/metrics";
 import { createMediaEngine } from "@nova/media";
 import type { MediaEngine, MediaEngineStats } from "@nova/media";
 import { PipelineScheduler } from "./pipeline.scheduler.js";
@@ -2020,11 +2025,50 @@ export function collectUncoveredDataSources(
   if (contract === undefined) return [];
   const uncovered: { url: string; uri: string }[] = [];
   for (const source of sources) {
+    // A `plugin:` data source goes through the plugin call endpoint, whose
+    // coverage is the plugin's own sandboxed worker — not a project
+    // endpoint, so the contract says nothing about it by design.
+    if (source.url.startsWith("plugin:")) continue;
     if (matchContractEndpoint(contract, source.url, "GET") === undefined) {
       uncovered.push(source);
     }
   }
   return uncovered;
+}
+
+/**
+ * The data sources that declare the plugin scheme but do not name a
+ * `<package>.<operation>`: the recipe after "plugin:" has to carry one
+ * separator, so the runtime's split can address the worker and the op.
+ * An empty package name (leading separator) is refused for the same
+ * reason — the call endpoint answers "package is required".
+ */
+export function collectPluginSourceDiagnostics(
+  sources: readonly { url: string; uri: string }[]
+): Diagnostic[] {
+  const out: Diagnostic[] = [];
+  for (const source of sources) {
+    if (!source.url.startsWith("plugin:")) continue;
+    const recipe = source.url.slice("plugin:".length);
+    const separator = recipe.indexOf(".");
+    const malformed =
+      separator === -1 || separator === 0 || separator === recipe.length - 1;
+    if (!malformed) continue;
+    out.push({
+      id: `diag-plugin-source-malformed-${source.uri}-${source.url}`,
+      code: DiagnosticCodes.PROJ_INVALID_CONFIG,
+      severity: "warning",
+      impact: "advisory",
+      recovery: "continue",
+      origin: "nova-project-pipeline",
+      title: "Plugin data source is malformed",
+      message: `The data source '${source.url}' in '${source.uri}' does not name a '<package>.<operation>', so the runtime cannot call a plugin with it.`,
+      fingerprint: `fp:${DiagnosticCodes.PROJ_INVALID_CONFIG}:plugin-source:${source.uri}:${source.url}`,
+      projectRevision: 1,
+      primary: { uri: source.uri, start: 0, end: 0 },
+    });
+  }
+  return out;
 }
 
 // ---------------------------------------------------------------------------
@@ -3792,6 +3836,44 @@ export class WebCompiler {
           morphChildren(oldNode, newNode, firstInfra);
         }
 
+        // FLIP layout animation: an element that opts in with
+        // data-nova-flip animates from its old position to its new one
+        // when the DOM around it changes. The helper snapshots the rects,
+        // runs the mutation, and animates the inverse delta back to
+        // identity (First-Last-Invert-Play). Elements without the
+        // attribute cost one querySelectorAll and nothing else.
+        function __novaFlip(mutate) {
+          var els = document.querySelectorAll('[data-nova-flip]');
+          if (!els || els.length === 0) {
+            if (mutate) mutate();
+            return;
+          }
+          var first = new Map();
+          for (var i = 0; i < els.length; i++) {
+            if (els[i] && els[i].getBoundingClientRect) {
+              try { first.set(els[i], els[i].getBoundingClientRect()); } catch (e) {}
+            }
+          }
+          if (mutate) mutate();
+          for (var j = 0; j < els.length; j++) {
+            var el = els[j];
+            var from = first.get(el);
+            if (!from || !el.getBoundingClientRect || typeof el.animate !== 'function') continue;
+            var to;
+            try { to = el.getBoundingClientRect(); } catch (e) { continue; }
+            var dx = (from.left || 0) - (to.left || 0);
+            var dy = (from.top || 0) - (to.top || 0);
+            if (Math.abs(dx) < 1 && Math.abs(dy) < 1) continue;
+            try {
+              el.animate(
+                [{ transform: 'translate(' + dx + 'px, ' + dy + 'px)' }, { transform: 'translate(0px, 0px)' }],
+                { duration: 300, easing: 'cubic-bezier(0.22, 1, 0.36, 1)' }
+              );
+            } catch (e) {}
+          }
+        }
+        window.__novaFlip = __novaFlip;
+
         function hotPatch() {
           if (patching) { queued = true; return; }
           patching = true;
@@ -3804,7 +3886,7 @@ export class WebCompiler {
             .then(function (html) {
               var next = new DOMParser().parseFromString(html, 'text/html');
               if (!next.body) throw new Error('No body in fresh preview');
-              morphNode(document.body, next.body);
+              __novaFlip(function () { morphNode(document.body, next.body); });
               restoreState(state);
               try { window.dispatchEvent(new CustomEvent('nova:repatch')); } catch (e) {}
             })
@@ -4380,6 +4462,74 @@ export class WebCompiler {
     </script>`
       : "";
 
+    // Motion-gap: Lottie/Rive integration. Any element carrying
+    // `data-nova-lottie="assets/x.json"` or `data-nova-rive="assets/x.riv"`
+    // lazy-loads the project's SELF-HOSTED vendor player from
+    // /assets/vendor/... (never a CDN — CSP and privacy rule). A missing
+    // vendor file dispatches `nova:lottie-missing` / `nova:rive-missing`
+    // instead of failing silently.
+    const mediaRuntimeScript = `
+    <script id="__nova_media_runtime">
+      (function () {
+        function vendorMissing(kind) {
+          try {
+            window.dispatchEvent(new CustomEvent("nova:" + kind + "-missing", { detail: { kind: kind, src: "/assets/vendor/" + kind + ".js" } }));
+          } catch (e) {}
+          if (window.console && console.warn) console.warn("[nova] " + kind + " animation element found but /assets/vendor/" + kind + ".js is not served (self-host it in the assets folder).");
+        }
+        function loadVendor(kind, done, fail) {
+          if (kind === "lottie" && typeof window.lottie !== "undefined") { done(); return; }
+          if (kind === "rive" && typeof window.rive !== "undefined") { done(); return; }
+          var el = document.createElement("script");
+          el.src = "/assets/vendor/" + kind + ".js";
+          el.async = true;
+          el.onload = function () { done(); };
+          el.onerror = function () { fail(); };
+          (document.head || document.body).appendChild(el);
+        }
+        function playLotties(els) {
+          for (var i = 0; i < els.length; i++) {
+            var el = els[i];
+            try {
+              window.lottie.loadAnimation({
+                container: el,
+                renderer: "svg",
+                loop: el.getAttribute("data-nova-lottie-loop") !== "false",
+                autoplay: true,
+                path: el.getAttribute("data-nova-lottie")
+              });
+            } catch (e) {}
+          }
+        }
+        function playRives(els) {
+          for (var i = 0; i < els.length; i++) {
+            var el = els[i];
+            try {
+              var canvas = document.createElement("canvas");
+              el.appendChild(canvas);
+              var layout = new window.rive.Layout({ fit: window.rive.Fit.Cover });
+              new window.rive.Rive({ src: el.getAttribute("data-nova-rive"), canvas: canvas, layout: layout, autoplay: true });
+            } catch (e) {}
+          }
+        }
+        function boot() {
+          var lotties = document.querySelectorAll("[data-nova-lottie]");
+          var rives = document.querySelectorAll("[data-nova-rive]");
+          if (lotties.length) {
+            loadVendor("lottie", function () { playLotties(lotties); }, function () { vendorMissing("lottie"); });
+          }
+          if (rives.length) {
+            loadVendor("rive", function () { playRives(rives); }, function () { vendorMissing("rive"); });
+          }
+        }
+        if (document.readyState === "loading") {
+          document.addEventListener("DOMContentLoaded", boot);
+        } else {
+          boot();
+        }
+      })();
+    </script>`;
+
     const hasStores = Boolean(options.stores && Object.keys(options.stores).length > 0);
     const hasReactivity = Boolean(
       options.enableReactivity ||
@@ -4547,6 +4697,48 @@ export class WebCompiler {
           var entry = __novaCacheEntry(url);
           entry.keys[key] = true;
 
+          // A plugin data source, load("plugin:pkg.op"), is not a GET of a
+          // project endpoint: it POSTs to the plugin call endpoint, which
+          // runs the plugin's op in its sandboxed worker and answers
+          // { success, value } or { success, error }. The page still only
+          // ever sees JSON — the worker boundary is not crossed.
+          if (url.indexOf('plugin:') === 0) {
+            var recipe = url.slice('plugin:'.length);
+            var separator = recipe.indexOf('.');
+            var pkg = separator === -1 ? recipe : recipe.slice(0, separator);
+            var operation = separator === -1 ? '' : recipe.slice(separator + 1);
+            entry.promise = fetch('/__nova_api/plugin/call', {
+              method: 'POST',
+              headers: { accept: 'application/json', 'content-type': 'application/json' },
+              credentials: 'same-origin',
+              body: JSON.stringify({ package: pkg, operation: operation, args: {} })
+            })
+              .then(function(res) {
+                if (!res.ok) {
+                  var statusErr = new Error('The plugin call ' + url + ' failed with status ' + res.status + '.');
+                  statusErr.status = res.status;
+                  throw statusErr;
+                }
+                return res.json();
+              })
+              .then(function(answer) {
+                if (!answer || answer.success !== true) {
+                  var refused = new Error((answer && answer.error) || ('The plugin call ' + url + ' failed.'));
+                  refused.status = 400;
+                  throw refused;
+                }
+                // A plugin's value carries no project-contract guarantee; skip the check.
+                entry.controller = null;
+                __novaPublish(url, false, answer.value, null);
+              })
+              .catch(function(err) {
+                if (err && err.name === 'AbortError') return;
+                entry.controller = null;
+                __novaPublish(url, false, null, err && err.message ? err.message : String(err));
+              });
+            return entry.promise;
+          }
+
           // A request that is replaced is cancelled.
           if (entry.controller) {
             try { entry.controller.abort(); } catch (e) {}
@@ -4599,6 +4791,8 @@ export class WebCompiler {
           if (cursor === undefined || cursor === null || cursor === '') return false;
           var base = url || __novaLoadUrls[key] || '';
           if (!base) return false;
+          // A plugin data source answers one value; it is not paginated.
+          if (base.indexOf('plugin:') === 0) return false;
           if (base.indexOf('http://') !== 0 && base.indexOf('https://') !== 0 && base.charAt(0) !== '/') return false;
           var target = base.indexOf('{cursor}') !== -1
             ? base.split('{cursor}').join(encodeURIComponent(String(cursor)))
@@ -4967,37 +5161,49 @@ export class WebCompiler {
 
         function __novaSwapRoute(route, html, info, push) {
           __novaApplyRouteState(info);
-          var holder = __novaRouteHolder();
-          var content = document.createElement('div');
-          content.setAttribute('data-nova-route-content', '');
-          content.innerHTML = html;
-          var body = document.body;
-          var keep = [];
-          for (var i = 0; i < body.children.length; i++) {
-            var child = body.children[i];
-            if (child === holder) continue;
-            // The runtime scripts have to survive the swap.
-            if (child.tagName === 'SCRIPT') {
-              keep.push(child);
-              continue;
+          // View transitions: when the browser supports them, the whole swap
+          // (DOM replacement, runtime parts, bindings) runs inside the
+          // transition, so the old and the new route cross-fade and shared
+          // elements can animate. Without support the swap is synchronous,
+          // exactly as it always was.
+          var apply = function() {
+            var holder = __novaRouteHolder();
+            var content = document.createElement('div');
+            content.setAttribute('data-nova-route-content', '');
+            content.innerHTML = html;
+            var body = document.body;
+            var keep = [];
+            for (var i = 0; i < body.children.length; i++) {
+              var child = body.children[i];
+              if (child === holder) continue;
+              // The runtime scripts have to survive the swap.
+              if (child.tagName === 'SCRIPT') {
+                keep.push(child);
+                continue;
+              }
             }
-          }
-          body.innerHTML = '';
-          if (holder) body.appendChild(holder);
-          for (var j = 0; j < keep.length; j++) body.appendChild(keep[j]);
-          body.appendChild(content);
+            body.innerHTML = '';
+            if (holder) body.appendChild(holder);
+            for (var j = 0; j < keep.length; j++) body.appendChild(keep[j]);
+            body.appendChild(content);
 
-          if (push !== false && window.history && window.history.pushState) {
-            window.history.pushState({ route: route }, '', route);
+            if (push !== false && window.history && window.history.pushState) {
+              window.history.pushState({ route: route }, '', route);
+            }
+            // The route's runtime parts (branches, repeats, bindings) follow
+            // the state, the same way the first page's do.
+            try { __novaApplyRuntimeParts(content); } catch (e) {}
+            try { __novaRefreshBindings(content, undefined); } catch (e) {}
+            window.dispatchEvent(new CustomEvent('nova:navigated', {
+              detail: { route: route },
+              bubbles: true
+            }));
+          };
+          if (typeof document.startViewTransition === 'function') {
+            document.startViewTransition(apply);
+          } else {
+            apply();
           }
-          // The route's runtime parts (branches, repeats, bindings) follow
-          // the state, the same way the first page's do.
-          try { __novaApplyRuntimeParts(content); } catch (e) {}
-          try { __novaRefreshBindings(content, undefined); } catch (e) {}
-          window.dispatchEvent(new CustomEvent('nova:navigated', {
-            detail: { route: route },
-            bubbles: true
-          }));
         }
 
         window.__nova_navigate = function(route, push) {
@@ -6668,6 +6874,7 @@ ${scriptsBodyHtml}  ${reactivityScript}
   ${islandsRuntimeScript}
   ${studioBridgeScript}
   ${motionRuntimeScript}
+  ${mediaRuntimeScript}
   ${dialogRuntime}
   ${liveReloadScript}
   ${FLAG_RUNTIME_SCRIPT}
@@ -8775,6 +8982,9 @@ export class ProjectPipeline {
     diagnostics.push(...graphValidation.diagnostics);
 
     // A data source the contract does not cover is not checked at runtime,
+    // A plugin-scheme data source must name a package and an operation; the
+    // broader contract gap check runs next (F-19).
+    diagnostics.push(...collectPluginSourceDiagnostics(dataSources));
     // so the gap is reported (F-19).
     for (const uncovered of collectUncoveredDataSources(projectContract, dataSources)) {
       diagnostics.push({
@@ -9262,6 +9472,9 @@ export class ProjectPipeline {
     diagnostics.push(...graphValidation.diagnostics);
 
     // A data source the contract does not cover is not checked at runtime,
+    // A plugin-scheme data source must name a package and an operation; the
+    // broader contract gap check runs next (F-19).
+    diagnostics.push(...collectPluginSourceDiagnostics(dataSources));
     // so the gap is reported (F-19).
     for (const uncovered of collectUncoveredDataSources(projectContract, dataSources)) {
       diagnostics.push({
@@ -17465,6 +17678,39 @@ export class DevServer {
   public fontFetchImpl?: typeof fetch;
   /** The sandboxed plugin host (EXT-01 Phase 2b). */
   private pluginHost?: PluginHost;
+  /**
+   * The plugin hot-reload bus: every listener is an open
+   * `/__nova_api/plugin/hot-reload` SSE connection, and every successful
+   * asset import/remove is broadcast to all of them (the `PluginHotReloadEvent`
+   * shape from `@nova/plugins`).
+   */
+  private hotReloadListeners = new Set<(event: PluginHotReloadEvent) => void>();
+
+  /** Subscribe to the plugin hot-reload channel; returns the unsubscribe fn. */
+  subscribePluginHotReload(listener: (event: PluginHotReloadEvent) => void): () => void {
+    this.hotReloadListeners.add(listener);
+    return () => {
+      this.hotReloadListeners.delete(listener);
+    };
+  }
+
+  /** Broadcast an asset change to every plugin hot-reload consumer. */
+  private broadcastAssetChanged(action: "import" | "remove", changedPath: string): void {
+    const event: PluginHotReloadEvent = { pluginId: "assets", action, path: changedPath };
+    for (const listener of [...this.hotReloadListeners]) {
+      try {
+        listener(event);
+      } catch {
+        // A dead listener must not break the others.
+        this.hotReloadListeners.delete(listener);
+      }
+    }
+    // The SDK-side sinks (the example plugins shipped with the SDK) react
+    // to the same event. The install is idempotent — the sink registry
+    // dedupes the identical hook functions — so it can be ensured here.
+    installExamplePluginHooks();
+    emitHotReloadEvent(event);
+  }
 
   private getLastGoodHtml(routeKey: string): string | undefined {
     return this.lastGoodHtmlByRoute.get(routeKey);
@@ -17520,6 +17766,26 @@ export class DevServer {
    * stale-while-revalidate instead of blocking the event loop.
    */
   private readonly assetIndexScheduler = new AssetIndexScheduler();
+  private lastAssetsDirStamp: number | null = null;
+  /**
+   * Cheap staleness guard for the asset index: the mtime of the project's
+   * assets directory changes whenever a file is added or removed externally
+   * (without going through the import/remove API and without any SSE
+   * watcher client connected), so the served index can refresh instead of
+   * staying frozen.
+   */
+  private noteAssetsDirMtime(): void {
+    if (!this.projectDir) return;
+    try {
+      const stamp = fs.statSync(path.join(this.projectDir, "assets")).mtimeMs;
+      if (this.lastAssetsDirStamp !== null && stamp !== this.lastAssetsDirStamp) {
+        this.assetIndexScheduler.invalidate(this.projectDir);
+      }
+      this.lastAssetsDirStamp = stamp;
+    } catch {
+      // No assets directory yet — nothing to stamp.
+    }
+  }
   /**
    * One media engine for the whole server (GAP-RT-01: "one governor").
    *
@@ -17897,6 +18163,23 @@ export class DevServer {
       lastError: this.lastErrorSummary,
       analytics: this.getAnalyticsStats(),
     };
+  }
+
+  /**
+   * The named metric entries for the F-66 metrics endpoint, built by
+   * `@nova/metrics` from the live counters (uptime, requests, pipeline, ...).
+   */
+  public getMetricsSnapshot(): Metrics {
+    return collectServerMetrics({
+      uptimeMs: Math.max(0, Date.now() - this.startedAtMs),
+      requests: this.requestCount,
+      apiOps: this.apiOpsServed,
+      sseRefreshes: this.sseReflows,
+      errors: this.errorCount,
+      lastError: this.lastErrorSummary,
+      pipeline: this.pipelineScheduler.stats(),
+      diagnostics: { count: this.latestDiagnostics.length },
+    });
   }
 
   private recordServerError(error: unknown): void {
@@ -18654,6 +18937,7 @@ export class DevServer {
             JSON.stringify({
               version: this.currentVersion,
               observability: this.getObservabilityStats(),
+              metrics: this.getMetricsSnapshot(),
               memory: {
                 rssMB: (mem.rss / (1024 * 1024)).toFixed(2),
                 targetMB: PERFORMANCE_LIMITS.devServerRssBudgetMb,
@@ -19797,6 +20081,9 @@ export class DevServer {
             }
             // The scan hashes every asset, so it runs off the event loop and
             // the last index is served stale-while-revalidate (GAP-RT-01 Ph C).
+            // A cheap directory stamp catches external changes (a dropped file)
+            // even when no SSE watcher client is connected.
+            this.noteAssetsDirMtime();
             const snapshot = await this.assetIndexScheduler.getIndex(this.projectDir);
             // A crashed background worker is reported (SYS-9901).
             const crashes = this.pipelineScheduler.stats().workerCrashes;
@@ -19892,7 +20179,10 @@ export class DevServer {
           // Start watching
           watcher = watchAssets(this.projectDir, {
             onChange: (index) => {
-              if (closed) return;
+              if (closed || !this.projectDir) return;
+              // External asset changes must not leave the stale-while-revalidate
+              // index (served at /__nova_api/assets) frozen.
+              this.assetIndexScheduler.invalidate(this.projectDir);
               const duplicates = [...findDuplicates(index).values()].map((group) => group.map((asset) => asset.path));
               send({
                 type: "change",
@@ -19922,6 +20212,27 @@ export class DevServer {
             if (watcher) watcher.close();
           });
 
+          return;
+        }
+
+        // Studio API: plugin hot-reload (SSE) — the asset import/remove feed
+        // the plugin ecosystem consumes ({type, pluginId, action, path}).
+        if (parsedUrl === "/__nova_api/plugin/hot-reload" && req.method === "GET") {
+          res.writeHead(200, {
+            "Content-Type": "text/event-stream",
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            ...API_CORS_HEADERS,
+          });
+          res.write(": connected\n\n");
+          const unsubscribe = this.subscribePluginHotReload((event) => {
+            try {
+              res.write(`data: ${JSON.stringify({ type: "plugin-hot-reload", ...event })}\n\n`);
+            } catch {
+              res.end();
+            }
+          });
+          req.on("close", () => unsubscribe());
           return;
         }
 
@@ -19965,6 +20276,7 @@ export class DevServer {
                 asset: { path: stored.path, hash: stored.hash, size: bytes.byteLength },
               })
             );
+            this.broadcastAssetChanged("import", stored.path);
           } catch (err: any) {
             res.writeHead(400, { "Content-Type": "application/json; charset=utf-8", ...API_CORS_HEADERS });
             res.end(JSON.stringify({ success: false, error: err?.message || String(err) }));
@@ -20005,8 +20317,74 @@ export class DevServer {
             }
             res.writeHead(200, { "Content-Type": "application/json; charset=utf-8", ...API_CORS_HEADERS });
             res.end(JSON.stringify({ success: true, removed: true }));
+            this.broadcastAssetChanged("remove", assetPath);
           } catch (err: any) {
             res.writeHead(400, { "Content-Type": "application/json; charset=utf-8", ...API_CORS_HEADERS });
+            res.end(JSON.stringify({ success: false, error: err?.message || String(err) }));
+          }
+          return;
+        }
+
+        // Studio API: list media files — MED-LIST (assets/media)
+        if (parsedUrl === "/__nova_api/media" && req.method === "GET") {
+          try {
+            if (!this.projectDir || !fs.existsSync(this.projectDir)) {
+              res.writeHead(200, { "Content-Type": "application/json; charset=utf-8", ...API_CORS_HEADERS });
+              res.end(JSON.stringify({ success: true, media: [] }));
+              return;
+            }
+            const mediaDir = path.join(this.projectDir, "assets", "media");
+            const media: { name: string; size: number; kind: string }[] = [];
+            if (fs.existsSync(mediaDir)) {
+              for (const entry of fs.readdirSync(mediaDir, { withFileTypes: true })) {
+                if (entry.isFile()) {
+                  let size = 0;
+                  try {
+                    size = fs.statSync(path.join(mediaDir, entry.name)).size;
+                  } catch {
+                    size = 0;
+                  }
+                  media.push({ name: entry.name, size, kind: "media" });
+                }
+              }
+            }
+            res.writeHead(200, { "Content-Type": "application/json; charset=utf-8", ...API_CORS_HEADERS });
+            res.end(JSON.stringify({ success: true, media }));
+          } catch (err: any) {
+            res.writeHead(400, { "Content-Type": "application/json; charset=utf-8", ...API_CORS_HEADERS });
+            res.end(JSON.stringify({ success: false, error: err?.message || String(err) }));
+          }
+          return;
+        }
+
+        // Studio API: upload a base64 file into assets/media/ — MED-UPLOAD
+        if (parsedUrl === "/__nova_api/media/upload" && req.method === "POST") {
+          if (this.maybeRespondCapability(req, res)) return;
+          try {
+            const body = (await readJsonBody(req)) as any;
+            if (!this.projectDir) {
+              res.writeHead(400, { "Content-Type": "application/json; charset=utf-8", ...API_CORS_HEADERS });
+              res.end(JSON.stringify({ success: false, error: "No project directory available" }));
+              return;
+            }
+            const name = body && typeof body.name === "string" ? body.name : "";
+            const dataBase64 = body && typeof body.dataBase64 === "string" ? body.dataBase64 : "";
+            if (!name || !dataBase64) {
+              res.writeHead(400, { "Content-Type": "application/json; charset=utf-8", ...API_CORS_HEADERS });
+              res.end(JSON.stringify({ success: false, error: "name and dataBase64 are required" }));
+              return;
+            }
+            const ext = name.includes(".") ? name.slice(name.lastIndexOf(".") + 1) : "bin";
+            const safeName = name.replace(/[^a-zA-Z0-9_.-]/g, "-").replace(/^-+|-+$/g, "") || "media";
+            const bytes = Buffer.from(dataBase64, "base64");
+            const targetDir = path.join(this.projectDir, "assets", "media");
+            fs.mkdirSync(targetDir, { recursive: true });
+            const fileName = safeName.includes(".") ? safeName : `${safeName}.${ext}`;
+            fs.writeFileSync(path.join(targetDir, fileName), bytes);
+            res.writeHead(200, { "Content-Type": "application/json; charset=utf-8", ...API_CORS_HEADERS });
+            res.end(JSON.stringify({ success: true, name: fileName, size: bytes.byteLength }));
+          } catch (err: any) {
+            res.writeHead(500, { "Content-Type": "application/json; charset=utf-8", ...API_CORS_HEADERS });
             res.end(JSON.stringify({ success: false, error: err?.message || String(err) }));
           }
           return;
@@ -20271,17 +20649,43 @@ export class DevServer {
         }
 
         // Studio API: the plugins the project has, with what they declare.
+        // The names auto-discover: manifest-declared packages first, then
+        // anything installed in node_modules that ships nova.plugin.json.
         if (parsedUrl === "/__nova_api/plugins" && req.method === "GET") {
-          const names = Object.keys(this.manifest?.packages || {});
-          const plugins = this.pluginHost
-            ? this.pluginHost.discover(names).map((plugin) => ({
-                name: plugin.name,
-                declared: plugin.declared,
-                apiVersion: plugin.apiVersion,
-              }))
-            : [];
+          const names = discoverPluginPackageNames(
+            this.projectDir ?? process.cwd(),
+            Object.keys(this.manifest?.packages || {})
+          );
+          const discovered = this.pluginHost?.discover(names) ?? [];
+          const plugins = discovered.map((plugin) => ({
+            name: plugin.name,
+            declared: plugin.declared,
+            apiVersion: plugin.apiVersion,
+          }));
+          // The @nova/plugins SDK view: the author-facing specs derived from
+          // each runtime manifest, registered through the SDK's own path.
+          const framework = registerDiscoveredPlugins(
+            discovered.map((plugin) => ({ name: plugin.name, manifest: plugin.manifest }))
+          );
           res.writeHead(200, { "Content-Type": "application/json; charset=utf-8", ...API_CORS_HEADERS });
-          res.end(JSON.stringify({ success: true, plugins }));
+          res.end(
+            JSON.stringify({
+              success: true,
+              plugins,
+              framework: {
+                plugins: framework.plugins.map((plugin) => ({
+                  id: plugin.id,
+                  name: plugin.spec.name,
+                  version: plugin.spec.version,
+                  description: plugin.spec.description,
+                  apiExtensions: plugin.spec.apiExtensions,
+                  hotReloadChannel: plugin.spec.hotReloadChannel,
+                  active: plugin.active,
+                })),
+                diagnostics: framework.diagnostics,
+              },
+            })
+          );
           return;
         }
 
@@ -20303,7 +20707,10 @@ export class DevServer {
               res.end(JSON.stringify({ success: false, error: "The plugin host is not available." }));
               return;
             }
-            const names = Object.keys(this.manifest?.packages || {});
+            const names = discoverPluginPackageNames(
+              this.projectDir ?? process.cwd(),
+              Object.keys(this.manifest?.packages || {})
+            );
             const plugin = this.pluginHost.discover(names).find((p) => p.name === body.package);
             if (!plugin) {
               res.writeHead(404, { "Content-Type": "application/json; charset=utf-8", ...API_CORS_HEADERS });

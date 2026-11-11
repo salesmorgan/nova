@@ -28,8 +28,8 @@ use crate::print::print_nova_component;
 use crate::render::{html_body_for_document, ResponsiveRegistry};
 use crate::generated_runtime::{
     ACTION_DISPATCHER_SCRIPT, ANALYTICS_RUNTIME_SCRIPT, AUTH_RUNTIME_SCRIPT, DIALOG_RUNTIME_SCRIPT,
-    FLAG_RUNTIME_SCRIPT, ISLANDS_RUNTIME_SCRIPT, LIVE_RELOAD_SCRIPT, REACTIVITY_RUNTIME_BODY,
-    REPLAY_RUNTIME_SCRIPT, STUDIO_BRIDGE_SCRIPT, STUDIO_SHELL_TEMPLATE,
+    FLAG_RUNTIME_SCRIPT, ISLANDS_RUNTIME_SCRIPT, LIVE_RELOAD_SCRIPT, MEDIA_RUNTIME_SCRIPT,
+    REACTIVITY_RUNTIME_BODY, REPLAY_RUNTIME_SCRIPT, STUDIO_BRIDGE_SCRIPT, STUDIO_SHELL_TEMPLATE,
 };
 use serde_json::Value;
 use serde_json::json;
@@ -61,6 +61,10 @@ pub struct DevServerState {
     pub started_at: Instant,
     pub title: String,
     pub reload_tx: broadcast::Sender<&'static str>,
+    /// The plugin hot-reload bus (`/__nova_api/plugin/hot-reload`): every
+    /// successful asset import/remove is broadcast as a
+    /// `{type, pluginId, action, path}` event (the TS `DevServer` behavior).
+    pub hot_reload_tx: tokio::sync::broadcast::Sender<Value>,
     /// Slice 5: manifest routes (the `nova.toml` `routes` map): preview path
     /// key -> `.nv` file, read fresh from disk on every request like the TS
     /// route flow. Empty -> the TS standalone-entry semantics (every GET
@@ -111,6 +115,7 @@ pub struct DocumentMemory {
 impl DevServerState {
     pub fn new(source: &str, title: &str) -> Self {
         let (reload_tx, _reload_rx_dropped) = broadcast::channel(RELOAD_CHANNEL_CAPACITY);
+        let (hot_reload_tx, _hot_reload_rx_dropped) = tokio::sync::broadcast::channel::<Value>(64);
         let seed = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_nanos() as u64)
@@ -124,6 +129,7 @@ impl DevServerState {
             started_at: Instant::now(),
             title: title.to_string(),
             reload_tx,
+            hot_reload_tx,
             routes: std::sync::RwLock::new(Vec::new()),
             project_dir: None,
             stores: None,
@@ -932,6 +938,9 @@ pub fn compose_document(
     doc.push('\n');
     doc.push_str("  \n");
     doc.push_str("  ");
+    doc.push_str(MEDIA_RUNTIME_SCRIPT);
+    doc.push('\n');
+    doc.push_str("  ");
     doc.push_str(dialog);
     doc.push('\n');
     doc.push_str("  ");
@@ -1176,6 +1185,13 @@ async fn handle_request(state: Arc<DevServerState>, socket: &mut TcpStream) {
         api_fonts_get(state.clone(), socket).await;
         return;
     }
+    if req.method == "POST" && decoded_path == "/__nova_api/fonts/add" {
+        if maybe_respond_capability(&state, socket, &req).await {
+            return;
+        }
+        api_fonts_add(state.clone(), socket, &req.body).await;
+        return;
+    }
     if req.method == "GET" && decoded_path == "/__nova_api/snippets" {
         api_snippets_get(state.clone(), socket).await;
         return;
@@ -1200,6 +1216,33 @@ async fn handle_request(state: Arc<DevServerState>, socket: &mut TcpStream) {
             return;
         }
         api_assets_remove(state.clone(), socket, &req.body).await;
+        return;
+    }
+    if req.method == "GET" && decoded_path == "/__nova_api/media" {
+        api_media_get(state.clone(), socket).await;
+        return;
+    }
+    if req.method == "POST" && decoded_path == "/__nova_api/media/upload" {
+        if maybe_respond_capability(&state, socket, &req).await {
+            return;
+        }
+        api_media_upload(state.clone(), socket, &req.body).await;
+        return;
+    }
+    if req.method == "GET" && decoded_path == "/__nova_api/metrics" {
+        api_metrics_get(state.clone(), socket).await;
+        return;
+    }
+    if req.method == "GET" && decoded_path == "/__nova_api/plugins" {
+        api_plugins_get(state.clone(), socket).await;
+        return;
+    }
+    if req.method == "GET" && decoded_path == "/__nova_api/plugin/hot-reload" {
+        api_plugin_hot_reload_sse(state.clone(), socket).await;
+        return;
+    }
+    if req.method == "POST" && decoded_path == "/__nova_api/plugin/call" {
+        api_plugin_call_unsupported(state.clone(), socket).await;
         return;
     }
 
@@ -3759,6 +3802,12 @@ async fn api_assets_import(state: Arc<DevServerState>, socket: &mut TcpStream, b
         .and_then(|v| v.as_str())
         .filter(|v| !v.is_empty());
     let stored = crate::assets::import_asset(&project_dir, name, &bytes, subdir);
+    let _ = state.hot_reload_tx.send(json!({
+        "type": "plugin-hot-reload",
+        "pluginId": "assets",
+        "action": "import",
+        "path": stored.path,
+    }));
     let payload = json!({
         "success": true,
         "created": stored.created,
@@ -3841,11 +3890,288 @@ async fn api_assets_remove(state: Arc<DevServerState>, socket: &mut TcpStream, b
         return;
     }
     let payload = json!({ "success": true, "removed": true });
+    let _ = state.hot_reload_tx.send(json!({
+        "type": "plugin-hot-reload",
+        "pluginId": "assets",
+        "action": "remove",
+        "path": asset_path,
+    }));
     write_response(
         socket,
         "200 OK",
         &json_headers(),
         serde_json::to_string(&payload).expect("json").as_bytes(),
+    )
+    .await;
+}
+
+/// `GET /__nova_api/media`: list files under `<project>/assets/media`.
+async fn api_media_get(state: Arc<DevServerState>, socket: &mut TcpStream) {
+    let payload = match state.project_dir.clone() {
+        Some(project_dir) => json!({
+            "success": true,
+            "media": crate::media::list_media(&project_dir),
+        }),
+        None => json!({ "success": true, "media": [] }),
+    };
+    write_response(
+        socket,
+        "200 OK",
+        &json_headers(),
+        serde_json::to_string(&payload).expect("json").as_bytes(),
+    )
+    .await;
+}
+
+/// `POST /__nova_api/media/upload`: store a base64 payload under
+/// `assets/media/` (the media slice upload surface).
+async fn api_media_upload(state: Arc<DevServerState>, socket: &mut TcpStream, body: &[u8]) {
+    let Some(project_dir) = state.project_dir.clone() else {
+        write_response(
+            socket,
+            "400 Bad Request",
+            &json_headers(),
+            b"{\"success\":false,\"error\":\"No project directory available\"}",
+        )
+        .await;
+        return;
+    };
+    let parsed_body: Value = match serde_json::from_slice(body) {
+        Ok(value) => value,
+        Err(_) => {
+            write_response(
+                socket,
+                "400 Bad Request",
+                &json_headers(),
+                b"{\"success\":false,\"error\":\"Malformed JSON body\"}",
+            )
+            .await;
+            return;
+        }
+    };
+    let name = parsed_body
+        .get("name")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let data_base64 = parsed_body
+        .get("dataBase64")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    if name.is_empty() || data_base64.is_empty() {
+        write_response(
+            socket,
+            "400 Bad Request",
+            &json_headers(),
+            b"{\"success\":false,\"error\":\"name and dataBase64 are required\"}",
+        )
+        .await;
+        return;
+    }
+    let payload = crate::media::upload_media(&project_dir, name, data_base64);
+    let status_line = if payload.get("success").and_then(|v| v.as_bool()).unwrap_or(false) {
+        "200 OK"
+    } else {
+        "500 Internal Server Error"
+    };
+    write_response(
+        socket,
+        status_line,
+        &json_headers(),
+        serde_json::to_string(&payload).expect("json").as_bytes(),
+    )
+    .await;
+}
+
+/// `POST /__nova_api/fonts/add`: download a family and self-host it in
+/// `assets/fonts` (the TS fonts/add flow: `downloadFontFile` ->
+/// `addFontToManifest`; the manifest error wins over a good download).
+async fn api_fonts_add(state: Arc<DevServerState>, socket: &mut TcpStream, body: &[u8]) {
+    let Some(project_dir) = state.project_dir.clone() else {
+        write_response(
+            socket,
+            "400 Bad Request",
+            &json_headers(),
+            b"{\"success\":false,\"error\":\"No project directory available\"}",
+        )
+        .await;
+        return;
+    };
+    let parsed_body: Value = match serde_json::from_slice(body) {
+        Ok(value) => value,
+        Err(_) => {
+            write_response(
+                socket,
+                "400 Bad Request",
+                &json_headers(),
+                b"{\"success\":false,\"error\":\"Malformed JSON body\"}",
+            )
+            .await;
+            return;
+        }
+    };
+    let family = parsed_body
+        .get("family")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if family.is_empty() {
+        write_response(
+            socket,
+            "400 Bad Request",
+            &json_headers(),
+            b"{\"success\":false,\"error\":\"family is required\"}",
+        )
+        .await;
+        return;
+    }
+    let weight = parsed_body
+        .get("weight")
+        .and_then(|v| v.as_u64())
+        .filter(|w| *w > 0 && *w <= u64::from(u16::MAX))
+        .map(|w| w as u16);
+    let downloaded = crate::fonts::download_font_file(&project_dir, &family, weight).await;
+    if let Some(error) = &downloaded.error {
+        let payload = json!({ "success": false, "error": error });
+        write_response(
+            socket,
+            "400 Bad Request",
+            &json_headers(),
+            serde_json::to_string(&payload).expect("json").as_bytes(),
+        )
+        .await;
+        return;
+    }
+    if let Err(error) =
+        crate::fonts::add_font_to_manifest(&project_dir, &downloaded.family, &downloaded.source, &[weight.unwrap_or(400)])
+    {
+        let payload = json!({ "success": false, "error": error });
+        write_response(
+            socket,
+            "400 Bad Request",
+            &json_headers(),
+            serde_json::to_string(&payload).expect("json").as_bytes(),
+        )
+        .await;
+        return;
+    }
+    let fonts_list = std::fs::read_to_string(project_dir.join("nova.project.json"))
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .and_then(|manifest| manifest.get("settings").cloned())
+        .and_then(|settings| settings.get("fonts").cloned())
+        .unwrap_or_else(|| json!([]));
+    let payload = json!({
+        "success": true,
+        "family": downloaded.family,
+        "source": downloaded.source,
+        "bytes": downloaded.bytes,
+        "fonts": fonts_list,
+    });
+    write_response(
+        socket,
+        "200 OK",
+        &json_headers(),
+        serde_json::to_string(&payload).expect("json").as_bytes(),
+    )
+    .await;
+}
+
+/// `GET /__nova_api/metrics`: the named metric snapshot (the TS F-66
+/// surface; the `@nova/metrics` port).
+async fn api_metrics_get(state: Arc<DevServerState>, socket: &mut TcpStream) {
+    let request_count = state.request_count.load(Ordering::Relaxed);
+    let (assets, media) = match &state.project_dir {
+        Some(project_dir) if project_dir.exists() => {
+            let index = crate::assets::scan_assets(project_dir);
+            let unused = index.assets.iter().filter(|a| !a.used).count();
+            let media_count = crate::media::list_media(project_dir)
+                .as_array()
+                .map(|m| m.len() as u64)
+                .unwrap_or(0);
+            (Some((index.assets.len() as u64, unused as u64)), Some(media_count))
+        }
+        _ => (None, None),
+    };
+    let fonts_installed: usize = manifest_json(&state)
+        .as_ref()
+        .and_then(|manifest| manifest.get("settings"))
+        .and_then(|settings| settings.get("fonts"))
+        .and_then(|fonts| fonts.as_array())
+        .map(|fonts| fonts.len())
+        .unwrap_or(0);
+    let payload = crate::metrics::collect_metrics(&crate::metrics::ServerMetricsSources {
+        version: state.version.load(Ordering::Relaxed),
+        uptime_ms: state.started_at.elapsed().as_millis() as u64,
+        requests: request_count,
+        assets,
+        media,
+        fonts_installed,
+    });
+    write_response(
+        socket,
+        "200 OK",
+        &json_headers(),
+        serde_json::to_string(&payload).expect("json").as_bytes(),
+    )
+    .await;
+}
+
+/// `GET /__nova_api/plugins`: the installed plugin packages with what they
+/// declare (the TS `discoverPluginPackageNames` + `PluginHost.discover`).
+async fn api_plugins_get(state: Arc<DevServerState>, socket: &mut TcpStream) {
+    let plugins = state
+        .project_dir
+        .as_deref()
+        .map(crate::plugins::discover_plugins_json)
+        .unwrap_or_else(|| json!([]));
+    let payload = json!({ "success": true, "plugins": plugins });
+    write_response(
+        socket,
+        "200 OK",
+        &json_headers(),
+        serde_json::to_string(&payload).expect("json").as_bytes(),
+    )
+    .await;
+}
+
+/// `GET /__nova_api/plugin/hot-reload`: the SSE asset import/remove feed the
+/// plugin ecosystem consumes (`{type, pluginId, action, path}` per event).
+async fn api_plugin_hot_reload_sse(state: Arc<DevServerState>, socket: &mut TcpStream) {
+    let mut rx = state.hot_reload_tx.subscribe();
+    let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\n\r\n";
+    if socket.write_all(head.as_bytes()).await.is_err() {
+        return;
+    }
+    if socket.write_all(b"data: connected\n\n").await.is_err() {
+        return;
+    }
+    loop {
+        match rx.recv().await {
+            Ok(event) => {
+                let mut line = String::with_capacity(128);
+                line.push_str("data: ");
+                line.push_str(&serde_json::to_string(&event).unwrap_or_default());
+                line.push_str("\n\n");
+                if socket.write_all(line.as_bytes()).await.is_err() {
+                    return;
+                }
+            }
+            Err(broadcast::error::RecvError::Lagged(_)) => continue,
+            Err(broadcast::error::RecvError::Closed) => return,
+        }
+    }
+}
+
+/// `POST /__nova_api/plugin/call`: refuse explicitly — running a plugin's
+/// worker is the TS host's job; the kernel only discovers and feeds events.
+async fn api_plugin_call_unsupported(state: Arc<DevServerState>, socket: &mut TcpStream) {
+    let _ = state;
+    write_response(
+        socket,
+        "501 Not Implemented",
+        &json_headers(),
+        b"{\"success\":false,\"error\":\"The native kernel discovers plugins and feeds hot-reload events; a plugin worker runs in the TypeScript host.\"}",
     )
     .await;
 }
