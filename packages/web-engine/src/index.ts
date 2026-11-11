@@ -12730,6 +12730,7 @@ export function renderStudioHtml(appName: string, entryFile: string): string {
           <button class="menu-item" onclick="menuAction(() => openAssetsPanel())">Open Assets</button>
           <div class="menu-sep"></div>
           <button class="menu-item" onclick="menuAction(() => saveEditorSource())">Save<span class="key">Ctrl+S</span></button>
+          <button class="menu-item" onclick="menuAction(() => clickBtn('btn-revert-code'))">Revert File</button>
           <button class="menu-item" onclick="menuAction(() => exportProject())">Export Project…</button>
           <div class="menu-sep"></div>
           <button class="menu-item" onclick="menuAction(() => window.close())">Exit</button>
@@ -12742,14 +12743,20 @@ export function renderStudioHtml(appName: string, entryFile: string): string {
           <button class="menu-item" onclick="menuAction(() => clickBtn('btn-redo'))">Redo<span class="key">Ctrl+Y</span></button>
           <div class="menu-sep"></div>
           <button class="menu-item" onclick="menuAction(() => editorExec('selectAll'))">Select All<span class="key">Ctrl+A</span></button>
+          <button class="menu-item" onclick="menuAction(() => editorExec('cut'))">Cut<span class="key">Ctrl+X</span></button>
+          <button class="menu-item" onclick="menuAction(() => editorExec('copy'))">Copy<span class="key">Ctrl+C</span></button>
+          <button class="menu-item" onclick="menuAction(() => editorExec('paste'))">Paste<span class="key">Ctrl+V</span></button>
+          <div class="menu-sep"></div>
+          <button class="menu-item" onclick="menuAction(() => editorPrompt('find'))">Find<span class="key">Ctrl+F</span></button>
+          <button class="menu-item" onclick="menuAction(() => editorPrompt('replace'))">Replace<span class="key">Ctrl+H</span></button>
+          <button class="menu-item" onclick="menuAction(() => editorToggleComment())">Toggle Line Comment<span class="key">Ctrl+/</span></button>
         </div>
       </div>
       <div class="menu" data-menu>
         <button class="menu-btn">Selection</button>
         <div class="menu-dropdown">
           <button class="menu-item" onclick="menuAction(() => editorExec('selectAll'))">Select All<span class="key">Ctrl+A</span></button>
-          <button class="menu-item" onclick="menuAction(() => editorExec('expandSelection'))">Expand Selection<span class="key">Shift+Alt+]</span></button>
-          <button class="menu-item" onclick="menuAction(() => editorExec('copy'))">Copy<span class="key">Ctrl+C</span></button>
+          <button class="menu-item" onclick="menuAction(() => editorSelectLine())">Select Line<span class="key">Ctrl+L</span></button>
         </div>
       </div>
       <div class="menu" data-menu>
@@ -12771,6 +12778,7 @@ export function renderStudioHtml(appName: string, entryFile: string): string {
           <button class="menu-item" onclick="menuAction(() => navGo(1))">Forward<span class="key">Alt+→</span></button>
           <div class="menu-sep"></div>
           <button class="menu-item" onclick="menuAction(() => focusExplorer())">Go to File…<span class="key">Ctrl+P</span></button>
+          <button class="menu-item" onclick="menuAction(editorGoToLine)">Go to Line…<span class="key">Ctrl+G</span></button>
         </div>
       </div>
       <div class="menu" data-menu>
@@ -12791,6 +12799,7 @@ export function renderStudioHtml(appName: string, entryFile: string): string {
         <button class="menu-btn">Help</button>
         <div class="menu-dropdown">
           <button class="menu-item" onclick="menuAction(showAbout)">About Nova Studio</button>
+          <button class="menu-item" onclick="menuAction(() => runTerminalCommand('nova update'))">Check for Updates…</button>
         </div>
       </div>
     </nav>
@@ -13272,7 +13281,63 @@ export function renderStudioHtml(appName: string, entryFile: string): string {
       if (!ta) return;
       ta.focus();
       if (cmd === 'selectAll') { ta.select(); return; }
-      if (cmd === 'copy') { try { document.execCommand('copy'); } catch (e) {} return; }
+      try { document.execCommand(cmd); } catch (e) {}
+    }
+    function editorSelectLine() {
+      const ta = document.getElementById('code-textarea') || document.querySelector('#editor-wrapper textarea');
+      if (!ta) return;
+      ta.focus();
+      const value = ta.value;
+      let start = value.lastIndexOf('\\n', ta.selectionStart - 1) + 1;
+      let end = value.indexOf('\\n', ta.selectionEnd);
+      if (end === -1) end = value.length;
+      ta.setSelectionRange(start, end);
+    }
+    function editorPrompt(cmd) {
+      const ta = document.getElementById('code-textarea') || document.querySelector('#editor-wrapper textarea');
+      if (!ta) return;
+      ta.focus();
+      const query = prompt(cmd === 'find' ? 'Find:' : 'Find and replace with (comma):', '');
+      if (!query) return;
+      if (cmd === 'find') {
+        const idx = ta.value.indexOf(query, ta.selectionEnd);
+        if (idx >= 0) ta.setSelectionRange(idx, idx + query.length);
+        return;
+      }
+      const sep = query.indexOf(',');
+      if (sep < 0) return;
+      const find = query.slice(0, sep);
+      const replace = query.slice(sep + 1);
+      ta.value = ta.value.split(find).join(replace);
+      ta.dispatchEvent(new Event('input', { bubbles: true }));
+    }
+    function editorToggleComment() {
+      const ta = document.getElementById('code-textarea') || document.querySelector('#editor-wrapper textarea');
+      if (!ta) return;
+      ta.focus();
+      const value = ta.value;
+      let start = value.lastIndexOf('\\n', ta.selectionStart - 1) + 1;
+      let end = value.indexOf('\\n', ta.selectionEnd);
+      if (end === -1) end = value.length;
+      const line = value.slice(start, end);
+      const commented = line.trimStart().startsWith('//');
+      const replacement = commented
+        ? line.replace(/(^\\s*)\\/\\/ ?/, '$1')
+        : line.replace(/^(\\s*)/, '$1// ');
+      ta.value = value.slice(0, start) + replacement + value.slice(end);
+      ta.dispatchEvent(new Event('input', { bubbles: true }));
+    }
+    function editorGoToLine() {
+      const ta = document.getElementById('code-textarea') || document.querySelector('#editor-wrapper textarea');
+      if (!ta) return;
+      ta.focus();
+      const n = parseInt(prompt('Line number:', '1') || '', 10);
+      if (!Number.isFinite(n) || n < 1) return;
+      const lines = ta.value.split('\\n');
+      const line = lines[Math.min(n, lines.length) - 1] || '';
+      let offset = 0;
+      for (let i = 0; i < Math.min(n, lines.length) - 1; i++) offset += lines[i].length + 1;
+      ta.setSelectionRange(offset, offset + line.length);
     }
     function viewMode(mode) {
       const btns = { canvas: 'btn-view-canvas', split: 'btn-view-split', code: 'btn-view-code' };
@@ -13480,25 +13545,36 @@ export function renderStudioHtml(appName: string, entryFile: string): string {
       document.querySelectorAll('.tree-row.active-file').forEach(r => r.classList.remove('active-file'));
       if (rowEl) rowEl.classList.add('active-file');
       const stem = filePath.slice(filePath.lastIndexOf('/') + 1).replace(/\\.(nv|nova)$/i, '');
-      // Component files live under src/ or components/; load them in the editor.
-      const name = stem.charAt(0).toUpperCase() + stem.slice(1);
-      await loadEditorSource(name);
-      const editorMode = document.getElementById('btn-view-code');
-      if (editorMode) viewMode('code');
-      if (filePath.endsWith('.json') || filePath.endsWith('.toml') || filePath.endsWith('.md')) {
-        // Non-component files open as read-only text in the editor.
-        try {
-          const res = await fetch('/__nova_api/source');
-          if (res.ok) {
-            const data = await res.json();
-            const ta = document.getElementById('code-textarea') || document.querySelector('#editor-wrapper textarea');
-            if (ta && data.success) {
-              ta.value = '// ' + filePath + ' (read-only preview)\\n' + (data.source || '');
-              ta.readOnly = true;
-              setTimeout(() => { ta.readOnly = false; }, 0);
-            }
-          }
-        } catch (e) {}
+      // Component files go through the parse-verified source API; every other
+      // listed file opens read-only in the editor via the raw-file API.
+      if (/\\.(nv|nova)$/i.test(filePath)) {
+        const name = stem.charAt(0).toUpperCase() + stem.slice(1);
+        await loadEditorSource(name);
+        const editorMode = document.getElementById('btn-view-code');
+        if (editorMode) viewMode('code');
+        return;
+      }
+      try {
+        const res = await fetch('/__nova_api/files?file=' + encodeURIComponent(filePath));
+        if (!res.ok) return;
+        const data = await res.json();
+        if (!data.success || typeof data.content !== 'string') return;
+        const ta = document.getElementById('code-textarea') || document.querySelector('#editor-wrapper textarea');
+        if (!ta) return;
+        ta.value = data.content;
+        ta.readOnly = true;
+        editorRawSource = data.content;
+        editorBaseHash = '';
+        activeEditorComponent = '';
+        const nameEl = document.getElementById('editor-filename') || document.querySelector('.editor-tab-pill span');
+        if (nameEl) nameEl.textContent = filePath;
+        const badge = document.querySelector('.diag-badge-clean, .diag-badge-error');
+        if (badge) { badge.className = 'diag-badge-clean'; badge.textContent = 'Read-only'; }
+        const editorMode = document.getElementById('btn-view-code');
+        if (editorMode) viewMode('code');
+        ta.addEventListener('focus', () => { ta.readOnly = false; }, { once: true });
+      } catch (err) {
+        console.error('Failed to open the file:', err);
       }
     }
     function onCommandSearch(value) {
@@ -20645,6 +20721,7 @@ export class DevServer {
             const SKIP_DIRS = new Set(["node_modules", ".nova", "dist", "target", ".git", ".agents"]);
             const SKIP_FILES = new Set(["nova.manifest.json"]);
             const INCLUDE_EXT = new Set([".nv", ".nova", ".json", ".toml", ".md", ".css", ".js", ".mjs", ".ts"]);
+            const urlObj = new URL(req.url || "/", `http://${req.headers.host || "127.0.0.1"}`);
             const walk = (dir: string, rel: string): { path: string; name: string; dir: boolean }[] => {
               const out: { path: string; name: string; dir: boolean }[] = [];
               let entries: fs.Dirent[] = [];
@@ -20670,6 +20747,33 @@ export class DevServer {
               return [...out, ...files];
             };
             const files = walk(this.projectDir, "").slice(0, 2000);
+            // A raw-file read for the Explorer: any listed file's content,
+            // path-checked and size-capped (read-only; .nv files go through
+            // the parse-verified source API instead).
+            const rawPath = urlObj ? urlObj.searchParams.get("file") : null;
+            if (rawPath) {
+              const safeRel = rawPath.replace(/^\/+/, "");
+              const resolved = path.resolve(this.projectDir, safeRel);
+              if (!resolved.startsWith(path.resolve(this.projectDir) + path.sep)) {
+                res.writeHead(403, { "Content-Type": "application/json; charset=utf-8", ...API_CORS_HEADERS });
+                res.end(JSON.stringify({ success: false, error: "Path escapes the project directory." }));
+                return;
+              }
+              if (!fs.existsSync(resolved) || fs.statSync(resolved).isDirectory()) {
+                res.writeHead(404, { "Content-Type": "application/json; charset=utf-8", ...API_CORS_HEADERS });
+                res.end(JSON.stringify({ success: false, error: "File not found." }));
+                return;
+              }
+              const stat = fs.statSync(resolved);
+              if (stat.size > 2 * 1024 * 1024) {
+                res.writeHead(413, { "Content-Type": "application/json; charset=utf-8", ...API_CORS_HEADERS });
+                res.end(JSON.stringify({ success: false, error: "File is larger than 2 MB." }));
+                return;
+              }
+              res.writeHead(200, { "Content-Type": "application/json; charset=utf-8", ...API_CORS_HEADERS });
+              res.end(JSON.stringify({ success: true, path: safeRel, content: fs.readFileSync(resolved, "utf-8") }));
+              return;
+            }
             res.writeHead(200, { "Content-Type": "application/json; charset=utf-8", ...API_CORS_HEADERS });
             res.end(JSON.stringify({ success: true, files, root: path.basename(this.projectDir) }));
           } catch (err: any) {
