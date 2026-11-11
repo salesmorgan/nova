@@ -71,6 +71,7 @@ import { generateImageLadder, generateImagePlaceholder, generateVideoRenditions,
 import { findNovaIcon, novaIconNames } from "./icons.js";
 import { novaFontCatalog } from "./font-catalog.js";
 import { downloadFontFile, addFontToManifest } from "./font-download.js";
+import { metricFallbackCss } from "./font-metrics.js";
   import { PluginHost, discoverPluginComponents, discoverPluginPackageNames, type CapabilityResolver } from "./plugin-host.js";
 import type { PluginHotReloadEvent } from "@nova/plugins";
 import { registerDiscoveredPlugins } from "@nova/plugins";
@@ -6680,7 +6681,13 @@ export class WebCompiler {
       fontFaceCss +=
         `    @font-face { font-family: "${family}"; src: url("/${source}") format("${format}");` +
         `${weightDecl}${styleDecl} font-display: ${display}; }\n`;
+      // The metrics-based fallback (no layout shift when the real font
+      // swaps in): a local system font tuned to the real font's metrics.
+      const metrics = font.metrics;
+      const fallbackBlock = metricFallbackCss(family, (font as any).category, metrics);
+      if (fallbackBlock) fontFaceCss += `    ${fallbackBlock}\n`;
       fontFamilies.push(`"${family}"`);
+      if (fallbackBlock) fontFamilies.push(`"${family} Nova Fallback"`);
     }
     const fallbackStack = '-apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif';
     const fontStack = fontFamilies.length > 0 ? fontFamilies.join(", ") + ", " + fallbackStack : fallbackStack;
@@ -8128,6 +8135,8 @@ export * from "./plugin-host.js";
 export { novaIconNames } from "./icons.js";
 export { novaFontCatalog, findNovaFontFamily, googleFontsCssUrl, NOVA_FONT_CATALOG } from "./font-catalog.js";
 export { downloadFontFile, addFontToManifest, fontSlug } from "./font-download.js";
+export { readFontMetrics, metricFallbackCss, fontStackWithFallback, FALLBACK_BASELINE } from "./font-metrics.js";
+export type { FontMetrics } from "./font-metrics.js";
 
 export const MAX_SOURCE_FILE_BYTES = 5 * 1024 * 1024; // 5 MB ceiling for single source file
 
@@ -20622,7 +20631,7 @@ export class DevServer {
               res.end(JSON.stringify({ success: false, error: downloaded.error }));
               return;
             }
-            const added = addFontToManifest(this.projectDir, downloaded.family, downloaded.source, [weight ?? 400]);
+            const added = addFontToManifest(this.projectDir, downloaded.family, downloaded.source, [weight ?? 400], downloaded.metrics);
             if (!added.ok) {
               res.writeHead(400, { "Content-Type": "application/json; charset=utf-8", ...API_CORS_HEADERS });
               res.end(JSON.stringify({ success: false, error: added.error }));

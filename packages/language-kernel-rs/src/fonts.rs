@@ -296,14 +296,14 @@ fn fetch_url_for(url: &str) -> String {
     let trimmed = base.trim_end_matches('/');
     if let Some(rest) = url.strip_prefix(GOOGLE_FONTS_BASE) {
         format!("{trimmed}{rest}")
-    } else if url.starts_with("https://") {
+    } else if let Some(rest_full) = url.strip_prefix("https://") {
         // The @font-face URLs come from the stylesheet byte-for-byte (the TS
         // fetchImpl follows them into the mock too); rewrite the whole host
         // onto the fetch base, not just the Google one.
-        let Some(slash) = url[8..].find('/') else {
+        let Some(slash) = rest_full.find('/') else {
             return trimmed.to_string();
         };
-        format!("{trimmed}{}", &url[8 + slash..])
+        format!("{trimmed}{}", &rest_full[slash..])
     } else {
         url.to_string()
     }

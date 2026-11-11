@@ -86,6 +86,18 @@ export interface NovaFontSpec {
   style?: "normal" | "italic";
   /** The font-display strategy. Defaults to "swap". */
   display?: "auto" | "block" | "swap" | "fallback" | "optional";
+  /**
+   * The font's vertical metrics (read once at `nova fonts add` time), which
+   * power the metric-adjusted fallback @font-face — the no-layout-shift
+   * swap. Absent when the metrics could not be read.
+   */
+  metrics?: {
+    unitsPerEm: number;
+    ascent: number;
+    descent: number;
+    lineGap: number;
+    capHeight: number;
+  };
 }
 
 /**

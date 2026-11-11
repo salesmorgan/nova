@@ -1,5 +1,5 @@
-/// Media slice: list media files in the project's assets/media directory.
-/// Provides the data for GET /__nova_api/media.
+//! Media slice: list media files in the project's assets/media directory.
+//! Provides the data for GET /__nova_api/media.
 
 use std::path::Path;
 use serde_json::json;

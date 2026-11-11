@@ -1,6 +1,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { findNovaFontFamily, googleFontsCssUrl } from "./font-catalog.js";
+import { readFontMetrics, type FontMetrics } from "./font-metrics.js";
 
 /**
  * The font downloader.
@@ -19,6 +20,8 @@ export interface FontDownloadResult {
   source: string;
   /** The size of the file, in bytes. */
   bytes: number;
+  /** The font's vertical metrics, for the no-layout-shift fallback. */
+  metrics?: FontMetrics;
   error?: string;
 }
 
@@ -153,13 +156,19 @@ export async function downloadFontFile(
   const assetsDir = path.join(options.projectDir, "assets", "fonts");
   fs.mkdirSync(assetsDir, { recursive: true });
   const fileName = `${fontSlug(realFamily)}-${weight}.woff2`;
-  fs.writeFileSync(path.join(assetsDir, fileName), bytes);
+  const storedPath = path.join(assetsDir, fileName);
+  fs.writeFileSync(storedPath, bytes);
+
+  // The metrics power the no-layout-shift fallback; they are read once,
+  // here, and stored in the manifest (never parsed at serve time).
+  const metrics = readFontMetrics(storedPath);
 
   return {
     ok: true,
     family: realFamily,
     source: `assets/fonts/${fileName}`,
     bytes: bytes.byteLength,
+    metrics,
   };
 }
 
@@ -171,7 +180,8 @@ export function addFontToManifest(
   projectDir: string,
   family: string,
   source: string,
-  weights: number[] = [400]
+  weights: number[] = [400],
+  metrics?: FontMetrics
 ): { ok: boolean; error?: string } {
   const manifestPath = path.join(projectDir, "nova.project.json");
   if (!fs.existsSync(manifestPath)) {
@@ -186,6 +196,7 @@ export function addFontToManifest(
   manifest.settings = manifest.settings || {};
   const fonts = Array.isArray(manifest.settings.fonts) ? manifest.settings.fonts : [];
   const entry = { family, source, weights, style: "normal", display: "swap" };
+  if (metrics) (entry as any).metrics = metrics;
   const existing = fonts.findIndex((font: any) => String(font?.family) === family);
   if (existing >= 0) fonts[existing] = { ...fonts[existing], ...entry };
   else fonts.push(entry);

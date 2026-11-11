@@ -65,6 +65,12 @@ jobs:
         # after a forced collection, otherwise the number is just noise.
         run: pnpm benchmark
 
+      - name: Load smoke (production serve)
+        # 2000 requests at concurrency 25 against `nova serve`: the gate is
+        # zero errors, all 200s, and p95 latency inside the static-serve
+        # budget (docs/PERFORMANCE_BUDGET.md). Fails the job on any error.
+        run: node bench/load_serve.js
+
       - name: Accessibility audit
         run: node packages/cli/dist/bin.js a11y tests/fixtures/a11y-clean
 
