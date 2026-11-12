@@ -2775,7 +2775,7 @@ pub const ACTION_DISPATCHER_SCRIPT: &str = r##"
         // response lands in the state named by the 'result' attribute.
         const url = target && target.getAttribute('action') ? target.getAttribute('action') : '';
         if (!url) return;
-        const isRemote = /^https?:///.test(url) || url.charAt(0) === '/';
+        const isRemote = url.indexOf('http://') === 0 || url.indexOf('https://') === 0 || url.charAt(0) === '/';
         if (!isRemote) return;
 
         const resultKey = target.getAttribute('result') || '';

@@ -41,6 +41,7 @@ not direction**.
 | Compiler → sanitized HTML/CSS/JS + `__nova_reactivity` runtime | **Built** | `@nova/web-engine` |
 | Incremental parse + static-subtree fragment render cache | **Built** | `GAP-PERF-01/02` |
 | Studio UI: selection, palette, inspector, responsive breakpoints, motion tab, source editor, conflict panel | **Built** | served by `nova dev` |
+| Studio VS Code shell: authentic menu bar (File/Edit/Selection/View/Go/Run/Terminal/Help) with submenus + command palette + editor line surgery + find/replace in files + auto-save + zoom/wrap + problems nav; `POST /__nova_api/files` write endpoint backs Save As / Replace-in-Files | **Built** | submenu items are `div[role=menuitem]` (a `<button>` inside a `<button>` breaks the HTML parser and collapsed the layout — fixed 2026-11-13, commit 5197748); exported inline scripts vm-validated by a regression test |
 | Source ↔ visual sync via atomic ops + conflict-safe three-way merge | **Built** | `GAP-EDT-03` |
 | Live reload (SSE, DOM keyed-morph) | **Built** | preserves scroll/focus |
 | Diagnostics catalog + `nova explain`/`check`/`doctor`/`diagnostics` + quick fixes | **Built** | `GAP-DIAG-01..05` |

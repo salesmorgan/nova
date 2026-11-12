@@ -1,7 +1,10 @@
 import { describe, it, expect } from "vitest";
 import { Tokenizer, Parser } from "@nova/language";
-import { minifyHtml, sanitizeAttributeValue, WebCompiler, evaluateCondition } from "@nova/web-engine";
+import { minifyHtml, sanitizeAttributeValue, WebCompiler, evaluateCondition, ProjectPipeline } from "@nova/web-engine";
 import { ProjectGraph, ProjectDocument, ElementNode } from "@nova/project-model";
+import * as fs from "node:fs";
+import * as path from "node:path";
+import * as vm from "node:vm";
 
 function parse(src: string) {
   return new Parser(new Tokenizer(src).tokenize(), "regression.nv").parse();
@@ -241,4 +244,43 @@ describe("Regression: iterative cycle detection (project-model)", () => {
     expect(val.valid).toBe(false);
     expect(val.diagnostics.some((d) => d.message.includes("Circular dependency"))).toBe(true);
   });
+});
+
+describe("Regression: minified export emits syntactically valid inline scripts", () => {
+  it("exports a form page where every inline script parses", async () => {
+    const dir = path.join(
+      process.cwd(),
+      `tmp-export-parse-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`
+    );
+    fs.mkdirSync(path.join(dir, "src"), { recursive: true });
+    fs.writeFileSync(
+      path.join(dir, "nova.project.json"),
+      JSON.stringify({ name: "ParseCheck", version: "0.1.0", schemaVersion: 1, entry: "src/index.nv" })
+    );
+    fs.writeFileSync(
+      path.join(dir, "src", "index.nv"),
+      'component App { render { view { form(action: "https://api.example.com/orders", method: "post", result: "res") { input(name: "email") button(label: "Send") } } } }'
+    );
+    try {
+      const result = await ProjectPipeline.exportAsync(dir, "dist", { minify: true });
+      expect(result.success).toBe(true);
+
+      const html = fs.readFileSync(path.join(dir, "dist", "index.html"), "utf-8");
+      const scripts = [...html.matchAll(/<script(?![^>]*\bsrc=)[^>]*>([\s\S]*?)<\/script>/g)].map((m) => m[1]);
+      expect(scripts.length).toBeGreaterThan(0);
+      for (const code of scripts) {
+        expect(() => new vm.Script(code), "inline script must parse: " + code.slice(0, 120)).not.toThrow();
+      }
+
+      // The form-post guard survived minification (a regex literal with
+      // escaped slashes used to be eaten as a line comment, truncating the
+      // script at `const isRemote = /^https?:/`).
+      const forms = scripts.find((s) => s.includes("data-nova-submit"));
+      expect(forms).toBeDefined();
+      expect(forms).toContain("isRemote");
+      expect(forms!.includes("/^https?:/ if")).toBe(false);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }, 60000);
 });
