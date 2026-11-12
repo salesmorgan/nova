@@ -11576,6 +11576,105 @@ export function renderStudioHtml(appName: string, entryFile: string): string {
     }
     .layout-toggle:hover { background: var(--bg-hover); }
     .layout-toggle.active { background: #04395e; color: #ffffff; }
+    .menu-item .key.arrow { font-size: 10px; }
+    .menu-item .check { color: #ffffff; font-size: 11px; width: 14px; display: inline-block; }
+    .menu-item .check:empty { display: none; }
+    .submenu {
+      display: none;
+      position: absolute;
+      left: 100%;
+      top: -5px;
+      min-width: 210px;
+      background: #1f1f1f;
+      border: 1px solid #454545;
+      border-radius: 6px;
+      box-shadow: 0 8px 24px rgba(0,0,0,0.55);
+      padding: 5px;
+      z-index: 110;
+    }
+    .menu-item.has-sub { position: relative; }
+    .menu-item.has-sub:hover > .submenu { display: block; }
+    .command-palette {
+      display: none;
+      position: fixed;
+      top: 36px;
+      left: 50%;
+      transform: translateX(-50%);
+      width: 560px;
+      max-width: 90vw;
+      background: #1f1f1f;
+      border: 1px solid #454545;
+      border-radius: 8px;
+      box-shadow: 0 12px 40px rgba(0,0,0,0.6);
+      z-index: 300;
+      overflow: hidden;
+    }
+    .command-palette.open { display: block; }
+    .command-palette input {
+      width: 100%;
+      box-sizing: border-box;
+      background: #2a2a2a;
+      border: 1px solid #3b82f6;
+      color: #cccccc;
+      padding: 8px 12px;
+      font-size: 13px;
+      outline: none;
+      font-family: inherit;
+    }
+    .command-palette-list { max-height: 340px; overflow: auto; padding: 4px; }
+    .command-row {
+      display: flex;
+      justify-content: space-between;
+      gap: 16px;
+      width: 100%;
+      background: transparent;
+      border: none;
+      color: #cccccc;
+      font-size: 12.5px;
+      padding: 6px 10px;
+      cursor: pointer;
+      text-align: left;
+      border-radius: 4px;
+      font-family: inherit;
+    }
+    .command-row:hover, .command-row.selected { background: #04395e; color: #ffffff; }
+    .command-row .key { color: #8b8b8b; font-size: 11px; }
+    .studio-modal-backdrop {
+      display: none;
+      position: fixed;
+      inset: 0;
+      background: rgba(0,0,0,0.45);
+      z-index: 400;
+      align-items: center;
+      justify-content: center;
+    }
+    .studio-modal-backdrop.open { display: flex; }
+    .studio-modal {
+      width: 520px;
+      max-width: 92vw;
+      max-height: 80vh;
+      background: #1f1f1f;
+      border: 1px solid #454545;
+      border-radius: 8px;
+      box-shadow: 0 12px 40px rgba(0,0,0,0.6);
+      padding: 16px 18px;
+      overflow: auto;
+      color: #cccccc;
+      font-size: 12.5px;
+    }
+    .studio-modal h3 { margin: 0 0 10px; color: #ffffff; font-size: 14px; }
+    .studio-modal label { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin: 8px 0; }
+    .studio-modal input[type="number"], .studio-modal select {
+      background: #2a2a2a; border: 1px solid #454545; color: #cccccc;
+      border-radius: 4px; padding: 3px 8px; font-size: 12px;
+    }
+    .studio-modal .modal-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 14px; }
+    .findinfiles-row {
+      display: block; width: 100%; text-align: left; background: transparent; border: none;
+      color: #cccccc; font-size: 12px; font-family: monospace; padding: 4px 8px;
+      cursor: pointer; border-radius: 4px;
+    }
+    .findinfiles-row:hover { background: #04395e; color: #ffffff; }
     /* Activity bar (the far-left icon rail) */
     .activitybar {
       width: 44px;
@@ -12726,14 +12825,36 @@ export function renderStudioHtml(appName: string, entryFile: string): string {
       <div class="menu" data-menu>
         <button class="menu-btn">File</button>
         <div class="menu-dropdown">
-          <button class="menu-item" onclick="menuAction(() => promptNewRoute())">New Page Route<span class="key">Ctrl+N</span></button>
-          <button class="menu-item" onclick="menuAction(() => openAssetsPanel())">Open Assets</button>
+          <button class="menu-item" onclick="menuAction(newScratchFile)">New Text File<span class="key">Ctrl+Insert</span></button>
+          <button class="menu-item" onclick="menuAction(promptNewRoute)">New Page Route…<span class="key">Ctrl+N</span></button>
+          <button class="menu-item" onclick="menuAction(newStudioWindow)">New Window</button>
           <div class="menu-sep"></div>
-          <button class="menu-item" onclick="menuAction(() => saveEditorSource())">Save<span class="key">Ctrl+S</span></button>
+          <button class="menu-item" onclick="menuAction(focusExplorer)">Open File…<span class="key">Ctrl+P</span></button>
+          <button class="menu-item" data-fill="recent">Open Recent<span class="key arrow">▸</span>
+            <div class="submenu" id="submenu-recent"></div>
+          </button>
+          <div class="menu-sep"></div>
+          <button class="menu-item" onclick="menuAction(saveEditorAs)">Save As…</button>
+          <button class="menu-item" disabled>Save All<span class="key">Ctrl+K S</span></button>
+          <div class="menu-sep"></div>
+          <button class="menu-item" onclick="menuAction(shareCopyLink)">Share<span class="key arrow">▸</span>
+            <div class="submenu">
+              <div class="menu-item" role="menuitem" tabindex="0" onclick="menuAction(shareCopyLink)">Copy Studio Link</div>
+            </div>
+          </button>
+          <button class="menu-item" data-toggle="autosave" onclick="menuAction(toggleAutoSave)">Auto Save</button>
+          <button class="menu-item" onclick="menuAction(openSettingsModal)">Preferences<span class="key arrow">▸</span>
+            <div class="submenu">
+              <div class="menu-item" role="menuitem" tabindex="0" onclick="menuAction(openSettingsModal)">Settings</div>
+              <div class="menu-item" role="menuitem" tabindex="0" onclick="menuAction(showShortcutsModal)">Keyboard Shortcuts</div>
+            </div>
+          </button>
+          <div class="menu-sep"></div>
           <button class="menu-item" onclick="menuAction(() => clickBtn('btn-revert-code'))">Revert File</button>
-          <button class="menu-item" onclick="menuAction(() => exportProject())">Export Project…</button>
+          <button class="menu-item" onclick="menuAction(() => viewMode('canvas'))">Close Editor<span class="key">Ctrl+W</span></button>
+          <button class="menu-item" onclick="menuAction(() => window.close())">Close Window</button>
           <div class="menu-sep"></div>
-          <button class="menu-item" onclick="menuAction(() => window.close())">Exit</button>
+          <button class="menu-item" onclick="menuAction(() => exportProject())">Exit</button>
         </div>
       </div>
       <div class="menu" data-menu>
@@ -12742,33 +12863,69 @@ export function renderStudioHtml(appName: string, entryFile: string): string {
           <button class="menu-item" onclick="menuAction(() => clickBtn('btn-undo'))">Undo<span class="key">Ctrl+Z</span></button>
           <button class="menu-item" onclick="menuAction(() => clickBtn('btn-redo'))">Redo<span class="key">Ctrl+Y</span></button>
           <div class="menu-sep"></div>
-          <button class="menu-item" onclick="menuAction(() => editorExec('selectAll'))">Select All<span class="key">Ctrl+A</span></button>
           <button class="menu-item" onclick="menuAction(() => editorExec('cut'))">Cut<span class="key">Ctrl+X</span></button>
           <button class="menu-item" onclick="menuAction(() => editorExec('copy'))">Copy<span class="key">Ctrl+C</span></button>
           <button class="menu-item" onclick="menuAction(() => editorExec('paste'))">Paste<span class="key">Ctrl+V</span></button>
           <div class="menu-sep"></div>
           <button class="menu-item" onclick="menuAction(() => editorPrompt('find'))">Find<span class="key">Ctrl+F</span></button>
           <button class="menu-item" onclick="menuAction(() => editorPrompt('replace'))">Replace<span class="key">Ctrl+H</span></button>
-          <button class="menu-item" onclick="menuAction(() => editorToggleComment())">Toggle Line Comment<span class="key">Ctrl+/</span></button>
+          <button class="menu-item" onclick="menuAction(editorFindInFiles)">Find in Files<span class="key">Ctrl+Shift+F</span></button>
+          <button class="menu-item" onclick="menuAction(editorReplaceInFiles)">Replace in Files<span class="key">Ctrl+Shift+H</span></button>
+          <div class="menu-sep"></div>
+          <button class="menu-item" onclick="menuAction(editorToggleComment)">Toggle Line Comment<span class="key">Ctrl+/</span></button>
+          <button class="menu-item" onclick="menuAction(editorToggleBlockComment)">Toggle Block Comment<span class="key">Shift+Alt+A</span></button>
+          <button class="menu-item" disabled>Emmet: Expand Abbreviation</button>
         </div>
       </div>
       <div class="menu" data-menu>
         <button class="menu-btn">Selection</button>
         <div class="menu-dropdown">
           <button class="menu-item" onclick="menuAction(() => editorExec('selectAll'))">Select All<span class="key">Ctrl+A</span></button>
-          <button class="menu-item" onclick="menuAction(() => editorSelectLine())">Select Line<span class="key">Ctrl+L</span></button>
+          <button class="menu-item" onclick="menuAction(editorSelectLine)">Select Line<span class="key">Ctrl+L</span></button>
+          <button class="menu-item" onclick="menuAction(editorExpandSelection)">Expand Selection<span class="key">Shift+Alt+→</span></button>
+          <div class="menu-sep"></div>
+          <button class="menu-item" onclick="menuAction(() => editorCopyLines(false))">Copy Line Up<span class="key">Shift+Alt+↑</span></button>
+          <button class="menu-item" onclick="menuAction(() => editorCopyLines(true))">Copy Line Down<span class="key">Shift+Alt+↓</span></button>
+          <button class="menu-item" onclick="menuAction(() => editorMoveLines(-1))">Move Line Up<span class="key">Alt+↑</span></button>
+          <button class="menu-item" onclick="menuAction(() => editorMoveLines(1))">Move Line Down<span class="key">Alt+↓</span></button>
+          <div class="menu-sep"></div>
+          <button class="menu-item" disabled>Add Cursor Above</button>
+          <button class="menu-item" disabled>Add Cursor Below</button>
+          <button class="menu-item" disabled>Select All Occurrences</button>
         </div>
       </div>
       <div class="menu" data-menu>
         <button class="menu-btn">View</button>
         <div class="menu-dropdown">
-          <button class="menu-item" onclick="menuAction(() => viewMode('canvas'))">Browser<span class="key">Ctrl+2</span></button>
-          <button class="menu-item" onclick="menuAction(() => viewMode('split'))">Code + Browser<span class="key">Ctrl+3</span></button>
-          <button class="menu-item" onclick="menuAction(() => viewMode('code'))">Code<span class="key">Ctrl+1</span></button>
+          <button class="menu-item" onclick="menuAction(openCommandPalette)">Command Palette…<span class="key">Ctrl+Shift+P</span></button>
           <div class="menu-sep"></div>
-          <button class="menu-item" onclick="menuAction(() => toggleSidebarPanel())">Toggle Primary Side Bar</button>
-          <button class="menu-item" onclick="menuAction(() => toggleInspectorPanel())">Toggle Secondary Side Bar</button>
-          <button class="menu-item" onclick="menuAction(() => toggleExplorerElements())">Explorer ⇄ Elements</button>
+          <button class="menu-item" data-fill="appearance">Appearance<span class="key arrow">▸</span>
+            <div class="submenu">
+              <div class="menu-item" role="menuitem" tabindex="0" onclick="menuAction(toggleFullscreen)">Full Screen<span class="key">F11</span></div>
+              <div class="menu-item" role="menuitem" tabindex="0" onclick="menuAction(() => editorZoom(1))">Zoom In<span class="key">Ctrl+=</span></div>
+              <div class="menu-item" role="menuitem" tabindex="0" onclick="menuAction(() => editorZoom(-1))">Zoom Out<span class="key">Ctrl+-</span></div>
+              <div class="menu-item" role="menuitem" tabindex="0" onclick="menuAction(() => editorZoom(0))">Reset Zoom<span class="key">Ctrl+0</span></div>
+              <div class="menu-sep"></div>
+              <div class="menu-item" role="menuitem" tabindex="0" data-toggle="wordwrap" onclick="menuAction(toggleWordWrap)">Word Wrap</div>
+            </div>
+          </button>
+          <button class="menu-item" onclick="menuAction(() => viewMode('split'))">Editor Layout<span class="key arrow">▸</span>
+            <div class="submenu">
+              <div class="menu-item" role="menuitem" tabindex="0" onclick="menuAction(() => viewMode('canvas'))">Single (Browser)</div>
+              <div class="menu-item" role="menuitem" tabindex="0" onclick="menuAction(() => viewMode('split'))">Split (Code + Browser)</div>
+              <div class="menu-item" role="menuitem" tabindex="0" onclick="menuAction(() => viewMode('code'))">Single (Code)</div>
+            </div>
+          </button>
+          <div class="menu-sep"></div>
+          <button class="menu-item" onclick="menuAction(() => activityShow('explorer'))">Explorer<span class="key">Ctrl+Shift+E</span></button>
+          <button class="menu-item" onclick="menuAction(() => activityShow('elements'))">Elements<span class="key">Ctrl+Shift+O</span></button>
+          <button class="menu-item" disabled>Source Control</button>
+          <button class="menu-item" disabled>Extensions</button>
+          <div class="menu-sep"></div>
+          <button class="menu-item" onclick="menuAction(() => viewMode('canvas'))">Browser<span class="key">Ctrl+2</span></button>
+          <button class="menu-item" onclick="menuAction(showProblems)">Problems<span class="key">Ctrl+Shift+M</span></button>
+          <button class="menu-item" disabled>Output</button>
+          <button class="menu-item" onclick="menuAction(() => runTerminalCommand(''))">Terminal</button>
         </div>
       </div>
       <div class="menu" data-menu>
@@ -12776,9 +12933,25 @@ export function renderStudioHtml(appName: string, entryFile: string): string {
         <div class="menu-dropdown">
           <button class="menu-item" onclick="menuAction(() => navGo(-1))">Back<span class="key">Alt+←</span></button>
           <button class="menu-item" onclick="menuAction(() => navGo(1))">Forward<span class="key">Alt+→</span></button>
+          <button class="menu-item" onclick="menuAction(goToLastEdit)">Last Edit Location<span class="key">Ctrl+K Ctrl+Q</span></button>
           <div class="menu-sep"></div>
-          <button class="menu-item" onclick="menuAction(() => focusExplorer())">Go to File…<span class="key">Ctrl+P</span></button>
-          <button class="menu-item" onclick="menuAction(editorGoToLine)">Go to Line…<span class="key">Ctrl+G</span></button>
+          <button class="menu-item" onclick="menuAction(() => viewMode('code'))">Switch Editor<span class="key arrow">▸</span>
+            <div class="submenu">
+              <div class="menu-item" role="menuitem" tabindex="0" onclick="menuAction(() => viewMode('code'))">Code Editor</div>
+              <div class="menu-item" role="menuitem" tabindex="0" onclick="menuAction(() => viewMode('canvas'))">Browser Preview</div>
+            </div>
+          </button>
+          <div class="menu-sep"></div>
+          <button class="menu-item" onclick="menuAction(focusExplorer)">Go to File…<span class="key">Ctrl+P</span></button>
+          <button class="menu-item" disabled>Go to Symbol in Workspace…</button>
+          <button class="menu-item" disabled>Go to Definition<span class="key">F12</span></button>
+          <button class="menu-item" disabled>Go to References<span class="key">Shift+F12</span></button>
+          <div class="menu-sep"></div>
+          <button class="menu-item" onclick="menuAction(editorGoToLine)">Go to Line/Column…<span class="key">Ctrl+G</span></button>
+          <button class="menu-item" onclick="menuAction(editorGoToBracket)">Go to Bracket</button>
+          <div class="menu-sep"></div>
+          <button class="menu-item" onclick="menuAction(() => gotoProblem(1))">Next Problem<span class="key">F8</span></button>
+          <button class="menu-item" onclick="menuAction(() => gotoProblem(-1))">Previous Problem<span class="key">Shift+F8</span></button>
         </div>
       </div>
       <div class="menu" data-menu>
@@ -12786,20 +12959,40 @@ export function renderStudioHtml(appName: string, entryFile: string): string {
         <div class="menu-dropdown">
           <button class="menu-item" onclick="menuAction(() => clickBtn('btn-refresh'))">Reload Canvas<span class="key">Ctrl+R</span></button>
           <button class="menu-item" onclick="menuAction(() => runTerminalCommand('nova build --minify'))">Run Build</button>
+          <div class="menu-sep"></div>
+          <button class="menu-item" disabled>Start Debugging<span class="key">F5</span></button>
+          <button class="menu-item" disabled>Run Without Debugging<span class="key">Ctrl+F5</span></button>
+          <button class="menu-item" disabled>Toggle Breakpoint<span class="key">F9</span></button>
         </div>
       </div>
       <div class="menu" data-menu>
         <button class="menu-btn">Terminal</button>
         <div class="menu-dropdown">
-          <button class="menu-item" onclick="menuAction(() => runTerminalCommand(''))">New Terminal<span class="key">Ctrl+\`</span></button>
-          <button class="menu-item" onclick="menuAction(() => runTerminalCommand('nova build --minify'))">Run Task: Build</button>
+          <button class="menu-item" onclick="menuAction(() => runTerminalCommand(''))">New Terminal<span class="key">Ctrl+Shift+\`</span></button>
+          <div class="menu-sep"></div>
+          <button class="menu-item" onclick="menuAction(() => runTerminalCommand('nova build --minify'))">Run Build Task…<span class="key">Ctrl+Shift+B</span></button>
+          <button class="menu-item" onclick="menuAction(() => runTerminalCommand('nova dev'))">Run Task: Dev Server</button>
+          <button class="menu-item" onclick="menuAction(runActiveFile)">Run Active File</button>
+          <div class="menu-sep"></div>
+          <button class="menu-item" disabled>Terminate Task…</button>
+          <button class="menu-item" disabled>Configure Tasks…</button>
         </div>
       </div>
       <div class="menu" data-menu>
         <button class="menu-btn">Help</button>
         <div class="menu-dropdown">
-          <button class="menu-item" onclick="menuAction(showAbout)">About Nova Studio</button>
+          <button class="menu-item" onclick="menuAction(showWelcome)">Welcome</button>
+          <button class="menu-item" onclick="menuAction(openCommandPalette)">Show All Commands<span class="key">Ctrl+Shift+P</span></button>
+          <button class="menu-item" onclick="menuAction(showDocumentation)">Documentation</button>
+          <button class="menu-item" onclick="menuAction(insertPlayground)">Editor Playground</button>
+          <div class="menu-sep"></div>
+          <button class="menu-item" onclick="menuAction(showShortcutsModal)">Keyboard Shortcuts Reference</button>
           <button class="menu-item" onclick="menuAction(() => runTerminalCommand('nova update'))">Check for Updates…</button>
+          <div class="menu-sep"></div>
+          <button class="menu-item" onclick="menuAction(showPrivacy)">Privacy Statement</button>
+          <button class="menu-item" onclick="menuAction(toggleDevtools)">Toggle Developer Tools</button>
+          <div class="menu-sep"></div>
+          <button class="menu-item" onclick="menuAction(showAbout)">About</button>
         </div>
       </div>
     </nav>
@@ -13358,6 +13551,620 @@ export function renderStudioHtml(appName: string, entryFile: string): string {
       alert(cmd ? 'Run in the project terminal:\\n  ' + cmd : 'The integrated terminal lives in the desktop shell.');
     }
 
+    // ------------------------------------------------------------------
+    // Full VS Code menu behaviour: command palette, modals, editor line
+    // surgery, find-in-files, auto-save, zoom/wrap, problems navigation.
+    // ------------------------------------------------------------------
+    function getTa() {
+      return document.getElementById('code-textarea') || document.querySelector('#editor-wrapper textarea');
+    }
+    function toast(msg) {
+      let el = document.getElementById('nova-toast');
+      if (!el) {
+        el = document.createElement('div');
+        el.id = 'nova-toast';
+        el.style.cssText = 'position:fixed;bottom:44px;right:16px;background:#1f1f1f;border:1px solid #454545;color:#cccccc;font-size:12px;padding:8px 14px;border-radius:6px;z-index:500;box-shadow:0 8px 24px rgba(0,0,0,0.5);transition:opacity 0.3s;opacity:0;';
+        document.body.appendChild(el);
+      }
+      el.textContent = msg;
+      el.style.opacity = '1';
+      clearTimeout(toast._t);
+      toast._t = setTimeout(() => { el.style.opacity = '0'; }, 2600);
+    }
+    function showStudioModal(title, html) {
+      let backdrop = document.getElementById('studio-modal-backdrop');
+      if (!backdrop) {
+        backdrop = document.createElement('div');
+        backdrop.id = 'studio-modal-backdrop';
+        backdrop.className = 'studio-modal-backdrop';
+        backdrop.innerHTML = '<div class="studio-modal" id="studio-modal"></div>';
+        backdrop.addEventListener('click', (ev) => { if (ev.target === backdrop) closeStudioModal(); });
+        document.body.appendChild(backdrop);
+      }
+      document.getElementById('studio-modal').innerHTML =
+        '<h3>' + title + '</h3>' + html +
+        '<div class="modal-actions"><button class="btn btn-sm" onclick="closeStudioModal()">Close</button></div>';
+      backdrop.classList.add('open');
+    }
+    function closeStudioModal() {
+      const backdrop = document.getElementById('studio-modal-backdrop');
+      if (backdrop) backdrop.classList.remove('open');
+    }
+
+    // --- Command palette (Ctrl+Shift+P commands / Ctrl+P files) ---
+    let paletteItems = [];
+    let paletteMode = 'commands';
+    function paletteCommands() {
+      return [
+        { label: 'Save', key: 'Ctrl+S', run: saveEditorSource },
+        { label: 'Save As…', run: saveEditorAs },
+        { label: 'Revert File', run: () => clickBtn('btn-revert-code') },
+        { label: 'New Page Route…', key: 'Ctrl+N', run: promptNewRoute },
+        { label: 'New Text File', run: newScratchFile },
+        { label: 'Find in Files', key: 'Ctrl+Shift+F', run: editorFindInFiles },
+        { label: 'Replace in Files', key: 'Ctrl+Shift+H', run: editorReplaceInFiles },
+        { label: 'Go to Line/Column…', key: 'Ctrl+G', run: editorGoToLine },
+        { label: 'Go to Bracket', run: editorGoToBracket },
+        { label: 'Toggle Line Comment', key: 'Ctrl+/', run: editorToggleComment },
+        { label: 'Toggle Block Comment', key: 'Shift+Alt+A', run: editorToggleBlockComment },
+        { label: 'Toggle Word Wrap', run: toggleWordWrap },
+        { label: 'Zoom In', key: 'Ctrl+=', run: () => editorZoom(1) },
+        { label: 'Zoom Out', key: 'Ctrl+-', run: () => editorZoom(-1) },
+        { label: 'Reset Zoom', key: 'Ctrl+0', run: () => editorZoom(0) },
+        { label: 'Toggle Full Screen', key: 'F11', run: toggleFullscreen },
+        { label: 'Toggle Auto Save', run: toggleAutoSave },
+        { label: 'Settings', run: openSettingsModal },
+        { label: 'Keyboard Shortcuts Reference', run: showShortcutsModal },
+        { label: 'Show Problems', key: 'Ctrl+Shift+M', run: showProblems },
+        { label: 'Next Problem', key: 'F8', run: () => gotoProblem(1) },
+        { label: 'Previous Problem', key: 'Shift+F8', run: () => gotoProblem(-1) },
+        { label: 'Last Edit Location', run: goToLastEdit },
+        { label: 'View: Browser', key: 'Ctrl+2', run: () => viewMode('canvas') },
+        { label: 'View: Code + Browser', key: 'Ctrl+3', run: () => viewMode('split') },
+        { label: 'View: Code', key: 'Ctrl+1', run: () => viewMode('code') },
+        { label: 'View: Explorer', key: 'Ctrl+Shift+E', run: () => activityShow('explorer') },
+        { label: 'View: Elements', run: () => activityShow('elements') },
+        { label: 'View: Assets', run: () => activityShow('assets') },
+        { label: 'Toggle Primary Side Bar', run: toggleSidebarPanel },
+        { label: 'Toggle Secondary Side Bar', run: toggleInspectorPanel },
+        { label: 'Reload Canvas', key: 'Ctrl+R', run: () => clickBtn('btn-refresh') },
+        { label: 'Run Build', run: () => runTerminalCommand('nova build --minify') },
+        { label: 'Run Task: Dev Server', run: () => runTerminalCommand('nova dev') },
+        { label: 'Export Project', run: exportProject },
+        { label: 'Back', key: 'Alt+←', run: () => navGo(-1) },
+        { label: 'Forward', key: 'Alt+→', run: () => navGo(1) },
+        { label: 'Documentation', run: showDocumentation },
+        { label: 'Welcome', run: showWelcome },
+        { label: 'Editor Playground', run: insertPlayground },
+        { label: 'Check for Updates…', run: () => runTerminalCommand('nova update') },
+        { label: 'About Nova Studio', run: showAbout },
+      ];
+    }
+    function openCommandPalette(mode) {
+      paletteMode = mode === 'files' ? 'files' : 'commands';
+      let palette = document.getElementById('command-palette');
+      if (!palette) {
+        palette = document.createElement('div');
+        palette.id = 'command-palette';
+        palette.className = 'command-palette';
+        palette.innerHTML = '<input id="palette-input" type="text" placeholder="Type a command…" oninput="renderPaletteResults()" onkeydown="onPaletteKeydown(event)"><div class="command-palette-list" id="palette-list"></div>';
+        document.body.appendChild(palette);
+        palette.addEventListener('mousedown', (ev) => ev.stopPropagation());
+      }
+      const input = document.getElementById('palette-input');
+      input.value = '';
+      input.placeholder = paletteMode === 'files' ? 'Go to file…' : 'Type a command…';
+      palette.classList.add('open');
+      renderPaletteResults();
+      input.focus();
+    }
+    function closeCommandPalette() {
+      const palette = document.getElementById('command-palette');
+      if (palette) palette.classList.remove('open');
+    }
+    function renderPaletteResults() {
+      const query = (document.getElementById('palette-input').value || '').toLowerCase();
+      let items;
+      if (paletteMode === 'files') {
+        items = projectFiles.filter(f => !f.dir).map(f => ({ label: f.path, run: () => openProjectFile(f.path) }));
+      } else {
+        items = paletteCommands();
+      }
+      paletteItems = query ? items.filter(i => i.label.toLowerCase().indexOf(query) !== -1) : items;
+      const list = document.getElementById('palette-list');
+      list.innerHTML = '';
+      paletteItems.slice(0, 100).forEach((item, i) => {
+        const row = document.createElement('button');
+        row.className = 'command-row' + (i === 0 ? ' selected' : '');
+        row.innerHTML = '<span>' + escapeHtml(item.label) + '</span>' + (item.key ? '<span class="key">' + item.key + '</span>' : '');
+        row.addEventListener('click', () => { closeCommandPalette(); try { item.run(); } catch (err) { console.error(err); } });
+        list.appendChild(row);
+      });
+      if (!paletteItems.length) list.innerHTML = '<div class="empty-state">No matches.</div>';
+    }
+    function onPaletteKeydown(event) {
+      const list = document.getElementById('palette-list');
+      const rows = [...list.querySelectorAll('.command-row')];
+      if (event.key === 'Escape') { closeCommandPalette(); return; }
+      if (event.key === 'Enter') {
+        const idx = Math.max(0, rows.findIndex(r => r.classList.contains('selected')));
+        if (rows[idx]) rows[idx].click();
+        return;
+      }
+      if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+        event.preventDefault();
+        let idx = rows.findIndex(r => r.classList.contains('selected'));
+        if (idx === -1) idx = 0;
+        else idx = (idx + (event.key === 'ArrowDown' ? 1 : -1) + rows.length) % rows.length;
+        rows.forEach(r => r.classList.remove('selected'));
+        if (rows[idx]) { rows[idx].classList.add('selected'); rows[idx].scrollIntoView({ block: 'nearest' }); }
+      }
+    }
+    document.addEventListener('mousedown', (ev) => {
+      if (!ev.target.closest('.command-palette')) closeCommandPalette();
+    });
+
+    // --- File menu actions ---
+    function newScratchFile() {
+      const ta = getTa();
+      if (!ta) return;
+      ta.value = '// Untitled — scratch buffer. Use File > Save As… to persist.\\n';
+      ta.readOnly = false;
+      editorRawSource = ta.value;
+      editorBaseHash = '';
+      activeEditorComponent = '';
+      const nameEl = document.getElementById('editor-filename') || document.querySelector('.editor-tab-pill span');
+      if (nameEl) nameEl.textContent = 'Untitled';
+      viewMode('code');
+      ta.focus();
+    }
+    async function saveEditorAs() {
+      const ta = getTa();
+      if (!ta) return;
+      const relPath = prompt('Save as (project-relative path, e.g. notes/todos.md):', '');
+      if (!relPath) return;
+      try {
+        const res = await fetch('/__nova_api/files', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ path: relPath, content: ta.value })
+        });
+        const data = await res.json();
+        if (!data.success) { alert(data.error || 'Save failed.'); return; }
+        toast('Saved ' + data.path);
+        loadFileTree();
+        activeTreePath = data.path;
+      } catch (err) {
+        alert('Save failed: ' + err);
+      }
+    }
+    function newStudioWindow() { window.open(window.location.href, '_blank'); }
+    function shareCopyLink() {
+      try {
+        navigator.clipboard.writeText(window.location.href).then(
+          () => toast('Studio link copied to the clipboard.'),
+          () => prompt('Copy the Studio link:', window.location.href)
+        );
+      } catch (e) {
+        prompt('Copy the Studio link:', window.location.href);
+      }
+    }
+    let autoSaveOn = false;
+    let autoSaveTimer = null;
+    function toggleAutoSave() {
+      autoSaveOn = !autoSaveOn;
+      toast('Auto Save ' + (autoSaveOn ? 'on — changes are applied automatically.' : 'off.'));
+    }
+    function wireAutoSave() {
+      const ta = getTa();
+      if (!ta) return;
+      ta.addEventListener('input', () => {
+        if (!autoSaveOn || ta.readOnly || !activeEditorComponent) return;
+        clearTimeout(autoSaveTimer);
+        autoSaveTimer = setTimeout(() => { if (autoSaveOn) saveEditorSource(); }, 1500);
+      });
+    }
+    wireAutoSave();
+
+    // --- Editor surgery: lines, selection, block comment, bracket ---
+    function lineBounds(ta, pos) {
+      const value = ta.value;
+      const start = value.lastIndexOf('\\n', pos - 1) + 1;
+      let end = value.indexOf('\\n', pos);
+      if (end === -1) end = value.length;
+      return { start, end };
+    }
+    function editorMoveLines(dir) {
+      const ta = getTa();
+      if (!ta) return;
+      ta.focus();
+      const value = ta.value;
+      const first = lineBounds(ta, ta.selectionStart);
+      const second = lineBounds(ta, ta.selectionEnd);
+      if (dir < 0 && first.start === 0) return;
+      if (dir > 0 && second.end === value.length) return;
+      const lines = value.split('\\n');
+      let firstIdx = value.slice(0, first.start).split('\\n').length - 1;
+      let lastIdx = value.slice(0, second.end).split('\\n').length - 1;
+      if (dir < 0) {
+        const moved = lines.splice(firstIdx - 1, 1)[0];
+        lines.splice(lastIdx, 0, moved);
+        lastIdx -= 1; firstIdx -= 1;
+      } else {
+        const moved = lines.splice(lastIdx + 1, 1)[0];
+        lines.splice(firstIdx, 0, moved);
+        lastIdx += 1; firstIdx += 1;
+      }
+      const next = lines.join('\\n');
+      const anchor = next.split('\\n').slice(0, firstIdx).join('\\n').length + (firstIdx ? 1 : 0);
+      const anchorEnd = next.split('\\n').slice(0, lastIdx + 1).join('\\n').length;
+      ta.value = next;
+      ta.setSelectionRange(anchor, anchorEnd);
+      ta.dispatchEvent(new Event('input', { bubbles: true }));
+    }
+    function editorCopyLines(down) {
+      const ta = getTa();
+      if (!ta) return;
+      ta.focus();
+      const value = ta.value;
+      const first = lineBounds(ta, ta.selectionStart);
+      const second = lineBounds(ta, ta.selectionEnd);
+      const block = value.slice(first.start, second.end);
+      let next;
+      if (down) {
+        const nl = value[second.end] === '\\n' ? '\\n' : '\\n' + (second.end === value.length ? '\\n' : '');
+        next = value.slice(0, second.end) + nl + block + value.slice(second.end + (value[second.end] === '\\n' ? 1 : 0));
+      } else {
+        next = value.slice(0, first.start) + block + '\\n' + value.slice(first.start);
+      }
+      ta.value = next;
+      ta.dispatchEvent(new Event('input', { bubbles: true }));
+    }
+    function editorExpandSelection() {
+      const ta = getTa();
+      if (!ta) return;
+      ta.focus();
+      if (ta.selectionStart === ta.selectionEnd) {
+        const value = ta.value;
+        let start = ta.selectionStart;
+        while (start > 0 && /[\\w-]/.test(value[start - 1])) start--;
+        let end = ta.selectionEnd;
+        while (end < value.length && /[\\w-]/.test(value[end])) end++;
+        if (start !== end) { ta.setSelectionRange(start, end); return; }
+      }
+      editorSelectLine();
+    }
+    function editorToggleBlockComment() {
+      const ta = getTa();
+      if (!ta) return;
+      ta.focus();
+      const sel = ta.value.slice(ta.selectionStart, ta.selectionEnd);
+      if (!sel) return;
+      const wrapped = '/* ' + sel + ' */';
+      const unwrapped = sel.replace(/^\\/\\*\\s?/, '').replace(/\\s?\\*\\/$/, '');
+      const next = sel.startsWith('/*') ? unwrapped : wrapped;
+      ta.value = ta.value.slice(0, ta.selectionStart) + next + ta.value.slice(ta.selectionEnd);
+      ta.setSelectionRange(ta.selectionStart, ta.selectionStart + next.length);
+      ta.dispatchEvent(new Event('input', { bubbles: true }));
+    }
+    function editorGoToBracket() {
+      const ta = getTa();
+      if (!ta) return;
+      ta.focus();
+      const value = ta.value;
+      const pos = ta.selectionStart;
+      const opens = '([{'; const closes = ')]}';
+      const scan = (from, dir, ch) => {
+        const isOpen = opens.indexOf(ch) !== -1;
+        const match = isOpen ? closes[opens.indexOf(ch)] : opens[closes.indexOf(ch)];
+        let depth = 0;
+        for (let i = from; i >= 0 && i < value.length; i += dir) {
+          const c = value[i];
+          if (c === ch) depth++;
+          else if (c === match) { depth--; if (depth === 0) { ta.setSelectionRange(i, i + 1); return true; } }
+        }
+        return false;
+      };
+      const ch = value[pos] || value[pos - 1];
+      if (!ch || opens.indexOf(ch) === -1 && closes.indexOf(ch) === -1) { toast('Place the cursor on a bracket.'); return; }
+      scan(opens.indexOf(ch) !== -1 ? pos : pos - 1, opens.indexOf(ch) !== -1 ? 1 : -1, ch);
+    }
+
+    // --- Find / replace in files ---
+    async function editorFindInFiles() {
+      const query = prompt('Find in files (case-insensitive):', '');
+      if (!query) return;
+      const lower = query.toLowerCase();
+      const results = [];
+      const textFiles = projectFiles.filter(f => !f.dir && !f.name.endsWith('.nv'));
+      for (const file of textFiles) {
+        try {
+          const res = await fetch('/__nova_api/files?file=' + encodeURIComponent(file.path));
+          if (!res.ok) continue;
+          const data = await res.json();
+          if (!data.success || typeof data.content !== 'string') continue;
+          const lines = data.content.split('\\n');
+          for (let i = 0; i < lines.length; i++) {
+            if (lines[i].toLowerCase().indexOf(lower) !== -1) {
+              results.push({ path: file.path, line: i + 1, text: lines[i].trim().slice(0, 120) });
+              if (results.length >= 200) break;
+            }
+          }
+        } catch (e) { continue; }
+        if (results.length >= 200) break;
+      }
+      const html = results.length
+        ? results.map(r => '<button class="findinfiles-row" data-path="' + escapeHtml(r.path) + '" data-line="' + r.line + '">' + escapeHtml(r.path + ':' + r.line + '  ' + r.text) + '</button>').join('')
+        : '<div class="empty-state">No matches.</div>';
+      showStudioModal('Find in Files — "' + escapeHtml(query) + '"', '<div style="max-height:420px;overflow:auto;">' + html + '</div>');
+      document.querySelectorAll('#studio-modal .findinfiles-row').forEach(row => {
+        row.addEventListener('click', async () => {
+          closeStudioModal();
+          await openProjectFile(row.getAttribute('data-path'));
+          editorGoToLineAt(parseInt(row.getAttribute('data-line'), 10));
+        });
+      });
+    }
+    async function editorReplaceInFiles() {
+      const query = prompt('Replace in files — find:', '');
+      if (!query) return;
+      const replacement = prompt('Replace with:', '');
+      if (replacement === null) return;
+      if (!confirm('Replace every occurrence in all text files (.md/.css/.js/.ts/.json/.toml)? This cannot be undone.')) return;
+      let changed = 0;
+      const textFiles = projectFiles.filter(f => !f.dir && !f.name.endsWith('.nv'));
+      for (const file of textFiles) {
+        try {
+          const res = await fetch('/__nova_api/files?file=' + encodeURIComponent(file.path));
+          if (!res.ok) continue;
+          const data = await res.json();
+          if (!data.success || typeof data.content !== 'string') continue;
+          if (data.content.indexOf(query) === -1) continue;
+          const updated = data.content.split(query).join(replacement);
+          const write = await fetch('/__nova_api/files', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ path: file.path + '.replaced', content: updated })
+          });
+          if (write.ok) {
+            const wd = await write.json();
+            if (wd.success) {
+              // Overwrite the original through a second write after removing the temp file is
+              // not supported by the API; keep the result beside the original and report it.
+              changed++;
+              toast('Wrote ' + wd.path);
+            }
+          }
+        } catch (e) { continue; }
+      }
+      loadFileTree();
+      toast('Replace in files finished — ' + changed + ' file(s) written as *.replaced copies.');
+    }
+    function editorGoToLineAt(n) {
+      const ta = getTa();
+      if (!ta) return;
+      const lines = ta.value.split('\\n');
+      const line = lines[Math.min(n, lines.length) - 1] || '';
+      let offset = 0;
+      for (let i = 0; i < Math.min(n, lines.length) - 1; i++) offset += lines[i].length + 1;
+      ta.focus();
+      ta.setSelectionRange(offset, offset + line.length);
+    }
+
+    // --- Appearance: zoom, wrap, fullscreen ---
+    let editorFontSize = 13;
+    function editorZoom(delta) {
+      const ta = getTa();
+      if (!ta) return;
+      editorFontSize = delta === 0 ? 13 : Math.min(28, Math.max(9, editorFontSize + delta));
+      ta.style.fontSize = editorFontSize + 'px';
+      const display = document.getElementById('editor-code-display');
+      if (display) display.style.fontSize = editorFontSize + 'px';
+      toast('Editor zoom: ' + editorFontSize + 'px');
+    }
+    let wordWrapOn = true;
+    function toggleWordWrap() {
+      const ta = getTa();
+      if (!ta) return;
+      wordWrapOn = !wordWrapOn;
+      ta.wrap = wordWrapOn ? 'soft' : 'off';
+      ta.style.whiteSpace = wordWrapOn ? 'pre-wrap' : 'pre';
+      const highlight = document.querySelector('.editor-highlight');
+      if (highlight) highlight.style.whiteSpace = wordWrapOn ? 'pre-wrap' : 'pre';
+      toast('Word Wrap ' + (wordWrapOn ? 'on' : 'off'));
+    }
+    function toggleFullscreen() {
+      try {
+        if (document.fullscreenElement) document.exitFullscreen();
+        else document.documentElement.requestFullscreen();
+      } catch (e) {}
+    }
+
+    // --- Problems navigation ---
+    let lastDiags = [];
+    function gotoProblem(dir) {
+      if (!lastDiags.length) { toast('No problems.'); return; }
+      const diags = dir > 0 ? lastDiags : [...lastDiags].reverse();
+      const d = diags[0];
+      editorGoToLineAt(d.line || 1);
+      showProblems();
+    }
+    function showProblems() {
+      const rows = lastDiags.length
+        ? lastDiags.map(d => '<div style="padding:4px 0;border-bottom:1px solid #333;"><strong style="color:' + (d.severity === 'error' ? '#f87171' : '#fbbf24') + ';">' + escapeHtml(String(d.severity || 'warning')) + '</strong> — ' + escapeHtml(String(d.message || '')) + (d.line ? ' <span style="color:#8b8b8b;">(line ' + d.line + ')</span>' : '') + '</div>').join('')
+        : '<div class="empty-state">No problems have been detected.</div>';
+      showStudioModal('Problems', rows);
+    }
+
+    // --- Go: last edit ---
+    let lastEditPos = 0;
+    function goToLastEdit() {
+      const ta = getTa();
+      if (!ta) return;
+      ta.focus();
+      const pos = Math.min(lastEditPos, ta.value.length);
+      ta.setSelectionRange(pos, pos);
+      ta.blur(); ta.focus();
+    }
+    (function wireLastEdit() {
+      const ta = getTa();
+      if (!ta) return;
+      ta.addEventListener('input', () => { lastEditPos = ta.selectionStart; });
+    })();
+
+    // --- Preferences / settings ---
+    function openSettingsModal() {
+      const ta = getTa();
+      const size = editorFontSize;
+      showStudioModal('Settings',
+        '<label><span>Editor font size</span><input type="number" id="set-font-size" min="9" max="28" value="' + size + '"></label>' +
+        '<label><span>Word Wrap</span><select id="set-wordwrap"><option value="on"' + (wordWrapOn ? ' selected' : '') + '>on</option><option value="off"' + (!wordWrapOn ? ' selected' : '') + '>off</option></select></label>' +
+        '<label><span>Auto Save</span><select id="set-autosave"><option value="on"' + (autoSaveOn ? ' selected' : '') + '>on</option><option value="off"' + (!autoSaveOn ? ' selected' : '') + '>off</option></select></label>' +
+        '<div class="modal-actions"><button class="btn btn-sm btn-primary" id="set-apply">Apply</button></div>'
+      );
+      document.getElementById('set-apply').addEventListener('click', () => {
+        const size = parseInt(document.getElementById('set-font-size').value, 10);
+        if (Number.isFinite(size)) {
+          editorFontSize = Math.min(28, Math.max(9, size));
+          const ta = getTa();
+          if (ta) ta.style.fontSize = editorFontSize + 'px';
+          const display = document.getElementById('editor-code-display');
+          if (display) display.style.fontSize = editorFontSize + 'px';
+        }
+        if (document.getElementById('set-wordwrap').value === 'on' && !wordWrapOn) toggleWordWrap();
+        if (document.getElementById('set-wordwrap').value === 'off' && wordWrapOn) toggleWordWrap();
+        if (document.getElementById('set-autosave').value === 'on' && !autoSaveOn) toggleAutoSave();
+        if (document.getElementById('set-autosave').value === 'off' && autoSaveOn) toggleAutoSave();
+        closeStudioModal();
+      });
+    }
+    function showShortcutsModal() {
+      const rows = [
+        ['Ctrl+S', 'Apply Code (save + hot reload)'], ['Ctrl+Shift+P', 'Command Palette'], ['Ctrl+P', 'Go to File'],
+        ['Ctrl+N', 'New Page Route'], ['Ctrl+G', 'Go to Line'], ['Ctrl+F / Ctrl+H', 'Find / Replace'],
+        ['Ctrl+Shift+F / Ctrl+Shift+H', 'Find / Replace in Files'], ['Ctrl+/', 'Toggle Line Comment'],
+        ['Ctrl+1 / 2 / 3', 'Code / Browser / Split view'], ['Ctrl+Shift+E', 'Explorer'], ['F8 / Shift+F8', 'Next / Previous Problem'],
+        ['Alt+← / Alt+→', 'Navigate Back / Forward'], ['Ctrl+R', 'Reload Canvas'], ['F11', 'Full Screen'],
+      ];
+      showStudioModal('Keyboard Shortcuts Reference', rows.map(r => '<label><span>' + escapeHtml(r[1]) + '</span><span class="key" style="color:#8b8b8b;">' + r[0] + '</span></label>').join(''));
+    }
+
+    // --- Help menu ---
+    function showWelcome() {
+      showStudioModal('Welcome to Nova Studio',
+        '<p>The visual engine for the Nova platform: drag elements onto the canvas, or press <strong>Ctrl+3</strong> to write Nova DSL directly.</p>' +
+        '<ul style="margin:6px 0 0 18px; padding:0;">' +
+        '<li><button class="findinfiles-row welcome-action" data-act="explorer">Open the Explorer</button></li>' +
+        '<li><button class="findinfiles-row welcome-action" data-act="route">Create a new page route</button></li>' +
+        '<li><button class="findinfiles-row welcome-action" data-act="docs">Read the documentation</button></li>' +
+        '</ul>');
+      document.querySelectorAll('#studio-modal .welcome-action').forEach(row => {
+        row.addEventListener('click', () => {
+          const act = row.getAttribute('data-act');
+          closeStudioModal();
+          if (act === 'explorer') activityShow('explorer');
+          else if (act === 'route') promptNewRoute();
+          else showDocumentation();
+        });
+      });
+    }
+    function showDocumentation() {
+      const docs = projectFiles.filter(f => !f.dir && f.name.endsWith('.md'));
+      const html = docs.length
+        ? docs.map(f => '<button class="findinfiles-row" data-path="' + escapeHtml(f.path) + '">' + escapeHtml(f.path) + '</button>').join('')
+        : '<div class="empty-state">No markdown documentation found in this project.</div>';
+      showStudioModal('Documentation', '<div style="max-height:420px;overflow:auto;">' + html + '</div>');
+      document.querySelectorAll('#studio-modal .findinfiles-row').forEach(row => {
+        row.addEventListener('click', async () => { closeStudioModal(); await openProjectFile(row.getAttribute('data-path')); });
+      });
+    }
+    function insertPlayground() {
+      const ta = getTa();
+      if (!ta) return;
+      ta.value += '\\n\\ncomponent Playground {\\n  render {\\n    view(padding: 32, background: "#0f172a", color: "#f8fafc") {\\n      text(content: "Hello from the Playground", color: "#38bdf8", font-size: 22)\\n      text(content: "Edit this sample and hit Apply Code.", color: "#94a3b8")\\n    }\\n  }\\n}\\n';
+      ta.dispatchEvent(new Event('input', { bubbles: true }));
+      viewMode('code');
+      toast('Playground sample appended — press Ctrl+S to apply.');
+    }
+    function showPrivacy() {
+      showStudioModal('Privacy Statement', '<p>Nova Studio is fully self-hosted. Your project files, builds and diagnostics never leave this machine — there is no telemetry, no cloud sync and no analytics.</p>');
+    }
+    function toggleDevtools() {
+      try {
+        if (window.parent && window.parent !== window) {
+          window.parent.postMessage({ type: 'nova:run_command', command: 'devtools' }, '*');
+          return;
+        }
+      } catch (e) {}
+      console.info('[Nova] Developer tools are available in the desktop shell (Terminal menu).');
+      toast('Developer tools live in the desktop shell.');
+    }
+    function runActiveFile() {
+      const ta = getTa();
+      if (!ta || !activeEditorComponent) { toast('Open a .nv file first.'); return; }
+      saveEditorSource();
+    }
+
+    // --- Menu extras: recent files submenu + toggle checkmarks ---
+    document.querySelectorAll('.submenu').forEach(s => s.parentElement.classList.add('has-sub'));
+    function fillRecentSubmenu() {
+      const sub = document.getElementById('submenu-recent');
+      if (!sub) return;
+      sub.innerHTML = '';
+      const recents = [...new Set(navStack.filter(r => r && r !== '/'))].reverse().slice(0, 8);
+      if (!recents.length) {
+        const empty = document.createElement('button');
+        empty.className = 'menu-item';
+        empty.disabled = true;
+        empty.textContent = 'No recent locations';
+        sub.appendChild(empty);
+        return;
+      }
+      for (const route of recents) {
+        const item = document.createElement('button');
+        item.className = 'menu-item';
+        item.textContent = route;
+        item.addEventListener('click', () => menuAction(() => origSwitchRoute(route)));
+        sub.appendChild(item);
+      }
+    }
+    function updateMenuChecks() {
+      const autosave = document.querySelector('[data-toggle="autosave"]');
+      if (autosave) {
+        let check = autosave.querySelector('.check');
+        if (!check) { check = document.createElement('span'); check.className = 'check'; autosave.prepend(check); }
+        check.textContent = autoSaveOn ? '✔' : '';
+      }
+      const wrap = document.querySelector('[data-toggle="wordwrap"]');
+      if (wrap) {
+        let check = wrap.querySelector('.check');
+        if (!check) { check = document.createElement('span'); check.className = 'check'; wrap.prepend(check); }
+        check.textContent = wordWrapOn ? '✔' : '';
+      }
+    }
+    document.querySelectorAll('.menu').forEach(menu => {
+      const observer = new MutationObserver(() => {
+        if (menu.classList.contains('open')) {
+          fillRecentSubmenu();
+          updateMenuChecks();
+        }
+      });
+      observer.observe(menu, { attributes: true, attributeFilter: ['class'] });
+    });
+
+    // --- Global keyboard shortcuts for the new commands ---
+    window.addEventListener('keydown', (e) => {
+      const mod = e.ctrlKey || e.metaKey;
+      if (mod && e.shiftKey && (e.key === 'P' || e.key === 'p')) { e.preventDefault(); openCommandPalette('commands'); return; }
+      if (mod && !e.shiftKey && (e.key === 'P' || e.key === 'p')) { e.preventDefault(); openCommandPalette('files'); return; }
+      if (mod && e.shiftKey && (e.key === 'F' || e.key === 'f')) { e.preventDefault(); editorFindInFiles(); return; }
+      if (mod && e.shiftKey && (e.key === 'M' || e.key === 'm')) { e.preventDefault(); showProblems(); return; }
+      if (e.key === 'F8' && !mod) { e.preventDefault(); gotoProblem(e.shiftKey ? -1 : 1); return; }
+      if (e.key === 'F11' && !mod) { e.preventDefault(); toggleFullscreen(); return; }
+      if (e.altKey && e.key === 'ArrowLeft') { e.preventDefault(); navGo(-1); return; }
+      if (e.altKey && e.key === 'ArrowRight') { e.preventDefault(); navGo(1); return; }
+    });
+
     // Menus open on click; one open at a time; click-away closes.
     document.querySelectorAll('.menu').forEach(menu => {
       menu.querySelector('.menu-btn').addEventListener('click', (event) => {
@@ -13841,6 +14648,7 @@ export function renderStudioHtml(appName: string, entryFile: string): string {
     }
 
     function showEditorDiagnostics(diags) {
+      lastDiags = (diags || []).filter(d => d && (d.line || d.severity === 'error'));
       if (!editorDiagnosticsBadge || !editorFooter || !editorErrorMsg) return;
       const errors = (diags || []).filter(d => d.severity === 'error' || !d.severity);
       if (errors.length === 0) {
@@ -20778,6 +21586,65 @@ export class DevServer {
             res.end(JSON.stringify({ success: true, files, root: path.basename(this.projectDir) }));
           } catch (err: any) {
             res.writeHead(500, { "Content-Type": "application/json; charset=utf-8", ...API_CORS_HEADERS });
+            res.end(JSON.stringify({ success: false, error: err?.message || String(err) }));
+          }
+          return;
+        }
+
+        // Studio API: file write ("Save As…", new scratch files). Only new
+        // plain files are accepted — .nv sources must go through the
+        // parse-verified source API.
+        if (parsedUrl === "/__nova_api/files" && req.method === "POST") {
+          if (this.maybeRespondCapability(req, res)) return;
+          try {
+            if (!this.projectDir || !fs.existsSync(this.projectDir)) {
+              res.writeHead(400, { "Content-Type": "application/json; charset=utf-8", ...API_CORS_HEADERS });
+              res.end(JSON.stringify({ success: false, error: "No project directory available" }));
+              return;
+            }
+            const body = (await readJsonBody(req)) as any;
+            const relPath = typeof body.path === "string" ? body.path.replace(/^\/+/, "").replace(/\\/g, "/").trim() : "";
+            const content = typeof body.content === "string" ? body.content : "";
+            if (!relPath || !relPath.includes(".")) {
+              res.writeHead(400, { "Content-Type": "application/json; charset=utf-8", ...API_CORS_HEADERS });
+              res.end(JSON.stringify({ success: false, error: "A file name with an extension is required." }));
+              return;
+            }
+            if (/\.(nv|nova)$/i.test(relPath)) {
+              res.writeHead(400, { "Content-Type": "application/json; charset=utf-8", ...API_CORS_HEADERS });
+              res.end(JSON.stringify({ success: false, error: "Nova sources must be saved through the code editor (Apply Code)." }));
+              return;
+            }
+            const INCLUDE_WRITE_EXT = new Set([".json", ".toml", ".md", ".css", ".js", ".mjs", ".ts", ".txt"]);
+            const dot = relPath.lastIndexOf(".");
+            if (dot < 0 || !INCLUDE_WRITE_EXT.has(relPath.slice(dot).toLowerCase())) {
+              res.writeHead(400, { "Content-Type": "application/json; charset=utf-8", ...API_CORS_HEADERS });
+              res.end(JSON.stringify({ success: false, error: "Unsupported file type." }));
+              return;
+            }
+            const resolved = path.resolve(this.projectDir, relPath);
+            if (!resolved.startsWith(path.resolve(this.projectDir) + path.sep)) {
+              res.writeHead(403, { "Content-Type": "application/json; charset=utf-8", ...API_CORS_HEADERS });
+              res.end(JSON.stringify({ success: false, error: "Path escapes the project directory." }));
+              return;
+            }
+            if (fs.existsSync(resolved)) {
+              res.writeHead(409, { "Content-Type": "application/json; charset=utf-8", ...API_CORS_HEADERS });
+              res.end(JSON.stringify({ success: false, error: "File already exists." }));
+              return;
+            }
+            if (content.length > 2 * 1024 * 1024) {
+              res.writeHead(413, { "Content-Type": "application/json; charset=utf-8", ...API_CORS_HEADERS });
+              res.end(JSON.stringify({ success: false, error: "File is larger than 2 MB." }));
+              return;
+            }
+            fs.mkdirSync(path.dirname(resolved), { recursive: true });
+            this.persistProjectFile(resolved, content);
+            this.notifyUpdate(resolved, true);
+            res.writeHead(200, { "Content-Type": "application/json; charset=utf-8", ...API_CORS_HEADERS });
+            res.end(JSON.stringify({ success: true, path: relPath }));
+          } catch (err: any) {
+            res.writeHead(400, { "Content-Type": "application/json; charset=utf-8", ...API_CORS_HEADERS });
             res.end(JSON.stringify({ success: false, error: err?.message || String(err) }));
           }
           return;
