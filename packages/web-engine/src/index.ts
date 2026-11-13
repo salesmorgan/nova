@@ -11664,10 +11664,13 @@ export function renderStudioHtml(appName: string, entryFile: string): string {
     }
     .studio-modal h3 { margin: 0 0 10px; color: #ffffff; font-size: 14px; }
     .studio-modal label { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin: 8px 0; }
-    .studio-modal input[type="number"], .studio-modal select {
+    .studio-modal input[type="number"], .studio-modal select, .studio-modal input[type="text"] {
       background: #2a2a2a; border: 1px solid #454545; color: #cccccc;
       border-radius: 4px; padding: 3px 8px; font-size: 12px;
     }
+    .studio-modal input[type="text"] { width: 320px; max-width: 60vw; font-family: ui-monospace, Menlo, Monaco, Consolas, monospace; }
+    .studio-modal input[type="text"]:focus { border-color: #3b82f6; outline: none; }
+    .studio-modal .modal-status { margin-top: 8px; color: #8b8b8b; font-size: 11.5px; min-height: 15px; }
     .studio-modal .modal-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 14px; }
     .findinfiles-row {
       display: block; width: 100%; text-align: left; background: transparent; border: none;
@@ -12860,8 +12863,8 @@ export function renderStudioHtml(appName: string, entryFile: string): string {
       <div class="menu" data-menu>
         <button class="menu-btn">Edit</button>
         <div class="menu-dropdown">
-          <button class="menu-item" onclick="menuAction(() => clickBtn('btn-undo'))">Undo<span class="key">Ctrl+Z</span></button>
-          <button class="menu-item" onclick="menuAction(() => clickBtn('btn-redo'))">Redo<span class="key">Ctrl+Y</span></button>
+          <button class="menu-item" onclick="menuAction(editorUndo)">Undo<span class="key">Ctrl+Z</span></button>
+          <button class="menu-item" onclick="menuAction(editorRedo)">Redo<span class="key">Ctrl+Y</span></button>
           <div class="menu-sep"></div>
           <button class="menu-item" onclick="menuAction(() => editorExec('cut'))">Cut<span class="key">Ctrl+X</span></button>
           <button class="menu-item" onclick="menuAction(() => editorExec('copy'))">Copy<span class="key">Ctrl+C</span></button>
@@ -13464,17 +13467,57 @@ export function renderStudioHtml(appName: string, entryFile: string): string {
       if (btn) btn.click();
     }
     function closeAllMenus() {
-      document.querySelectorAll('.menu.open').forEach(m => m.classList.remove('open'));
+      document.querySelectorAll('.menu.open').forEach(m => {
+        m.classList.remove('open');
+        const b = m.querySelector('.menu-btn');
+        if (b) b.setAttribute('aria-expanded', 'false');
+      });
+      document.querySelectorAll('.submenu').forEach(s => { if (s.style.display === 'block') s.style.display = ''; });
     }
     function showAbout() {
-      alert('Nova Studio — the visual engine for the Nova platform.\\nProjects are self-hosted; nothing leaves the machine.');
+      showStudioModal('About Nova Studio',
+        '<p><strong>Nova Studio</strong> — the visual engine for the Nova platform.</p>' +
+        '<p style="color:#8b8b8b;">Projects are self-hosted; nothing leaves the machine.</p>');
     }
     function editorExec(cmd) {
-      const ta = document.getElementById('code-textarea') || document.querySelector('#editor-wrapper textarea');
+      const ta = getTa();
       if (!ta) return;
       ta.focus();
       if (cmd === 'selectAll') { ta.select(); return; }
+      if (cmd === 'paste') {
+        // execCommand('paste') is blocked by the browser: use the async
+        // clipboard API and land the text at the cursor.
+        try {
+          navigator.clipboard.readText().then((text) => {
+            if (!text) return;
+            const start = ta.selectionStart;
+            const end = ta.selectionEnd;
+            ta.value = ta.value.slice(0, start) + text + ta.value.slice(end);
+            ta.setSelectionRange(start + text.length, start + text.length);
+            ta.dispatchEvent(new Event('input', { bubbles: true }));
+          }, () => toast('Paste needs the clipboard permission — use Ctrl+V.'));
+        } catch (e) { toast('Paste needs the clipboard permission — use Ctrl+V.'); }
+        return;
+      }
       try { document.execCommand(cmd); } catch (e) {}
+    }
+    function editorUndo() {
+      const ta = getTa();
+      if (ta && document.activeElement === ta) {
+        ta.focus();
+        try { document.execCommand('undo'); } catch (e) {}
+        return;
+      }
+      clickBtn('btn-undo');
+    }
+    function editorRedo() {
+      const ta = getTa();
+      if (ta && document.activeElement === ta) {
+        ta.focus();
+        try { document.execCommand('redo'); } catch (e) {}
+        return;
+      }
+      clickBtn('btn-redo');
     }
     function editorSelectLine() {
       const ta = document.getElementById('code-textarea') || document.querySelector('#editor-wrapper textarea');
@@ -13487,22 +13530,65 @@ export function renderStudioHtml(appName: string, entryFile: string): string {
       ta.setSelectionRange(start, end);
     }
     function editorPrompt(cmd) {
-      const ta = document.getElementById('code-textarea') || document.querySelector('#editor-wrapper textarea');
+      // VS Code-style find/replace widget for the current file.
+      const ta = getTa();
       if (!ta) return;
       ta.focus();
-      const query = prompt(cmd === 'find' ? 'Find:' : 'Find and replace with (comma):', '');
-      if (!query) return;
-      if (cmd === 'find') {
+      const isReplace = cmd === 'replace';
+      const sel = ta.value.slice(ta.selectionStart, ta.selectionEnd);
+      showStudioModal(isReplace ? 'Replace' : 'Find',
+        '<label><span>Find</span><input type="text" id="find-q" value="' + escapeHtml(sel.length < 120 ? sel : '') + '"></label>' +
+        (isReplace
+          ? '<label><span>Replace with</span><input type="text" id="find-r" value=""></label>'
+          : '') +
+        '<div class="modal-actions">' +
+        (isReplace
+          ? '<button class="btn btn-sm" id="find-replace-one">Replace</button><button class="btn btn-sm" id="find-replace-all">Replace All</button>'
+          : '<button class="btn btn-sm btn-primary" id="find-next">Find Next</button>') +
+        '</div>' +
+        '<div class="modal-status" id="find-status"></div>');
+      const q = document.getElementById('find-q');
+      q.focus();
+      q.select();
+      const findNext = () => {
+        const query = q.value;
+        if (!query) { document.getElementById('find-status').textContent = 'Type what to find.'; return; }
         const idx = ta.value.indexOf(query, ta.selectionEnd);
-        if (idx >= 0) ta.setSelectionRange(idx, idx + query.length);
+        const wrap = idx === -1 ? ta.value.indexOf(query) : idx;
+        if (wrap === -1) { document.getElementById('find-status').textContent = 'No matches for "' + query + '".'; return; }
+        ta.focus();
+        ta.setSelectionRange(wrap, wrap + query.length);
+        document.getElementById('find-status').textContent = 'Found at index ' + wrap + (idx === -1 ? ' (wrapped)' : '') + '.';
+      };
+      if (!isReplace) {
+        document.getElementById('find-next').addEventListener('click', findNext);
+        q.addEventListener('keydown', (ev) => { if (ev.key === 'Enter') { ev.preventDefault(); findNext(); } });
         return;
       }
-      const sep = query.indexOf(',');
-      if (sep < 0) return;
-      const find = query.slice(0, sep);
-      const replace = query.slice(sep + 1);
-      ta.value = ta.value.split(find).join(replace);
-      ta.dispatchEvent(new Event('input', { bubbles: true }));
+      const r = document.getElementById('find-r');
+      const replaceOne = () => {
+        const query = q.value;
+        const replacement = r.value;
+        if (!query) { document.getElementById('find-status').textContent = 'Type what to find.'; return; }
+        const sel0 = ta.selectionStart;
+        if (ta.value.slice(sel0, ta.selectionEnd) === query) {
+          ta.value = ta.value.slice(0, sel0) + replacement + ta.value.slice(ta.selectionEnd);
+          ta.setSelectionRange(sel0 + replacement.length, sel0 + replacement.length);
+          ta.dispatchEvent(new Event('input', { bubbles: true }));
+        }
+        findNext();
+      };
+      document.getElementById('find-replace-one').addEventListener('click', replaceOne);
+      document.getElementById('find-replace-all').addEventListener('click', () => {
+        const query = q.value;
+        if (!query) { document.getElementById('find-status').textContent = 'Type what to find.'; return; }
+        const count = ta.value.split(query).length - 1;
+        if (!count) { document.getElementById('find-status').textContent = 'No matches for "' + query + '".'; return; }
+        ta.value = ta.value.split(query).join(r.value);
+        ta.dispatchEvent(new Event('input', { bubbles: true }));
+        document.getElementById('find-status').textContent = 'Replaced ' + count + ' occurrence(s).';
+      });
+      q.addEventListener('keydown', (ev) => { if (ev.key === 'Enter') { ev.preventDefault(); replaceOne(); } });
     }
     function editorToggleComment() {
       const ta = document.getElementById('code-textarea') || document.querySelector('#editor-wrapper textarea');
@@ -13521,16 +13607,34 @@ export function renderStudioHtml(appName: string, entryFile: string): string {
       ta.dispatchEvent(new Event('input', { bubbles: true }));
     }
     function editorGoToLine() {
-      const ta = document.getElementById('code-textarea') || document.querySelector('#editor-wrapper textarea');
+      const ta = getTa();
       if (!ta) return;
-      ta.focus();
-      const n = parseInt(prompt('Line number:', '1') || '', 10);
-      if (!Number.isFinite(n) || n < 1) return;
-      const lines = ta.value.split('\\n');
-      const line = lines[Math.min(n, lines.length) - 1] || '';
-      let offset = 0;
-      for (let i = 0; i < Math.min(n, lines.length) - 1; i++) offset += lines[i].length + 1;
-      ta.setSelectionRange(offset, offset + line.length);
+      showStudioModal('Go to Line/Column',
+        '<label><span>Line : Column</span><input type="text" id="goto-line-input" placeholder="1:1"></label>' +
+        '<div class="modal-actions"><button class="btn btn-sm btn-primary" id="goto-line-go">Go</button></div>' +
+        '<div class="modal-status" id="goto-line-status"></div>');
+      const input = document.getElementById('goto-line-input');
+      const value = ta.value;
+      const pos = ta.selectionStart;
+      const beforeLines = value.slice(0, pos).split('\\n');
+      input.value = beforeLines.length + ':' + (beforeLines[beforeLines.length - 1].length + 1);
+      input.focus();
+      input.select();
+      const go = () => {
+        const parts = input.value.split(':').map((p) => parseInt(p, 10));
+        const n = parts[0];
+        if (!Number.isFinite(n) || n < 1) { document.getElementById('goto-line-status').textContent = 'Enter a line number (1...' + ta.value.split('\\n').length + ').'; return; }
+        const lines = ta.value.split('\\n');
+        const line = lines[Math.min(n, lines.length) - 1] || '';
+        let offset = 0;
+        for (let i = 0; i < Math.min(n, lines.length) - 1; i++) offset += lines[i].length + 1;
+        const col = Number.isFinite(parts[1]) && parts[1] > 1 ? Math.min(parts[1] - 1, line.length) : 0;
+        ta.focus();
+        ta.setSelectionRange(offset + col, offset + line.length);
+        document.getElementById('goto-line-status').textContent = 'Line ' + Math.min(n, lines.length) + ' of ' + lines.length + '.';
+      };
+      document.getElementById('goto-line-go').addEventListener('click', go);
+      input.addEventListener('keydown', (ev) => { if (ev.key === 'Enter') { ev.preventDefault(); go(); } });
     }
     function viewMode(mode) {
       const btns = { canvas: 'btn-view-canvas', split: 'btn-view-split', code: 'btn-view-code' };
@@ -13540,14 +13644,16 @@ export function renderStudioHtml(appName: string, entryFile: string): string {
       runTerminalCommand('nova export --minify');
     }
     function runTerminalCommand(cmd) {
-      // In the desktop shell the terminal lives in the parent window; forward
-      // the command there. In the browser Studio this is a no-op hint.
+      // The integrated terminal is real (POST /__nova_api/terminal): open the
+      // panel and run the command there. In the desktop shell the terminal
+      // lives in the parent window; forward the command there.
       try {
         if (window.parent && window.parent !== window) {
           window.parent.postMessage({ type: 'nova:run_command', command: cmd }, '*');
           return;
         }
       } catch (e) {}
+      if (cmd && window.__novaRunTerminal) { window.__novaRunTerminal(cmd); return; }
       alert(cmd ? 'Run in the project terminal:\\n  ' + cmd : 'The integrated terminal lives in the desktop shell.');
     }
 
@@ -13721,22 +13827,33 @@ export function renderStudioHtml(appName: string, entryFile: string): string {
     async function saveEditorAs() {
       const ta = getTa();
       if (!ta) return;
-      const relPath = prompt('Save as (project-relative path, e.g. notes/todos.md):', '');
-      if (!relPath) return;
-      try {
-        const res = await fetch('/__nova_api/files', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ path: relPath, content: ta.value })
-        });
-        const data = await res.json();
-        if (!data.success) { alert(data.error || 'Save failed.'); return; }
-        toast('Saved ' + data.path);
-        loadFileTree();
-        activeTreePath = data.path;
-      } catch (err) {
-        alert('Save failed: ' + err);
-      }
+      showStudioModal('Save As',
+        '<label><span>Project-relative path</span><input type="text" id="saveas-input" placeholder="notes/todos.md"></label>' +
+        '<div class="modal-status" id="saveas-status">Allowed: .json .toml .md .css .js .mjs .ts .txt</div>' +
+        '<div class="modal-actions"><button class="btn btn-sm btn-primary" id="saveas-go">Save</button></div>');
+      const input = document.getElementById('saveas-input');
+      input.focus();
+      const save = async () => {
+        const relPath = input.value.trim();
+        if (!relPath) { document.getElementById('saveas-status').textContent = 'Enter a project-relative path.'; return; }
+        try {
+          const res = await fetch('/__nova_api/files', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ path: relPath, content: ta.value })
+          });
+          const data = await res.json();
+          if (!data.success) { document.getElementById('saveas-status').textContent = (data.error || 'Save failed.'); return; }
+          closeStudioModal();
+          toast('Saved ' + data.path);
+          loadFileTree();
+          activeTreePath = data.path;
+        } catch (err) {
+          document.getElementById('saveas-status').textContent = 'Save failed: ' + (err.message || err);
+        }
+      };
+      document.getElementById('saveas-go').addEventListener('click', save);
+      input.addEventListener('keydown', (ev) => { if (ev.key === 'Enter') { ev.preventDefault(); save(); } });
     }
     function newStudioWindow() { window.open(window.location.href, '_blank'); }
     function shareCopyLink() {
@@ -13872,73 +13989,95 @@ export function renderStudioHtml(appName: string, entryFile: string): string {
 
     // --- Find / replace in files ---
     async function editorFindInFiles() {
-      const query = prompt('Find in files (case-insensitive):', '');
-      if (!query) return;
-      const lower = query.toLowerCase();
-      const results = [];
-      const textFiles = projectFiles.filter(f => !f.dir && !f.name.endsWith('.nv'));
-      for (const file of textFiles) {
-        try {
-          const res = await fetch('/__nova_api/files?file=' + encodeURIComponent(file.path));
-          if (!res.ok) continue;
-          const data = await res.json();
-          if (!data.success || typeof data.content !== 'string') continue;
-          const lines = data.content.split('\\n');
-          for (let i = 0; i < lines.length; i++) {
-            if (lines[i].toLowerCase().indexOf(lower) !== -1) {
-              results.push({ path: file.path, line: i + 1, text: lines[i].trim().slice(0, 120) });
-              if (results.length >= 200) break;
+      showStudioModal('Find in Files',
+        '<label><span>Find (case-insensitive)</span><input type="text" id="fif-query"></label>' +
+        '<div class="modal-actions"><button class="btn btn-sm btn-primary" id="fif-go">Search</button></div>' +
+        '<div class="modal-status" id="fif-status">Text files only (.json .toml .md .css .js .mjs .ts .txt).</div>' +
+        '<div id="fif-results" style="max-height:380px;overflow:auto;"></div>');
+      const input = document.getElementById('fif-query');
+      input.focus();
+      const search = async () => {
+        const query = input.value;
+        if (!query) { document.getElementById('fif-status').textContent = 'Type what to find.'; return; }
+        document.getElementById('fif-status').textContent = 'Searching…';
+        const lower = query.toLowerCase();
+        const results = [];
+        const textFiles = projectFiles.filter(f => !f.dir && !f.name.endsWith('.nv'));
+        for (const file of textFiles) {
+          try {
+            const res = await fetch('/__nova_api/files?file=' + encodeURIComponent(file.path));
+            if (!res.ok) continue;
+            const data = await res.json();
+            if (!data.success || typeof data.content !== 'string') continue;
+            const lines = data.content.split('\\n');
+            for (let i = 0; i < lines.length; i++) {
+              if (lines[i].toLowerCase().indexOf(lower) !== -1) {
+                results.push({ path: file.path, line: i + 1, text: lines[i].trim().slice(0, 120) });
+                if (results.length >= 200) break;
+              }
             }
-          }
-        } catch (e) { continue; }
-        if (results.length >= 200) break;
-      }
-      const html = results.length
-        ? results.map(r => '<button class="findinfiles-row" data-path="' + escapeHtml(r.path) + '" data-line="' + r.line + '">' + escapeHtml(r.path + ':' + r.line + '  ' + r.text) + '</button>').join('')
-        : '<div class="empty-state">No matches.</div>';
-      showStudioModal('Find in Files — "' + escapeHtml(query) + '"', '<div style="max-height:420px;overflow:auto;">' + html + '</div>');
-      document.querySelectorAll('#studio-modal .findinfiles-row').forEach(row => {
-        row.addEventListener('click', async () => {
-          closeStudioModal();
-          await openProjectFile(row.getAttribute('data-path'));
-          editorGoToLineAt(parseInt(row.getAttribute('data-line'), 10));
+          } catch (e) { continue; }
+          if (results.length >= 200) break;
+        }
+        const list = document.getElementById('fif-results');
+        list.innerHTML = results.length
+          ? results.map(r => '<button class="findinfiles-row" data-path="' + escapeHtml(r.path) + '" data-line="' + r.line + '">' + escapeHtml(r.path + ':' + r.line + '  ' + r.text) + '</button>').join('')
+          : '<div class="empty-state">No matches.</div>';
+        document.getElementById('fif-status').textContent = results.length + ' match(es)' + (results.length >= 200 ? ' (capped at 200)' : '') + '.';
+        list.querySelectorAll('.findinfiles-row').forEach(row => {
+          row.addEventListener('click', async () => {
+            closeStudioModal();
+            await openProjectFile(row.getAttribute('data-path'));
+            editorGoToLineAt(parseInt(row.getAttribute('data-line'), 10));
+          });
         });
-      });
+      };
+      document.getElementById('fif-go').addEventListener('click', search);
+      input.addEventListener('keydown', (ev) => { if (ev.key === 'Enter') { ev.preventDefault(); search(); } });
     }
     async function editorReplaceInFiles() {
-      const query = prompt('Replace in files — find:', '');
-      if (!query) return;
-      const replacement = prompt('Replace with:', '');
-      if (replacement === null) return;
-      if (!confirm('Replace every occurrence in all text files (.md/.css/.js/.ts/.json/.toml)? This cannot be undone.')) return;
-      let changed = 0;
-      const textFiles = projectFiles.filter(f => !f.dir && !f.name.endsWith('.nv'));
-      for (const file of textFiles) {
-        try {
-          const res = await fetch('/__nova_api/files?file=' + encodeURIComponent(file.path));
-          if (!res.ok) continue;
-          const data = await res.json();
-          if (!data.success || typeof data.content !== 'string') continue;
-          if (data.content.indexOf(query) === -1) continue;
-          const updated = data.content.split(query).join(replacement);
-          const write = await fetch('/__nova_api/files', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ path: file.path + '.replaced', content: updated })
-          });
-          if (write.ok) {
-            const wd = await write.json();
-            if (wd.success) {
-              // Overwrite the original through a second write after removing the temp file is
-              // not supported by the API; keep the result beside the original and report it.
-              changed++;
-              toast('Wrote ' + wd.path);
+      showStudioModal('Replace in Files',
+        '<label><span>Find</span><input type="text" id="rif-find"></label>' +
+        '<label><span>Replace with</span><input type="text" id="rif-replace"></label>' +
+        '<div class="modal-status" id="rif-status">Writes a *.replaced copy beside each changed file (the originals stay untouched). Text files only.</div>' +
+        '<div class="modal-actions"><button class="btn btn-sm btn-primary" id="rif-go">Replace in all files</button></div>');
+      const findInput = document.getElementById('rif-find');
+      findInput.focus();
+      const run = async () => {
+        const query = findInput.value;
+        if (!query) { document.getElementById('rif-status').textContent = 'Type what to find.'; return; }
+        const replacement = document.getElementById('rif-replace').value;
+        document.getElementById('rif-status').textContent = 'Replacing…';
+        let changed = 0;
+        const textFiles = projectFiles.filter(f => !f.dir && !f.name.endsWith('.nv'));
+        for (const file of textFiles) {
+          try {
+            const res = await fetch('/__nova_api/files?file=' + encodeURIComponent(file.path));
+            if (!res.ok) continue;
+            const data = await res.json();
+            if (!data.success || typeof data.content !== 'string') continue;
+            if (data.content.indexOf(query) === -1) continue;
+            const updated = data.content.split(query).join(replacement);
+            const write = await fetch('/__nova_api/files', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ path: file.path + '.replaced', content: updated })
+            });
+            if (write.ok) {
+              const wd = await write.json();
+              if (wd.success) {
+                // Overwrite the original through a second write after removing the temp file is
+                // not supported by the API; keep the result beside the original and report it.
+                changed++;
+                toast('Wrote ' + wd.path);
+              }
             }
-          }
-        } catch (e) { continue; }
-      }
-      loadFileTree();
-      toast('Replace in files finished — ' + changed + ' file(s) written as *.replaced copies.');
+          } catch (e) { continue; }
+        }
+        loadFileTree();
+        document.getElementById('rif-status').textContent = 'Finished — ' + changed + ' file(s) written as *.replaced copies.';
+      };
+      document.getElementById('rif-go').addEventListener('click', run);
     }
     function editorGoToLineAt(n) {
       const ta = getTa();
@@ -13982,16 +14121,19 @@ export function renderStudioHtml(appName: string, entryFile: string): string {
 
     // --- Problems navigation ---
     let lastDiags = [];
+    let problemCursor = -1;
     function gotoProblem(dir) {
       if (!lastDiags.length) { toast('No problems.'); return; }
-      const diags = dir > 0 ? lastDiags : [...lastDiags].reverse();
-      const d = diags[0];
-      editorGoToLineAt(d.line || 1);
+      const step = dir > 0 ? 1 : -1;
+      problemCursor = (problemCursor + step + lastDiags.length) % lastDiags.length;
+      const d = lastDiags[problemCursor];
+      if (d && d.line) editorGoToLineAt(d.line);
       showProblems();
+      toast((dir > 0 ? 'Next' : 'Previous') + ' problem ' + (problemCursor + 1) + '/' + lastDiags.length + (d && d.line ? ' — line ' + d.line : ''));
     }
     function showProblems() {
       const rows = lastDiags.length
-        ? lastDiags.map(d => '<div style="padding:4px 0;border-bottom:1px solid #333;"><strong style="color:' + (d.severity === 'error' ? '#f87171' : '#fbbf24') + ';">' + escapeHtml(String(d.severity || 'warning')) + '</strong> — ' + escapeHtml(String(d.message || '')) + (d.line ? ' <span style="color:#8b8b8b;">(line ' + d.line + ')</span>' : '') + '</div>').join('')
+        ? lastDiags.map((d, i) => '<div style="padding:4px 0;border-bottom:1px solid #333;' + (i === problemCursor ? 'background:#04395e;border-radius:4px;padding:4px 6px;' : '') + '"><strong style="color:' + (d.severity === 'error' ? '#f87171' : '#fbbf24') + ';">' + escapeHtml(String(d.severity || 'warning')) + '</strong> — ' + escapeHtml(String(d.message || '')) + (d.line ? ' <span style="color:#8b8b8b;">(line ' + d.line + ')</span>' : '') + '</div>').join('')
         : '<div class="empty-state">No problems have been detected.</div>';
       showStudioModal('Problems', rows);
     }
@@ -14155,28 +14297,134 @@ export function renderStudioHtml(appName: string, entryFile: string): string {
     // --- Global keyboard shortcuts for the new commands ---
     window.addEventListener('keydown', (e) => {
       const mod = e.ctrlKey || e.metaKey;
+      // Escape closes open menus (and modals) first.
+      if (e.key === 'Escape' && !mod && !e.altKey) {
+        if (document.querySelector('.menu.open')) { closeAllMenus(); return; }
+        const backdrop = document.getElementById('studio-modal-backdrop');
+        if (backdrop && backdrop.classList.contains('open')) { closeStudioModal(); return; }
+      }
       if (mod && e.shiftKey && (e.key === 'P' || e.key === 'p')) { e.preventDefault(); openCommandPalette('commands'); return; }
       if (mod && !e.shiftKey && (e.key === 'P' || e.key === 'p')) { e.preventDefault(); openCommandPalette('files'); return; }
       if (mod && e.shiftKey && (e.key === 'F' || e.key === 'f')) { e.preventDefault(); editorFindInFiles(); return; }
       if (mod && e.shiftKey && (e.key === 'M' || e.key === 'm')) { e.preventDefault(); showProblems(); return; }
+      if (mod && !e.shiftKey && !e.altKey && (e.key === 'F' || e.key === 'f')) { e.preventDefault(); editorPrompt('find'); return; }
+      if (mod && !e.shiftKey && (e.key === 'H' || e.key === 'h')) { e.preventDefault(); editorPrompt('replace'); return; }
+      if (mod && !e.shiftKey && (e.key === 'G' || e.key === 'g')) { e.preventDefault(); editorGoToLine(); return; }
+      if (mod && !e.shiftKey && !e.altKey && (e.key === 'N' || e.key === 'n')) { e.preventDefault(); promptNewRoute(); return; }
+      if (mod && !e.shiftKey && !e.altKey && (e.key === 'W' || e.key === 'w')) { e.preventDefault(); viewMode('canvas'); return; }
+      if (mod && !e.shiftKey && !e.altKey && (e.key === 'R' || e.key === 'r')) { e.preventDefault(); clickBtn('btn-refresh'); return; }
       if (e.key === 'F8' && !mod) { e.preventDefault(); gotoProblem(e.shiftKey ? -1 : 1); return; }
       if (e.key === 'F11' && !mod) { e.preventDefault(); toggleFullscreen(); return; }
       if (e.altKey && e.key === 'ArrowLeft') { e.preventDefault(); navGo(-1); return; }
       if (e.altKey && e.key === 'ArrowRight') { e.preventDefault(); navGo(1); return; }
     });
 
-    // Menus open on click; one open at a time; click-away closes.
+    // Menus open on click; one open at a time; click-away closes. Hover
+    // switches between menus when one is already open (VS Code behaviour).
+    // Escape closes; arrows/Enter/Home/End navigate per the ARIA menubar
+    // pattern.
+    function setMenuOpen(menu, open) {
+      menu.classList.toggle('open', open);
+      const btn = menu.querySelector('.menu-btn');
+      if (btn) btn.setAttribute('aria-expanded', open ? 'true' : 'false');
+    }
     document.querySelectorAll('.menu').forEach(menu => {
-      menu.querySelector('.menu-btn').addEventListener('click', (event) => {
-        event.stopPropagation();
-        const isOpen = menu.classList.contains('open');
-        closeAllMenus();
-        if (!isOpen) menu.classList.add('open');
+      const btn = menu.querySelector('.menu-btn');
+      if (btn) {
+        btn.addEventListener('click', (event) => {
+          event.stopPropagation();
+          const isOpen = menu.classList.contains('open');
+          closeAllMenus();
+          if (!isOpen) setMenuOpen(menu, true);
+        });
+        btn.addEventListener('mouseenter', () => {
+          if (document.querySelector('.menu.open') && !menu.classList.contains('open')) {
+            closeAllMenus();
+            setMenuOpen(menu, true);
+          }
+        });
+        // ArrowDown on the top-level trigger opens the menu and focuses
+        // its first item (ARIA menubar pattern).
+        btn.addEventListener('keydown', (event) => {
+          if (event.key === 'ArrowDown' || event.key === 'Enter') {
+            event.preventDefault();
+            closeAllMenus();
+            setMenuOpen(menu, true);
+            const items = menuFocusableItems(menu);
+            if (items.length) items[0].focus();
+          }
+        });
+      }
+    });
+    function menuFocusableItems(menu) {
+      return [...menu.querySelectorAll('.menu-dropdown .menu-item, .submenu .menu-item')].filter(el => el.tagName === 'BUTTON' || el.getAttribute('role') === 'menuitem');
+    }
+    document.querySelectorAll('.menu').forEach(menu => {
+      menu.addEventListener('keydown', (event) => {
+        const items = menuFocusableItems(menu);
+        const active = document.activeElement;
+        const idx = items.indexOf(active);
+        const menus = [...document.querySelectorAll('.menu')];
+        const menuIdx = menus.indexOf(menu);
+        const focusItemAt = (i) => { if (items[i]) { event.preventDefault(); items[i].focus(); } };
+        if (event.key === 'ArrowDown') {
+          if (active === menu.querySelector('.menu-btn')) { focusItemAt(0); return; }
+          focusItemAt(idx === -1 ? 0 : (idx + 1) % items.length);
+        } else if (event.key === 'ArrowUp') {
+          focusItemAt(idx <= 0 ? items.length - 1 : idx - 1);
+        } else if (event.key === 'Home') {
+          focusItemAt(0);
+        } else if (event.key === 'End') {
+          focusItemAt(items.length - 1);
+        } else if (event.key === 'ArrowRight' || event.key === 'ArrowLeft') {
+          // In the menubar: switch to the next/previous menu. From an item
+          // without a submenu: close and move along the menubar.
+          if (active && active.classList && active.classList.contains('has-sub') && active.querySelector(':scope > .submenu') && event.key === 'ArrowRight') return;
+          const dir = event.key === 'ArrowRight' ? 1 : -1;
+          event.preventDefault();
+          closeAllMenus();
+          const nextMenu = menus[(menuIdx + dir + menus.length) % menus.length];
+          setMenuOpen(nextMenu, true);
+          const first = menuFocusableItems(nextMenu)[0];
+          if (first) first.focus();
+        } else if (event.key === 'Enter' || event.key === ' ') {
+          if (active && active.getAttribute('role') === 'menuitem') {
+            event.preventDefault();
+            const sub = active.querySelector(':scope > .submenu');
+            if (sub) {
+              sub.style.display = 'block';
+              const first = sub.querySelector('.menu-item');
+              if (first) first.focus();
+            } else {
+              active.click();
+            }
+          }
+        } else if (event.key === 'Escape') {
+          event.preventDefault();
+          event.stopPropagation();
+          closeAllMenus();
+          const btn = menu.querySelector('.menu-btn');
+          if (btn) btn.focus();
+        }
       });
     });
     document.addEventListener('click', (event) => {
       if (!event.target.closest('.menu')) closeAllMenus();
     });
+    // Menu ARIA properties: menubar/menu/menuitem/separator + expanded state.
+    (function wireMenuRoles() {
+      const menusNav = document.getElementById('menus');
+      if (menusNav) menusNav.setAttribute('role', 'menubar');
+      document.querySelectorAll('.menu').forEach(menu => {
+        const btn = menu.querySelector('.menu-btn');
+        if (btn) { btn.setAttribute('role', 'menuitem'); btn.setAttribute('aria-haspopup', 'menu'); btn.setAttribute('aria-expanded', 'false'); }
+        const dd = menu.querySelector('.menu-dropdown');
+        if (dd) dd.setAttribute('role', 'menu');
+      });
+      document.querySelectorAll('.menu-item').forEach(item => { if (!item.getAttribute('role')) item.setAttribute('role', 'menuitem'); });
+      document.querySelectorAll('.menu-sep').forEach(sep => sep.setAttribute('role', 'separator'));
+      document.querySelectorAll('.submenu').forEach(sub => { sub.setAttribute('role', 'menu'); sub.removeAttribute('tabindex'); });
+    })();
 
     // Route navigation history (the back/forward arrows).
     let navStack = ['/'];
@@ -14649,6 +14897,7 @@ export function renderStudioHtml(appName: string, entryFile: string): string {
 
     function showEditorDiagnostics(diags) {
       lastDiags = (diags || []).filter(d => d && (d.line || d.severity === 'error'));
+      problemCursor = -1;
       if (!editorDiagnosticsBadge || !editorFooter || !editorErrorMsg) return;
       const errors = (diags || []).filter(d => d.severity === 'error' || !d.severity);
       if (errors.length === 0) {
@@ -16153,32 +16402,39 @@ export function renderStudioHtml(appName: string, entryFile: string): string {
     }
 
     async function promptNewRoute() {
-      const routePath = prompt('Enter new route path (e.g. /about, /dashboard, /profile):', '/new-page');
-      if (!routePath) return;
-      const cleanRoute = routePath.trim();
-      if (!cleanRoute.startsWith('/')) {
-        alert('Route path must start with "/" (e.g. /about)');
-        return;
-      }
-      const defaultName = cleanRoute.slice(1).replace(/[^a-zA-Z0-9]/g, '');
-      const compName = (defaultName ? defaultName.charAt(0).toUpperCase() + defaultName.slice(1) : 'New') + 'Page';
-      try {
-        const res = await fetch('/__nova_api/routes', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ route: cleanRoute, componentName: compName })
-        });
-        const data = await res.json();
-        if (data.success) {
-          await loadRoutes();
-          await loadProject();
-          switchRoute(cleanRoute);
-        } else {
-          alert('Failed to create route: ' + (data.error || 'Unknown error'));
+      showStudioModal('New Page Route',
+        '<label><span>Route path</span><input type="text" id="newroute-input" placeholder="/about"></label>' +
+        '<div class="modal-status" id="newroute-status">Must start with "/" (e.g. /about, /dashboard).</div>' +
+        '<div class="modal-actions"><button class="btn btn-sm btn-primary" id="newroute-go">Create Route</button></div>');
+      const input = document.getElementById('newroute-input');
+      input.focus();
+      const create = async () => {
+        const cleanRoute = input.value.trim();
+        if (!cleanRoute) { document.getElementById('newroute-status').textContent = 'Enter a route path.'; return; }
+        if (!cleanRoute.startsWith('/')) { document.getElementById('newroute-status').textContent = 'Route path must start with "/" (e.g. /about).'; return; }
+        const defaultName = cleanRoute.slice(1).replace(/[^a-zA-Z0-9]/g, '');
+        const compName = (defaultName ? defaultName.charAt(0).toUpperCase() + defaultName.slice(1) : 'New') + 'Page';
+        try {
+          const res = await fetch('/__nova_api/routes', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ route: cleanRoute, componentName: compName })
+          });
+          const data = await res.json();
+          if (data.success) {
+            closeStudioModal();
+            await loadRoutes();
+            await loadProject();
+            switchRoute(cleanRoute);
+          } else {
+            document.getElementById('newroute-status').textContent = 'Failed to create route: ' + (data.error || 'Unknown error');
+          }
+        } catch (err) {
+          document.getElementById('newroute-status').textContent = 'Error creating route: ' + (err.message || err);
         }
-      } catch (err) {
-        alert('Error creating route: ' + (err.message || err));
-      }
+      };
+      document.getElementById('newroute-go').addEventListener('click', create);
+      input.addEventListener('keydown', (ev) => { if (ev.key === 'Enter') { ev.preventDefault(); create(); } });
     }
 
     function mutateLiveState(key, rawVal, type) {
@@ -18572,6 +18828,8 @@ export function renderStudioHtml(appName: string, entryFile: string): string {
     window.focusTerminal = focusTerminal;
     window.clearTerminal = clearTerminal;
     window.togglePanel = togglePanel;
+    // The Run/Terminal menus execute here: open the panel and run for real.
+    window.__novaRunTerminal = function (cmd) { togglePanel(false); runCommand(cmd); };
     };
     if (document.readyState === "loading") {
       document.addEventListener("DOMContentLoaded", panelBoot);
