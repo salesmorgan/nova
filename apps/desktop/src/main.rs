@@ -164,6 +164,10 @@ fn start_sidecar(app: &AppHandle) -> Result<(Child, String, String), String> {
 
 fn main() {
     tauri::Builder::default()
+        // The dialog plugin: the served Studio page (a remote URL) asks for
+        // the native Open Folder / Open File explorer through the IPC gate
+        // (capabilities/default.json allows it only for this server origin).
+        .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
             let (child, studio, preview) = start_sidecar(app.handle()).map_err(std::io::Error::other)?;
             let mut url = Url::parse(&studio).map_err(std::io::Error::other)?;

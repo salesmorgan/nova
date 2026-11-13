@@ -11291,6 +11291,202 @@ export function readJsonBody(req: http.IncomingMessage): Promise<any> {
   });
 }
 
+/**
+ * The full-page Welcome screen, served by /__nova_studio when no project is
+ * open (the desktop shell boots the sidecar without a Nova project first).
+ * It explains how to manage the app and its Open Folder / Open File buttons
+ * use the native file explorer when a Tauri shell provides the dialog
+ * plugin, falling back to a path input in a plain browser.
+ */
+export function renderWelcomePageHtml(): string {
+  return `<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Nova \u2014 Welcome</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  html, body { height: 100%; }
+  body {
+    font-family: "Segoe UI", system-ui, sans-serif;
+    background: #1e1e1e; color: #cccccc;
+    display: flex; align-items: center; justify-content: center;
+    padding: 24px; overflow: auto;
+  }
+  .welcome-card { max-width: 760px; width: 100%; }
+  .logo-row { display: flex; align-items: center; gap: 14px; margin-bottom: 6px; }
+  .logo { font-size: 34px; color: #4f8ef7; }
+  h1 { font-size: 26px; font-weight: 600; color: #e7e7e7; }
+  .subtitle { color: #8b8b8b; font-size: 14px; margin: 2px 0 26px 48px; }
+  .actions { display: flex; gap: 12px; margin-bottom: 34px; }
+  .action-btn {
+    display: flex; align-items: center; gap: 10px;
+    background: #2a2a2a; color: #e7e7e7; border: 1px solid #3c3c3c;
+    padding: 14px 22px; border-radius: 8px; font-size: 15px; cursor: pointer;
+    transition: background 0.15s, border-color 0.15s;
+  }
+  .action-btn:hover { background: #333; border-color: #4f8ef7; }
+  .action-btn .icon { font-size: 20px; }
+  .path-row { display: none; gap: 8px; margin: -22px 0 34px; }
+  .path-row.open { display: flex; }
+  .path-row input {
+    flex: 1; background: #252526; color: #d4d4d4; border: 1px solid #3c3c3c;
+    border-radius: 6px; padding: 9px 12px; font-size: 13px; outline: none;
+  }
+  .path-row input:focus { border-color: #4f8ef7; }
+  .path-row button {
+    background: #0e639c; color: #fff; border: none; border-radius: 6px;
+    padding: 9px 16px; font-size: 13px; cursor: pointer;
+  }
+  .path-row button:hover { background: #1177bb; }
+  .path-error { color: #f48771; font-size: 12px; min-height: 16px; margin: -28px 0 22px; }
+  .details { display: grid; grid-template-columns: 1fr 1fr; gap: 22px; }
+  .detail-card {
+    background: #252526; border: 1px solid #333; border-radius: 8px; padding: 18px 20px;
+  }
+  .detail-card h3 { font-size: 13px; text-transform: uppercase; letter-spacing: 0.08em; color: #9cdcfe; margin-bottom: 12px; }
+  .detail-card p, .detail-card li { font-size: 13px; line-height: 1.7; color: #b6b6b6; }
+  .detail-card ul { margin-left: 18px; }
+  .detail-card code {
+    background: #1e1e1e; border: 1px solid #3a3a3a; border-radius: 4px;
+    padding: 1px 7px; font-family: Consolas, monospace; font-size: 12px; color: #ce9178;
+  }
+  .key { display: inline-block; background: #2d2d2d; border: 1px solid #454545; border-radius: 4px; padding: 0 7px; font-family: Consolas, monospace; font-size: 11px; color: #d7d7d7; }
+  .status-line { margin-top: 30px; font-size: 12px; color: #6b6b6b; text-align: center; }
+  .status-line .ok { color: #4ec9b0; }
+</style>
+</head>
+<body>
+  <div class="welcome-card">
+    <div class="logo-row"><span class="logo">&#9670;</span><h1>Nova Studio</h1></div>
+    <div class="subtitle">No folder open \u2014 open a Nova project to start editing.</div>
+
+    <div class="actions">
+      <button class="action-btn" id="btn-open-folder"><span class="icon">&#128193;</span>Open Folder</button>
+      <button class="action-btn" id="btn-open-file"><span class="icon">&#128196;</span>Open File</button>
+    </div>
+    <div class="path-row" id="path-row">
+      <input type="text" id="path-input" placeholder="e.g. C:/projects/my-app (type a folder or .nv file path)">
+      <button id="path-go">Open</button>
+    </div>
+    <div class="path-error" id="path-error"></div>
+
+    <div class="details">
+      <div class="detail-card">
+        <h3>Create a project</h3>
+        <ul>
+          <li><code>nova init my-app</code> \u2014 scaffold a new Nova project</li>
+          <li><code>nova dev</code> \u2014 run the dev server + Studio</li>
+          <li><code>nova build</code> \u2014 production build</li>
+          <li><code>nova export --minify</code> \u2014 static export</li>
+        </ul>
+        <p style="margin-top:10px;">A project is any folder with a <code>nova.project.json</code> manifest.</p>
+      </div>
+      <div class="detail-card">
+        <h3>Manage the app</h3>
+        <ul>
+          <li><strong>Open Folder</strong> switches the whole window to a project</li>
+          <li><strong>Open File</strong> opens a single .nv file in the editor</li>
+          <li><strong>Explorer</strong> (top-left icon) browses project files</li>
+          <li><strong>Terminal</strong> menu runs real commands in the project</li>
+          <li>Everything is local: no telemetry, no cloud sync</li>
+        </ul>
+      </div>
+      <div class="detail-card">
+        <h3>Editing in the Studio</h3>
+        <ul>
+          <li>Drag elements on the canvas, edit text inline</li>
+          <li><span class="key">Ctrl+3</span> Split view \u2014 write Nova DSL directly</li>
+          <li><span class="key">Ctrl+1</span> Code, <span class="key">Ctrl+2</span> Browser</li>
+          <li><span class="key">Ctrl+S</span> applies your source</li>
+        </ul>
+      </div>
+      <div class="detail-card">
+        <h3>Handy shortcuts</h3>
+        <ul>
+          <li><span class="key">Ctrl+P</span> find and open files fast</li>
+          <li><span class="key">Ctrl+Shift+E</span> Explorer</li>
+          <li><span class="key">Ctrl+Backtick</span> toggle the terminal</li>
+          <li><span class="key">F8</span> next problem, <span class="key">F11</span> full screen</li>
+        </ul>
+      </div>
+    </div>
+
+    <div class="status-line">Nova engine <span class="ok">ready</span> \u2014 the dev server is running on this machine.</div>
+  </div>
+
+<script>
+  var nativeDialog = null;
+  function detectNative() {
+    try {
+      if (window.__TAURI && window.__TAURI.core && typeof window.__TAURI.core.invoke === 'function') {
+        nativeDialog = function (options) {
+          return window.__TAURI.core.invoke('plugin:dialog|open', { options: options });
+        };
+      }
+    } catch (e) { nativeDialog = null; }
+  }
+  function showPathRow(kindLabel) {
+    document.getElementById('path-row').classList.add('open');
+    document.getElementById('path-input').placeholder = kindLabel;
+    document.getElementById('path-input').focus();
+  }
+  function showError(msg) {
+    document.getElementById('path-error').textContent = msg || '';
+  }
+  function openPath(userPath, wantsFile) {
+    showError('');
+    fetch('/__nova_api/open-folder', {
+      method: 'POST',
+      headers: Object.assign({ 'Content-Type': 'application/json' },
+        window.__NOVA_CAPABILITY__ ? { 'x-nova-capability': window.__NOVA_CAPABILITY__ } : {}),
+      body: JSON.stringify({ path: userPath, wantsFile: !!wantsFile })
+    }).then(function (res) { return res.json(); }).then(function (data) {
+      if (data.success) {
+        var query = window.location.search.replace(/^\\?/, '');
+        var target = '/__nova_studio' + (query ? '?' + query : '');
+        if (data.openFile) {
+          target += (query ? '&' : '?') + 'file=' + encodeURIComponent(data.openFile);
+        }
+        window.location.href = target;
+      } else {
+        showError(data.error || 'Could not open that path.');
+      }
+    }).catch(function (err) {
+      showError(String(err && err.message || err));
+    });
+  }
+  function pickFileOrFolder(wantsFolder) {
+    detectNative();
+    if (nativeDialog) {
+      var options = wantsFolder
+        ? { directory: true, multiple: false, title: 'Open Folder' }
+        : { directory: false, multiple: false, title: 'Open File', filters: [{ name: 'Nova DSL', extensions: ['nv'] }] };
+      nativeDialog(options).then(function (picked) {
+        if (picked && typeof picked === 'string') openPath(picked, !wantsFolder);
+      }).catch(function () { showError('The native picker was cancelled.'); });
+      return;
+    }
+    showPathRow(wantsFolder ? 'e.g. C:/projects/my-app' : 'e.g. C:/projects/my-app/src/App.nv');
+  }
+  document.getElementById('btn-open-folder').addEventListener('click', function () { pickFileOrFolder(true); });
+  document.getElementById('btn-open-file').addEventListener('click', function () { pickFileOrFolder(false); });
+  document.getElementById('path-go').addEventListener('click', function () {
+    var value = document.getElementById('path-input').value.trim();
+    if (value) openPath(value, /\\.nv$/i.test(value));
+  });
+  document.getElementById('path-input').addEventListener('keydown', function (e) {
+    if (e.key === 'Enter') {
+      var value = document.getElementById('path-input').value.trim();
+      if (value) openPath(value, /\\.nv$/i.test(value));
+    }
+  });
+</script>
+</body>
+</html>`;
+}
+
 export function renderStudioHtml(appName: string, entryFile: string): string {
   return `<!DOCTYPE html>
 <html lang="en">
@@ -13684,7 +13880,57 @@ export function renderStudioHtml(appName: string, entryFile: string): string {
       const ta = getTa();
       return !!(ta && activeEditorComponent && ta.value !== editorRawSource);
     }
+    // The Tauri shell (desktop) exposes the dialog plugin over the global
+    // API; a plain browser does not and falls back to the path-input modal.
+    function tauriNativeDialog(options) {
+      try {
+        if (window.__TAURI && window.__TAURI.core && typeof window.__TAURI.core.invoke === 'function') {
+          return window.__TAURI.core.invoke('plugin:dialog|open', { options: options });
+        }
+      } catch (e) {}
+      return null;
+    }
+    // POST the picked path; on success navigate back into the studio shell
+    // (preserving desktop=1 etc.), opening the returned file when given.
+    async function studioOpenPath(userPath) {
+      try {
+        const res = await fetch('/__nova_api/open-folder', {
+          method: 'POST',
+          headers: Object.assign({ 'Content-Type': 'application/json' },
+            window.__NOVA_CAPABILITY__ ? { 'x-nova-capability': window.__NOVA_CAPABILITY__ } : {}),
+          body: JSON.stringify({ path: userPath })
+        });
+        const data = await res.json();
+        if (data.success) {
+          const target = new URL(window.location.href);
+          target.pathname = '/__nova_studio';
+          if (data.openFile) target.searchParams.set('file', data.openFile);
+          else target.searchParams.delete('file');
+          window.location.href = target.href;
+          return true;
+        }
+        toast(data.error || 'Could not open that path.');
+        openFolderModal();
+        const input = document.getElementById('openfolder-path');
+        const status = document.getElementById('openfolder-status');
+        if (input) input.value = userPath;
+        if (status && data.error) status.textContent = data.error;
+      } catch (err) {
+        toast(String(err && err.message || err));
+      }
+      return false;
+    }
     function promptOpenFolder() {
+      const proceed = function () {
+        const dialog = tauriNativeDialog({ directory: true, multiple: false, title: 'Open Folder' });
+        if (dialog) {
+          dialog.then(function (picked) {
+            if (picked && typeof picked === 'string') studioOpenPath(picked);
+          }).catch(function () {});
+          return;
+        }
+        openFolderModal();
+      };
       if (editorIsDirty()) {
         showStudioModal('Unsaved Changes',
           '<p>Do you want to save the changes you made to <strong>' + escapeHtml(activeEditorComponent) + '</strong>?</p>' +
@@ -13698,10 +13944,10 @@ export function renderStudioHtml(appName: string, entryFile: string): string {
         const discard = document.getElementById('openfolder-discard');
         const save = document.getElementById('openfolder-save');
         if (cancel) cancel.addEventListener('click', closeStudioModal);
-        if (discard) discard.addEventListener('click', openFolderModal);
-        if (save) save.addEventListener('click', async () => { await saveEditorSource(); openFolderModal(); });
+        if (discard) discard.addEventListener('click', function () { closeStudioModal(); proceed(); });
+        if (save) save.addEventListener('click', async function () { await saveEditorSource(); closeStudioModal(); proceed(); });
       } else {
-        openFolderModal();
+        proceed();
       }
     }
     function openFolderModal() {
@@ -18959,6 +19205,14 @@ export function renderStudioHtml(appName: string, entryFile: string): string {
     if (new URLSearchParams(window.location.search).get('welcome') === '1') {
       setTimeout(showWelcome, 350);
     }
+    // Opened via Open File (or a post-switch deep link): open the returned
+    // file in the editor once the project tree has loaded.
+    const openFileParam = new URLSearchParams(window.location.search).get('file');
+    if (openFileParam) {
+      setTimeout(function () {
+        if (typeof openProjectFile === 'function') openProjectFile(openFileParam);
+      }, 900);
+    }
     window.addEventListener('resize', () => {
       if (typeof updateCanvasSimulator === 'function') {
         if (currentZoomMode === 'fit' || currentDevicePreset === 'responsive') {
@@ -20264,6 +20518,63 @@ export class DevServer {
     return { success: true, projectDir: resolved };
   }
 
+  /**
+   * Open File: rebind to a single .nv file picked by the user. If the file
+   * lives inside a Nova project the project is opened and the file is
+   * reported back so the client can open it in the editor; otherwise the
+   * server rebinds to the file alone (the editor loads it as the entry).
+   */
+  switchToFile(filePath: string): {
+    success: boolean;
+    error?: string;
+    projectDir?: string;
+    openFile?: string;
+  } {
+    const resolved = path.resolve(filePath);
+    let stat: fs.Stats;
+    try {
+      stat = fs.statSync(resolved);
+    } catch {
+      return { success: false, error: "No such file: " + resolved };
+    }
+    if (stat.isDirectory()) {
+      return this.switchProject(resolved);
+    }
+    if (!/\.nv$/i.test(resolved)) {
+      return { success: false, error: "Not a Nova DSL file (.nv): " + resolved };
+    }
+    // A manifest ancestor wins: open the whole project + the picked file.
+    let curr = path.dirname(resolved);
+    for (let i = 0; i < 4; i++) {
+      if (fs.existsSync(path.join(curr, "nova.project.json"))) {
+        const switched = this.switchProject(curr);
+        if (switched.success) {
+          const relative = path.relative(curr, resolved).split(path.sep).join("/");
+          return { success: true, projectDir: curr, openFile: relative };
+        }
+        return switched;
+      }
+      const parent = path.dirname(curr);
+      if (parent === curr) break;
+      curr = parent;
+    }
+    // Standalone file: rebind everything to the file alone.
+    this.lastGoodHtmlByRoute.clear();
+    this.latestDiagnostics = [];
+    this.currentDocument = undefined;
+    this.currentVersion = 1;
+    this.terminalCwd = undefined;
+    this.contract = undefined;
+    this.manifest = undefined;
+    this.projectDir = undefined;
+    this.entryComponentProps = undefined;
+    this.entryComponentState = undefined;
+    this.bindProject(resolved);
+    this.loadActiveDocument();
+    this.notifyUpdate(true);
+    return { success: true, openFile: path.basename(resolved) };
+  }
+
   private loadActiveDocument(): ProjectDocument | undefined {
     if (!this.entryFilePath || !fs.existsSync(this.entryFilePath)) {
       return undefined;
@@ -20620,6 +20931,22 @@ export class DevServer {
 
         // Visual Studio route
         if (parsedUrl === "/__nova_studio" || parsedUrl === "/studio") {
+          // No project bound (the desktop shell boots the sidecar before any
+          // folder is chosen): serve the full-page Welcome screen instead of
+          // a half-loaded workspace.
+          if (!this.projectDir && !this.entryFilePath) {
+            const welcomeHtml = this.injectCapabilityScript(renderWelcomePageHtml());
+            res.writeHead(200, {
+              "Content-Type": "text/html; charset=utf-8",
+              "Cache-Control": "no-cache",
+              "Content-Security-Policy": STUDIO_CSP,
+              "X-Content-Type-Options": "nosniff",
+              "Referrer-Policy": "same-origin",
+              "X-Frame-Options": "SAMEORIGIN",
+            });
+            res.end(welcomeHtml);
+            return;
+          }
           const appName = this.manifest?.name || this.entryComponentName || "Nova App";
           const entryName = this.entryFilePath ? path.basename(this.entryFilePath) : "App.nv";
           const studioHtml = renderStudioHtml(appName, entryName);
@@ -20793,9 +21120,9 @@ export class DevServer {
           });
           return;
         }
-        // File > Open Folder: rebind this server to another Nova project
-        // directory in place. Capability-gated like the other mutating
-        // Studio surfaces. The client reloads after a success.
+        // File > Open Folder / Open File: rebind this server to another Nova
+        // project (or a picked .nv file) in place. Capability-gated like the
+        // other mutating Studio surfaces. The client navigates after success.
         if (parsedUrl === "/__nova_api/open-folder" && req.method === "POST") {
           if (this.maybeRespondCapability(req, res)) return;
           let body: Record<string, unknown> = {};
@@ -20811,7 +21138,17 @@ export class DevServer {
             res.end(JSON.stringify({ success: false, error: "'path' must be a non-empty string" }));
             return;
           }
-          const result = this.switchProject(requested);
+          let result: { success: boolean; error?: string; projectDir?: string; openFile?: string };
+          let stat: fs.Stats | undefined;
+          try {
+            stat = fs.statSync(path.resolve(requested));
+          } catch {}
+          if (stat && stat.isFile()) {
+            // A picked .nv file (Open File, or a file path in the picker).
+            result = this.switchToFile(requested);
+          } else {
+            result = this.switchProject(requested);
+          }
           res.writeHead(result.success ? 200 : 400, {
             "Content-Type": "application/json; charset=utf-8",
             ...API_CORS_HEADERS,

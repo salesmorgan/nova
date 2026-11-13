@@ -5573,7 +5573,57 @@ pub const STUDIO_SHELL_TEMPLATE: &str = r##"<!DOCTYPE html>
       const ta = getTa();
       return !!(ta && activeEditorComponent && ta.value !== editorRawSource);
     }
+    // The Tauri shell (desktop) exposes the dialog plugin over the global
+    // API; a plain browser does not and falls back to the path-input modal.
+    function tauriNativeDialog(options) {
+      try {
+        if (window.__TAURI && window.__TAURI.core && typeof window.__TAURI.core.invoke === 'function') {
+          return window.__TAURI.core.invoke('plugin:dialog|open', { options: options });
+        }
+      } catch (e) {}
+      return null;
+    }
+    // POST the picked path; on success navigate back into the studio shell
+    // (preserving desktop=1 etc.), opening the returned file when given.
+    async function studioOpenPath(userPath) {
+      try {
+        const res = await fetch('/__nova_api/open-folder', {
+          method: 'POST',
+          headers: Object.assign({ 'Content-Type': 'application/json' },
+            window.__NOVA_CAPABILITY__ ? { 'x-nova-capability': window.__NOVA_CAPABILITY__ } : {}),
+          body: JSON.stringify({ path: userPath })
+        });
+        const data = await res.json();
+        if (data.success) {
+          const target = new URL(window.location.href);
+          target.pathname = '/__nova_studio';
+          if (data.openFile) target.searchParams.set('file', data.openFile);
+          else target.searchParams.delete('file');
+          window.location.href = target.href;
+          return true;
+        }
+        toast(data.error || 'Could not open that path.');
+        openFolderModal();
+        const input = document.getElementById('openfolder-path');
+        const status = document.getElementById('openfolder-status');
+        if (input) input.value = userPath;
+        if (status && data.error) status.textContent = data.error;
+      } catch (err) {
+        toast(String(err && err.message || err));
+      }
+      return false;
+    }
     function promptOpenFolder() {
+      const proceed = function () {
+        const dialog = tauriNativeDialog({ directory: true, multiple: false, title: 'Open Folder' });
+        if (dialog) {
+          dialog.then(function (picked) {
+            if (picked && typeof picked === 'string') studioOpenPath(picked);
+          }).catch(function () {});
+          return;
+        }
+        openFolderModal();
+      };
       if (editorIsDirty()) {
         showStudioModal('Unsaved Changes',
           '<p>Do you want to save the changes you made to <strong>' + escapeHtml(activeEditorComponent) + '</strong>?</p>' +
@@ -5587,10 +5637,10 @@ pub const STUDIO_SHELL_TEMPLATE: &str = r##"<!DOCTYPE html>
         const discard = document.getElementById('openfolder-discard');
         const save = document.getElementById('openfolder-save');
         if (cancel) cancel.addEventListener('click', closeStudioModal);
-        if (discard) discard.addEventListener('click', openFolderModal);
-        if (save) save.addEventListener('click', async () => { await saveEditorSource(); openFolderModal(); });
+        if (discard) discard.addEventListener('click', function () { closeStudioModal(); proceed(); });
+        if (save) save.addEventListener('click', async function () { await saveEditorSource(); closeStudioModal(); proceed(); });
       } else {
-        openFolderModal();
+        proceed();
       }
     }
     function openFolderModal() {
@@ -10847,6 +10897,14 @@ pub const STUDIO_SHELL_TEMPLATE: &str = r##"<!DOCTYPE html>
     // Welcome screen (VS Code's "Get Started" page behaviour).
     if (new URLSearchParams(window.location.search).get('welcome') === '1') {
       setTimeout(showWelcome, 350);
+    }
+    // Opened via Open File (or a post-switch deep link): open the returned
+    // file in the editor once the project tree has loaded.
+    const openFileParam = new URLSearchParams(window.location.search).get('file');
+    if (openFileParam) {
+      setTimeout(function () {
+        if (typeof openProjectFile === 'function') openProjectFile(openFileParam);
+      }, 900);
     }
     window.addEventListener('resize', () => {
       if (typeof updateCanvasSimulator === 'function') {
