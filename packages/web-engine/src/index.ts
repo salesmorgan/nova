@@ -11360,11 +11360,10 @@ export function renderWelcomePageHtml(): string {
 <body>
   <div class="welcome-card">
     <div class="logo-row"><span class="logo">&#9670;</span><h1>Nova Studio</h1></div>
-    <div class="subtitle">No folder open \u2014 open a Nova project to start editing.</div>
+    <div class="subtitle">No folder open \u2014 open any folder to start working.</div>
 
     <div class="actions">
       <button class="action-btn" id="btn-open-folder"><span class="icon">&#128193;</span>Open Folder</button>
-      <button class="action-btn" id="btn-open-file"><span class="icon">&#128196;</span>Open File</button>
     </div>
     <div class="path-row" id="path-row">
       <input type="text" id="path-input" placeholder="e.g. C:/projects/my-app (type a folder or .nv file path)">
@@ -11386,9 +11385,9 @@ export function renderWelcomePageHtml(): string {
       <div class="detail-card">
         <h3>Manage the app</h3>
         <ul>
-          <li><strong>Open Folder</strong> switches the whole window to a project</li>
-          <li><strong>Open File</strong> opens a single .nv file in the editor</li>
-          <li><strong>Explorer</strong> (top-left icon) browses project files</li>
+          <li><strong>Open Folder</strong> opens any folder \u2014 Nova projects or plain folders</li>
+          <li>Nova's visual editor works on Nova DSL (<code>.nv</code>) files; other files open in the Explorer</li>
+          <li><strong>File &gt; Close Folder</strong> returns here and forgets the folder</li>
           <li><strong>Terminal</strong> menu runs real commands in the project</li>
           <li>Everything is local: no telemetry, no cloud sync</li>
         </ul>
@@ -11435,13 +11434,13 @@ export function renderWelcomePageHtml(): string {
   function showError(msg) {
     document.getElementById('path-error').textContent = msg || '';
   }
-  function openPath(userPath, wantsFile) {
+  function openPath(userPath) {
     showError('');
     fetch('/__nova_api/open-folder', {
       method: 'POST',
       headers: Object.assign({ 'Content-Type': 'application/json' },
         window.__NOVA_CAPABILITY__ ? { 'x-nova-capability': window.__NOVA_CAPABILITY__ } : {}),
-      body: JSON.stringify({ path: userPath, wantsFile: !!wantsFile })
+      body: JSON.stringify({ path: userPath })
     }).then(function (res) { return res.json(); }).then(function (data) {
       if (data.success) {
         var query = window.location.search.replace(/^\\?/, '');
@@ -11457,29 +11456,25 @@ export function renderWelcomePageHtml(): string {
       showError(String(err && err.message || err));
     });
   }
-  function pickFileOrFolder(wantsFolder) {
+  function pickFolder() {
     detectNative();
     if (nativeDialog) {
-      var options = wantsFolder
-        ? { directory: true, multiple: false, title: 'Open Folder' }
-        : { directory: false, multiple: false, title: 'Open File', filters: [{ name: 'Nova DSL', extensions: ['nv'] }] };
-      nativeDialog(options).then(function (picked) {
-        if (picked && typeof picked === 'string') openPath(picked, !wantsFolder);
+      nativeDialog({ directory: true, multiple: false, title: 'Open Folder' }).then(function (picked) {
+        if (picked && typeof picked === 'string') openPath(picked);
       }).catch(function () { showError('The native picker was cancelled.'); });
       return;
     }
-    showPathRow(wantsFolder ? 'e.g. C:/projects/my-app' : 'e.g. C:/projects/my-app/src/App.nv');
+    showPathRow('e.g. C:/projects/my-app');
   }
-  document.getElementById('btn-open-folder').addEventListener('click', function () { pickFileOrFolder(true); });
-  document.getElementById('btn-open-file').addEventListener('click', function () { pickFileOrFolder(false); });
+  document.getElementById('btn-open-folder').addEventListener('click', pickFolder);
   document.getElementById('path-go').addEventListener('click', function () {
     var value = document.getElementById('path-input').value.trim();
-    if (value) openPath(value, /\\.nv$/i.test(value));
+    if (value) openPath(value);
   });
   document.getElementById('path-input').addEventListener('keydown', function (e) {
     if (e.key === 'Enter') {
       var value = document.getElementById('path-input').value.trim();
-      if (value) openPath(value, /\\.nv$/i.test(value));
+      if (value) openPath(value);
     }
   });
 </script>
@@ -13034,6 +13029,7 @@ export function renderStudioHtml(appName: string, entryFile: string): string {
           </button>
           <div class="menu-sep"></div>
           <button class="menu-item" onclick="menuAction(promptOpenFolder)">Open Folder…</button>
+          <button class="menu-item" onclick="menuAction(closeStudioFolder)">Close Folder</button>
           <div class="menu-sep"></div>
           <button class="menu-item" onclick="menuAction(saveEditorAs)">Save As…</button>
           <button class="menu-item" disabled>Save All<span class="key">Ctrl+K S</span></button>
@@ -13991,6 +13987,49 @@ export function renderStudioHtml(appName: string, entryFile: string): string {
       if (input) {
         input.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); openFolderGo(); } });
         input.focus();
+      }
+    }
+    // File > Close Folder (VS Code): with unsaved changes the same
+    // Save / Do not Save / Cancel guard applies, then the window returns
+    // to the Welcome page and the folder is forgotten.
+    function closeStudioFolder() {
+      const proceed = async function () {
+        try {
+          const res = await fetch('/__nova_api/close-folder', {
+            method: 'POST',
+            headers: Object.assign({ 'Content-Type': 'application/json' },
+              window.__NOVA_CAPABILITY__ ? { 'x-nova-capability': window.__NOVA_CAPABILITY__ } : {})
+          });
+          const data = await res.json();
+          if (data.success) {
+            const target = new URL(window.location.href);
+            target.pathname = '/__nova_studio';
+            target.searchParams.delete('file');
+            window.location.href = target.href;
+          } else {
+            toast('Could not close the folder.');
+          }
+        } catch (err) {
+          toast(String(err && err.message || err));
+        }
+      };
+      if (editorIsDirty()) {
+        showStudioModal('Unsaved Changes',
+          '<p>Do you want to save the changes you made to <strong>' + escapeHtml(activeEditorComponent) + '</strong> before closing the folder?</p>' +
+          '<p class="modal-status">Your changes will be lost if you do not save them.</p>');
+        const actions = document.querySelector('#studio-modal .modal-actions');
+        if (actions) actions.innerHTML =
+          '<button class="btn btn-sm" id="openfolder-cancel">Cancel</button>' +
+          '<button class="btn btn-sm" id="openfolder-discard">Do not Save</button>' +
+          '<button class="btn btn-sm btn-primary" id="openfolder-save">Save</button>';
+        const cancel = document.getElementById('openfolder-cancel');
+        const discard = document.getElementById('openfolder-discard');
+        const save = document.getElementById('openfolder-save');
+        if (cancel) cancel.addEventListener('click', closeStudioModal);
+        if (discard) discard.addEventListener('click', function () { closeStudioModal(); proceed(); });
+        if (save) save.addEventListener('click', async function () { await saveEditorSource(); closeStudioModal(); proceed(); });
+      } else {
+        proceed();
       }
     }
 
@@ -20394,8 +20433,13 @@ export class DevServer {
    * Bind the server to a project directory (or an entry file, whose
    * ancestors are searched for a manifest). Used both at boot and by
    * File > Open Folder's in-place switchProject.
+   *
+   * `bindAnyFolder`: an explicit Open Folder binds ANY directory as the
+   * file workspace. At boot the shell's default directory only counts
+   * when it is a real Nova project (or an entry file) — otherwise nothing
+   * is bound and the Welcome page shows.
    */
-  private bindProject(entryOrProject: string): void {
+  private bindProject(entryOrProject: string, bindAnyFolder = false): void {
     // Determine project directory and manifest if available
     let projectDir: string | undefined;
     if (fs.existsSync(entryOrProject)) {
@@ -20465,17 +20509,28 @@ export class DevServer {
           this.entryComponentName = path.basename(raw.entry, path.extname(raw.entry));
         }
       } catch {}
-    } else if (fs.existsSync(entryOrProject) && !fs.statSync(entryOrProject).isDirectory()) {
-      this.entryFilePath = path.resolve(entryOrProject);
-      this.entryComponentName = path.basename(entryOrProject, path.extname(entryOrProject));
+    } else {
+      // ANY folder opens via Open Folder (Nova's visual/DSL features apply
+      // to .nv files, everything else is a plain file workspace); at boot
+      // a manifest-less default directory stays unbound so the Welcome
+      // page can show. A bare entry file without a manifest ancestor binds
+      // as the entry document.
+      if (projectDir) {
+        if (bindAnyFolder) this.projectDir = projectDir;
+      } else if (fs.existsSync(entryOrProject) && !fs.statSync(entryOrProject).isDirectory()) {
+        this.entryFilePath = path.resolve(entryOrProject);
+        this.entryComponentName = path.basename(entryOrProject, path.extname(entryOrProject));
+      }
     }
   }
 
   /**
-   * File > Open Folder: rebind the whole server to another project
-   * directory in place. The HTTP listener, SSE clients and studio shell
+   * File > Open Folder: rebind the whole server to another directory
+   * in place. The HTTP listener, SSE clients and studio shell
    * survive; every project-scoped cache is dropped first so nothing from
-   * the old project can leak into the new one.
+   * the old project can leak into the new one. ANY directory opens: Nova's
+   * visual/DSL features apply to .nv files, everything else is a plain
+   * file workspace (Explorer + terminal + file API).
    */
   switchProject(newDir: string): { success: boolean; error?: string; projectDir?: string } {
     const resolved = path.resolve(newDir);
@@ -20488,13 +20543,7 @@ export class DevServer {
     if (!stat.isDirectory()) {
       return { success: false, error: "Not a directory: " + resolved };
     }
-    if (!fs.existsSync(path.join(resolved, "nova.project.json"))) {
-      return {
-        success: false,
-        error: "Not a Nova project (no nova.project.json in " + resolved + ")",
-      };
-    }
-    if (this.projectDir && path.resolve(this.projectDir) === resolved) {
+    if (this.projectDir && path.resolve(this.projectDir) === resolved && this.entryFilePath) {
       return { success: true, projectDir: resolved };
     }
     // Drop every project-scoped cache BEFORE the rebind: a stale compiled
@@ -20509,12 +20558,13 @@ export class DevServer {
     this.entryFilePath = undefined;
     this.entryComponentProps = undefined;
     this.entryComponentState = undefined;
-    this.bindProject(resolved);
+    this.bindProject(resolved, true);
     try {
       this.assetIndexScheduler.invalidate(resolved);
     } catch {}
     this.loadActiveDocument();
     this.notifyUpdate(true);
+    this.writeRecentProject();
     return { success: true, projectDir: resolved };
   }
 
@@ -20572,7 +20622,78 @@ export class DevServer {
     this.bindProject(resolved);
     this.loadActiveDocument();
     this.notifyUpdate(true);
+    this.writeRecentProject();
     return { success: true, openFile: path.basename(resolved) };
+  }
+
+  /**
+   * File > Close Folder: go back to the no-folder state. The Welcome page
+   * is served again and the remembered folder is cleared, so the next
+   * launch starts fresh.
+   */
+  closeFolder(): { success: boolean } {
+    this.lastGoodHtmlByRoute.clear();
+    this.latestDiagnostics = [];
+    this.currentDocument = undefined;
+    this.currentVersion = 1;
+    this.terminalCwd = undefined;
+    this.contract = undefined;
+    this.manifest = undefined;
+    this.projectMotion = undefined;
+    this.projectDir = undefined;
+    this.entryFilePath = undefined;
+    this.entryComponentProps = undefined;
+    this.entryComponentState = undefined;
+    this.entryComponentName = "App";
+    try {
+      this.assetIndexScheduler.invalidate("");
+    } catch {}
+    this.notifyUpdate(true);
+    const recentFile = process.env.NOVA_RECENT_PROJECT;
+    if (recentFile) {
+      try {
+        fs.rmSync(recentFile, { force: true });
+      } catch {}
+    }
+    return { success: true };
+  }
+
+  /**
+   * The desktop shell passes the state file via NOVA_RECENT_PROJECT. After
+   * a successful Open Folder / Open File the picked location is remembered
+   * so the next launch reopens it (VS Code's restore-workspace behaviour).
+   */
+  private writeRecentProject(): void {
+    const recentFile = process.env.NOVA_RECENT_PROJECT;
+    if (!recentFile) return;
+    try {
+      const payload = this.projectDir
+        ? { dir: this.projectDir }
+        : this.entryFilePath
+          ? { file: this.entryFilePath }
+          : null;
+      if (!payload) return;
+      fs.mkdirSync(path.dirname(recentFile), { recursive: true });
+      fs.writeFileSync(recentFile, JSON.stringify(payload, null, 2));
+    } catch {
+      // Remembering is best-effort; never break the open over it.
+    }
+  }
+
+  /** On a manifest-less boot, reopen the last opened folder (if it still exists). */
+  private tryBindRecentProject(): void {
+    const recentFile = process.env.NOVA_RECENT_PROJECT;
+    if (!recentFile) return;
+    try {
+      const raw = JSON.parse(fs.readFileSync(recentFile, "utf-8"));
+      const dir = typeof raw?.dir === "string" ? raw.dir : "";
+      const file = typeof raw?.file === "string" ? raw.file : "";
+      const target = file || dir;
+      if (!target || !fs.existsSync(target)) return;
+      this.bindProject(target, true);
+    } catch {
+      // No state, a damaged file, or the folder is gone: show Welcome.
+    }
   }
 
   private loadActiveDocument(): ProjectDocument | undefined {
@@ -20784,6 +20905,12 @@ export class DevServer {
     ]);
 
     this.bindProject(entryOrProject);
+    // A manifest-less boot (the desktop shell's default directory) reopens
+    // the folder the user opened last, when the shell passed
+    // NOVA_RECENT_PROJECT and the folder still exists.
+    if (!this.projectDir && !this.entryFilePath) {
+      this.tryBindRecentProject();
+    }
 
     // Pre-load active document for instant Studio readiness
     this.loadActiveDocument();
@@ -21153,6 +21280,15 @@ export class DevServer {
             "Content-Type": "application/json; charset=utf-8",
             ...API_CORS_HEADERS,
           });
+          res.end(JSON.stringify(result));
+          return;
+        }
+        // File > Close Folder: back to the no-folder state (the Welcome
+        // page); the remembered folder is cleared for the next launch.
+        if (parsedUrl === "/__nova_api/close-folder" && req.method === "POST") {
+          if (this.maybeRespondCapability(req, res)) return;
+          const result = this.closeFolder();
+          res.writeHead(200, { "Content-Type": "application/json; charset=utf-8", ...API_CORS_HEADERS });
           res.end(JSON.stringify(result));
           return;
         }
@@ -23565,17 +23701,20 @@ export class DevServer {
             return;
           }
 
-          // Fallback for standalone single file
-          if (!fs.existsSync(entryOrProject)) {
+          // Fallback for a standalone single file: render the currently
+          // bound entry document. A plain folder workspace has no entry to
+          // render — answer with a clear 404 instead of a 500.
+          const fallbackEntry = this.entryFilePath;
+          if (!fallbackEntry || !fs.existsSync(fallbackEntry) || fs.statSync(fallbackEntry).isDirectory()) {
             res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
-            res.end("Entry file not found.");
+            res.end("No Nova page is open: this folder has no .nv entry to preview.");
             return;
           }
 
-          const source = fs.readFileSync(entryOrProject, "utf-8");
+          const source = fs.readFileSync(fallbackEntry, "utf-8");
           const tokenizer = new Tokenizer(source);
           const tokens = tokenizer.tokenize();
-          const parser = new Parser(tokens, entryOrProject, 1, this.currentVersion);
+          const parser = new Parser(tokens, fallbackEntry, 1, this.currentVersion);
           const result = parser.parse();
 
           const hasErrors = result.diagnostics.some((d) => d.severity === "error");
@@ -23628,7 +23767,7 @@ export class DevServer {
           const html = this.compiler.compileToHtml(result.root, {
             enableLiveReload: true,
             enableStudioBridge: true,
-            title: path.basename(entryOrProject),
+            title: path.basename(fallbackEntry),
             motion: this.projectMotion,
             // The design tokens have to reach the preview, or the design
             // panel would change nothing the author can see.

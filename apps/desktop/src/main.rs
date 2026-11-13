@@ -104,7 +104,19 @@ fn start_sidecar(app: &AppHandle) -> Result<(Child, String, String), String> {
     };
     let node = strip_extended(&node);
     let script = strip_extended(&script);
-    let mut child = Command::new(node)
+    // The sidecar remembers the last opened folder in the app-local data
+    // dir: on a manifest-less boot it reopens that folder (VS Code's
+    // restore-workspace behaviour); Close Folder clears the file.
+    let recent_project = app
+        .path()
+        .app_local_data_dir()
+        .ok()
+        .map(|dir| {
+            let _ = std::fs::create_dir_all(&dir);
+            dir.join("last-project.json").to_string_lossy().to_string()
+        });
+    let mut child_cmd = Command::new(node);
+    child_cmd
         .arg(script)
         .arg(project_dir())
         .env("NOVA_VERSION", env!("CARGO_PKG_VERSION"))
@@ -112,7 +124,11 @@ fn start_sidecar(app: &AppHandle) -> Result<(Child, String, String), String> {
         // system NODE_OPTIONS/NODE_PATH would execute arbitrary bootstrap code
         // inside the vendored runtime, so the packaged layout strips both.
         .env_remove("NODE_OPTIONS")
-        .env_remove("NODE_PATH")
+        .env_remove("NODE_PATH");
+    if let Some(recent) = &recent_project {
+        child_cmd.env("NOVA_RECENT_PROJECT", recent);
+    }
+    let mut child = child_cmd
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
         .spawn()

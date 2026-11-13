@@ -4727,6 +4727,7 @@ pub const STUDIO_SHELL_TEMPLATE: &str = r##"<!DOCTYPE html>
           </button>
           <div class="menu-sep"></div>
           <button class="menu-item" onclick="menuAction(promptOpenFolder)">Open Folder…</button>
+          <button class="menu-item" onclick="menuAction(closeStudioFolder)">Close Folder</button>
           <div class="menu-sep"></div>
           <button class="menu-item" onclick="menuAction(saveEditorAs)">Save As…</button>
           <button class="menu-item" disabled>Save All<span class="key">Ctrl+K S</span></button>
@@ -5684,6 +5685,49 @@ pub const STUDIO_SHELL_TEMPLATE: &str = r##"<!DOCTYPE html>
       if (input) {
         input.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); openFolderGo(); } });
         input.focus();
+      }
+    }
+    // File > Close Folder (VS Code): with unsaved changes the same
+    // Save / Do not Save / Cancel guard applies, then the window returns
+    // to the Welcome page and the folder is forgotten.
+    function closeStudioFolder() {
+      const proceed = async function () {
+        try {
+          const res = await fetch('/__nova_api/close-folder', {
+            method: 'POST',
+            headers: Object.assign({ 'Content-Type': 'application/json' },
+              window.__NOVA_CAPABILITY__ ? { 'x-nova-capability': window.__NOVA_CAPABILITY__ } : {})
+          });
+          const data = await res.json();
+          if (data.success) {
+            const target = new URL(window.location.href);
+            target.pathname = '/__nova_studio';
+            target.searchParams.delete('file');
+            window.location.href = target.href;
+          } else {
+            toast('Could not close the folder.');
+          }
+        } catch (err) {
+          toast(String(err && err.message || err));
+        }
+      };
+      if (editorIsDirty()) {
+        showStudioModal('Unsaved Changes',
+          '<p>Do you want to save the changes you made to <strong>' + escapeHtml(activeEditorComponent) + '</strong> before closing the folder?</p>' +
+          '<p class="modal-status">Your changes will be lost if you do not save them.</p>');
+        const actions = document.querySelector('#studio-modal .modal-actions');
+        if (actions) actions.innerHTML =
+          '<button class="btn btn-sm" id="openfolder-cancel">Cancel</button>' +
+          '<button class="btn btn-sm" id="openfolder-discard">Do not Save</button>' +
+          '<button class="btn btn-sm btn-primary" id="openfolder-save">Save</button>';
+        const cancel = document.getElementById('openfolder-cancel');
+        const discard = document.getElementById('openfolder-discard');
+        const save = document.getElementById('openfolder-save');
+        if (cancel) cancel.addEventListener('click', closeStudioModal);
+        if (discard) discard.addEventListener('click', function () { closeStudioModal(); proceed(); });
+        if (save) save.addEventListener('click', async function () { await saveEditorSource(); closeStudioModal(); proceed(); });
+      } else {
+        proceed();
       }
     }
 
