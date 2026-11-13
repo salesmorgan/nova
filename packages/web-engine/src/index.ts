@@ -12837,6 +12837,8 @@ export function renderStudioHtml(appName: string, entryFile: string): string {
             <div class="submenu" id="submenu-recent"></div>
           </button>
           <div class="menu-sep"></div>
+          <button class="menu-item" onclick="menuAction(promptOpenFolder)">Open Folder…</button>
+          <div class="menu-sep"></div>
           <button class="menu-item" onclick="menuAction(saveEditorAs)">Save As…</button>
           <button class="menu-item" disabled>Save All<span class="key">Ctrl+K S</span></button>
           <div class="menu-sep"></div>
@@ -12971,7 +12973,7 @@ export function renderStudioHtml(appName: string, entryFile: string): string {
       <div class="menu" data-menu>
         <button class="menu-btn">Terminal</button>
         <div class="menu-dropdown">
-          <button class="menu-item" onclick="menuAction(() => runTerminalCommand(''))">New Terminal<span class="key">Ctrl+Shift+\`</span></button>
+          <button class="menu-item" onclick="menuAction(openTerminalPanel)">New Terminal<span class="key">Ctrl+Shift+\`</span></button>
           <div class="menu-sep"></div>
           <button class="menu-item" onclick="menuAction(() => runTerminalCommand('nova build --minify'))">Run Build Task…<span class="key">Ctrl+Shift+B</span></button>
           <button class="menu-item" onclick="menuAction(() => runTerminalCommand('nova dev'))">Run Task: Dev Server</button>
@@ -13656,6 +13658,95 @@ export function renderStudioHtml(appName: string, entryFile: string): string {
       if (cmd && window.__novaRunTerminal) { window.__novaRunTerminal(cmd); return; }
       alert(cmd ? 'Run in the project terminal:\\n  ' + cmd : 'The integrated terminal lives in the desktop shell.');
     }
+    function openTerminalPanel() {
+      // Terminal > New Terminal (VS Code): show + focus the integrated
+      // terminal panel without running anything.
+      try {
+        if (window.parent && window.parent !== window) {
+          if (window.parent.__novaOpenTerminal) {
+            window.parent.__novaOpenTerminal();
+            return;
+          }
+          window.parent.postMessage({ type: 'nova:open_terminal' }, '*');
+          return;
+        }
+      } catch (e) {}
+      if (window.__novaOpenTerminal) { window.__novaOpenTerminal(); return; }
+      toast('The terminal opens with Terminal > New Terminal or Ctrl+Backtick.');
+    }
+
+    // --- File > Open Folder (VS Code semantics) -------------------------
+    // With unsaved editor changes the switch first asks Save / Do not
+    // Save / Cancel (VS Code abstractFileDialogService). Cancel aborts,
+    // Save persists the editor source first, then the whole window is
+    // rebound to the new folder via POST /__nova_api/open-folder.
+    function editorIsDirty() {
+      const ta = getTa();
+      return !!(ta && activeEditorComponent && ta.value !== editorRawSource);
+    }
+    function promptOpenFolder() {
+      if (editorIsDirty()) {
+        showStudioModal('Unsaved Changes',
+          '<p>Do you want to save the changes you made to <strong>' + escapeHtml(activeEditorComponent) + '</strong>?</p>' +
+          '<p class="modal-status">Your changes will be lost if you do not save them.</p>');
+        const actions = document.querySelector('#studio-modal .modal-actions');
+        if (actions) actions.innerHTML =
+          '<button class="btn btn-sm" id="openfolder-cancel">Cancel</button>' +
+          '<button class="btn btn-sm" id="openfolder-discard">Do not Save</button>' +
+          '<button class="btn btn-sm btn-primary" id="openfolder-save">Save</button>';
+        const cancel = document.getElementById('openfolder-cancel');
+        const discard = document.getElementById('openfolder-discard');
+        const save = document.getElementById('openfolder-save');
+        if (cancel) cancel.addEventListener('click', closeStudioModal);
+        if (discard) discard.addEventListener('click', openFolderModal);
+        if (save) save.addEventListener('click', async () => { await saveEditorSource(); openFolderModal(); });
+      } else {
+        openFolderModal();
+      }
+    }
+    function openFolderModal() {
+      showStudioModal('Open Folder',
+        '<p>Enter the path of the Nova project folder to open in this window:</p>' +
+        '<input type="text" id="openfolder-path" placeholder="e.g. C:/projects/my-app" style="width:100%;">' +
+        '<div class="modal-status" id="openfolder-status"></div>');
+      const actions = document.querySelector('#studio-modal .modal-actions');
+      if (actions) actions.innerHTML =
+        '<button class="btn btn-sm" id="openfolder-cancel">Cancel</button>' +
+        '<button class="btn btn-sm btn-primary" id="openfolder-go">Open</button>';
+      const cancel = document.getElementById('openfolder-cancel');
+      const input = document.getElementById('openfolder-path');
+      if (cancel) cancel.addEventListener('click', closeStudioModal);
+      const openFolderGo = async function () {
+        const folderPath = input ? input.value.trim() : '';
+        if (!folderPath) { toast('Enter a folder path.'); return; }
+        try {
+          const res = await fetch('/__nova_api/open-folder', {
+            method: 'POST',
+            headers: Object.assign({ 'Content-Type': 'application/json' },
+              window.__NOVA_CAPABILITY__ ? { 'x-nova-capability': window.__NOVA_CAPABILITY__ } : {}),
+            body: JSON.stringify({ path: folderPath })
+          });
+          const data = await res.json();
+          if (data.success) {
+            closeStudioModal();
+            toast('Opened ' + folderPath);
+            window.location.reload();
+          } else {
+            const status = document.getElementById('openfolder-status');
+            if (status) status.textContent = data.error || 'Could not open that folder.';
+          }
+        } catch (err) {
+          const status = document.getElementById('openfolder-status');
+          if (status) status.textContent = String(err && err.message || err);
+        }
+      };
+      const goBtn = document.getElementById('openfolder-go');
+      if (goBtn) goBtn.addEventListener('click', openFolderGo);
+      if (input) {
+        input.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); openFolderGo(); } });
+        input.focus();
+      }
+    }
 
     // ------------------------------------------------------------------
     // Full VS Code menu behaviour: command palette, modals, editor line
@@ -13855,7 +13946,13 @@ export function renderStudioHtml(appName: string, entryFile: string): string {
       document.getElementById('saveas-go').addEventListener('click', save);
       input.addEventListener('keydown', (ev) => { if (ev.key === 'Enter') { ev.preventDefault(); save(); } });
     }
-    function newStudioWindow() { window.open(window.location.href, '_blank'); }
+    function newStudioWindow() {
+      // VS Code New Window: a fresh window over the SAME project. The
+      // new window boots with the centered Welcome screen (?welcome=1).
+      const target = new URL(window.location.href);
+      target.searchParams.set('welcome', '1');
+      window.open(target.href, '_blank');
+    }
     function shareCopyLink() {
       try {
         navigator.clipboard.writeText(window.location.href).then(
@@ -14196,8 +14293,16 @@ export function renderStudioHtml(appName: string, entryFile: string): string {
       showStudioModal('Welcome to Nova Studio',
         '<p>The visual engine for the Nova platform: drag elements onto the canvas, or press <strong>Ctrl+3</strong> to write Nova DSL directly.</p>' +
         '<ul style="margin:6px 0 0 18px; padding:0;">' +
+        '<li><strong>Canvas</strong> \u2014 click a node to select it, drag to move, edit text inline.</li>' +
+        '<li><strong>Views</strong> \u2014 Ctrl+1 Code, Ctrl+2 Browser, Ctrl+3 Split; the Explorer lives at Ctrl+Shift+E.</li>' +
+        '<li><strong>Files</strong> \u2014 Ctrl+P opens files fast; Ctrl+S applies your source; File > Open Folder switches projects.</li>' +
+        '<li><strong>Terminal</strong> \u2014 Terminal > New Terminal (or Ctrl+Backtick) opens the integrated panel.</li>' +
+        '</ul>' +
+        '<p style="margin-top:8px;">Quick starts:</p>' +
+        '<ul style="margin:0 0 0 18px; padding:0;">' +
         '<li><button class="findinfiles-row welcome-action" data-act="explorer">Open the Explorer</button></li>' +
         '<li><button class="findinfiles-row welcome-action" data-act="route">Create a new page route</button></li>' +
+        '<li><button class="findinfiles-row welcome-action" data-act="playground">Insert a playground sample</button></li>' +
         '<li><button class="findinfiles-row welcome-action" data-act="docs">Read the documentation</button></li>' +
         '</ul>');
       document.querySelectorAll('#studio-modal .welcome-action').forEach(row => {
@@ -14206,6 +14311,7 @@ export function renderStudioHtml(appName: string, entryFile: string): string {
           closeStudioModal();
           if (act === 'explorer') activityShow('explorer');
           else if (act === 'route') promptNewRoute();
+          else if (act === 'playground') insertPlayground();
           else showDocumentation();
         });
       });
@@ -18809,8 +18915,10 @@ export function renderStudioHtml(appName: string, entryFile: string): string {
     });
 
     appendOut("Terminal \u2014 commands run in the project directory. Ctrl+Backtick toggles, drag the top edge to resize.", "terminal-warn");
-    // The 'panel=0' URL query boots with the terminal collapsed (E2E + clean-canvas view).
-    const startHidden = new URLSearchParams(window.location.search).get("panel") === "0";
+    // The terminal panel is hidden by default (VS Code-style): it only opens
+    // when the user asks for it — Terminal > New Terminal, the bottom-panel
+    // buttons or Ctrl+Backtick. '?panel=1' boots it open (E2E).
+    const startHidden = new URLSearchParams(window.location.search).get("panel") !== "1";
     panelEl.classList.toggle("collapsed", startHidden);
     if (panelChevron) panelChevron.textContent = startHidden ? "Up" : "Down";
     applyPanelSize();
@@ -18830,6 +18938,8 @@ export function renderStudioHtml(appName: string, entryFile: string): string {
     window.togglePanel = togglePanel;
     // The Run/Terminal menus execute here: open the panel and run for real.
     window.__novaRunTerminal = function (cmd) { togglePanel(false); runCommand(cmd); };
+    // Terminal > New Terminal: just open + focus the panel, run nothing.
+    window.__novaOpenTerminal = function () { togglePanel(false); focusTerminal(); };
     };
     if (document.readyState === "loading") {
       document.addEventListener("DOMContentLoaded", panelBoot);
@@ -18844,6 +18954,11 @@ export function renderStudioHtml(appName: string, entryFile: string): string {
     loadProject();
     loadLibrary();
     setInterval(pollStatus, 5000);
+    // A window opened via File > New Window boots with the centered
+    // Welcome screen (VS Code's "Get Started" page behaviour).
+    if (new URLSearchParams(window.location.search).get('welcome') === '1') {
+      setTimeout(showWelcome, 350);
+    }
     window.addEventListener('resize', () => {
       if (typeof updateCanvasSimulator === 'function') {
         if (currentZoomMode === 'fit' || currentDevicePreset === 'responsive') {
@@ -19381,6 +19496,8 @@ export class DevServer {
   public fontFetchImpl?: typeof fetch;
   /** The sandboxed plugin host (EXT-01 Phase 2b). */
   private pluginHost?: PluginHost;
+  /** The capability resolver passed to start(); reused when the project rebinds. */
+  private capabilityResolver?: CapabilityResolver;
   /**
    * The plugin hot-reload bus: every listener is an open
    * `/__nova_api/plugin/hot-reload` SSE connection, and every successful
@@ -20019,6 +20136,134 @@ export class DevServer {
     this.sourceSessions.set(targetPath, { base: content, hash: computeTextHash(content) });
   }
 
+  /**
+   * Bind the server to a project directory (or an entry file, whose
+   * ancestors are searched for a manifest). Used both at boot and by
+   * File > Open Folder's in-place switchProject.
+   */
+  private bindProject(entryOrProject: string): void {
+    // Determine project directory and manifest if available
+    let projectDir: string | undefined;
+    if (fs.existsSync(entryOrProject)) {
+      if (fs.statSync(entryOrProject).isDirectory()) {
+        projectDir = entryOrProject;
+      } else {
+        let curr = path.dirname(path.resolve(entryOrProject));
+        for (let i = 0; i < 4; i++) {
+          if (fs.existsSync(path.join(curr, "nova.project.json"))) {
+            projectDir = curr;
+            break;
+          }
+          const parent = path.dirname(curr);
+          if (parent === curr) break;
+          curr = parent;
+        }
+      }
+    }
+
+    if (projectDir && fs.existsSync(path.join(projectDir, "nova.project.json"))) {
+      this.projectDir = projectDir;
+      // The plugin host: every privileged call a plugin makes is checked
+      // against the capabilities the project approved. An idle plugin's worker
+      // is reaped after a minute (GAP-RT-01): a thread must not be a leak.
+      this.pluginHost = new PluginHost({
+        projectDir,
+        resolveCapability: this.capabilityResolver ?? (() => false),
+        workerIdleTimeoutMs: PERFORMANCE_LIMITS.pluginWorkerIdleTimeoutMs,
+      });
+
+      // Reconcile any writes interrupted by a previous crash before reading anything.
+      try {
+        this.recoveryReport = recoverTransactions(projectDir);
+      } catch {
+        this.recoveryReport = { recovered: [], failed: [] };
+      }
+      for (const failed of this.recoveryReport.failed) {
+        this.latestDiagnostics.push({
+          id: `diag-journal-${failed.transactionId}`,
+          code: DiagnosticCodes.SYS_JOURNAL_FAILED,
+          severity: "error",
+          impact: "degraded",
+          recovery: "needs-user-action",
+          origin: "nova-journal",
+          title: "Recovery journal could not be committed",
+          message: `Could not reconcile an interrupted write for '${failed.target || failed.transactionId}': ${failed.detail}`,
+          fingerprint: `fp:${DiagnosticCodes.SYS_JOURNAL_FAILED}:${failed.transactionId}`,
+          projectRevision: 1,
+          primary: { uri: failed.target || "nova.project.json", start: 0, end: 0 },
+        });
+      }
+
+      try {
+        const raw = JSON.parse(fs.readFileSync(path.join(projectDir, "nova.project.json"), "utf-8"));
+        const motionVal = validateMotion(raw && raw.motion, "nova.project.json");
+        if (motionVal.valid) this.projectMotion = motionVal.motion;
+        const vResult = validateProjectManifest(raw);
+        if (vResult.manifest) {
+          this.manifest = vResult.manifest;
+          this.entryFilePath = assertPathInside(projectDir, this.manifest.entry, "Manifest entry");
+          this.entryComponentName = path.basename(this.manifest.entry, path.extname(this.manifest.entry));
+          // The API contract: the preview checks its answers against it too.
+          const contractResult = loadProjectContract(projectDir, this.manifest.contract);
+          if (contractResult.contract !== undefined) this.contract = contractResult.contract;
+        } else if (raw && typeof raw.entry === "string") {
+          this.entryFilePath = assertPathInside(projectDir, raw.entry, "Manifest entry");
+          this.entryComponentName = path.basename(raw.entry, path.extname(raw.entry));
+        }
+      } catch {}
+    } else if (fs.existsSync(entryOrProject) && !fs.statSync(entryOrProject).isDirectory()) {
+      this.entryFilePath = path.resolve(entryOrProject);
+      this.entryComponentName = path.basename(entryOrProject, path.extname(entryOrProject));
+    }
+  }
+
+  /**
+   * File > Open Folder: rebind the whole server to another project
+   * directory in place. The HTTP listener, SSE clients and studio shell
+   * survive; every project-scoped cache is dropped first so nothing from
+   * the old project can leak into the new one.
+   */
+  switchProject(newDir: string): { success: boolean; error?: string; projectDir?: string } {
+    const resolved = path.resolve(newDir);
+    let stat: fs.Stats;
+    try {
+      stat = fs.statSync(resolved);
+    } catch {
+      return { success: false, error: "No such directory: " + resolved };
+    }
+    if (!stat.isDirectory()) {
+      return { success: false, error: "Not a directory: " + resolved };
+    }
+    if (!fs.existsSync(path.join(resolved, "nova.project.json"))) {
+      return {
+        success: false,
+        error: "Not a Nova project (no nova.project.json in " + resolved + ")",
+      };
+    }
+    if (this.projectDir && path.resolve(this.projectDir) === resolved) {
+      return { success: true, projectDir: resolved };
+    }
+    // Drop every project-scoped cache BEFORE the rebind: a stale compiled
+    // route or cached HTML from the old project must never be served again.
+    this.lastGoodHtmlByRoute.clear();
+    this.latestDiagnostics = [];
+    this.currentDocument = undefined;
+    this.currentVersion = 1;
+    this.terminalCwd = undefined;
+    this.contract = undefined;
+    this.manifest = undefined;
+    this.entryFilePath = undefined;
+    this.entryComponentProps = undefined;
+    this.entryComponentState = undefined;
+    this.bindProject(resolved);
+    try {
+      this.assetIndexScheduler.invalidate(resolved);
+    } catch {}
+    this.loadActiveDocument();
+    this.notifyUpdate(true);
+    return { success: true, projectDir: resolved };
+  }
+
   private loadActiveDocument(): ProjectDocument | undefined {
     if (!this.entryFilePath || !fs.existsSync(this.entryFilePath)) {
       return undefined;
@@ -20204,6 +20449,7 @@ export class DevServer {
       resolveCapability?: CapabilityResolver;
     } = {}
   ): Promise<number> {
+    this.capabilityResolver = options.resolveCapability;
     const isLoopback = host === "127.0.0.1" || host === "localhost" || host === "::1";
     if (!isLoopback && !options.allowExternal) {
       return Promise.reject(
@@ -20226,79 +20472,7 @@ export class DevServer {
       ...(options.allowedHosts ?? []),
     ]);
 
-    // Determine project directory and manifest if available
-    let projectDir: string | undefined;
-    if (fs.existsSync(entryOrProject)) {
-      if (fs.statSync(entryOrProject).isDirectory()) {
-        projectDir = entryOrProject;
-      } else {
-        let curr = path.dirname(path.resolve(entryOrProject));
-        for (let i = 0; i < 4; i++) {
-          if (fs.existsSync(path.join(curr, "nova.project.json"))) {
-            projectDir = curr;
-            break;
-          }
-          const parent = path.dirname(curr);
-          if (parent === curr) break;
-          curr = parent;
-        }
-      }
-    }
-
-    if (projectDir && fs.existsSync(path.join(projectDir, "nova.project.json"))) {
-      this.projectDir = projectDir;
-    // The plugin host: every privileged call a plugin makes is checked
-    // against the capabilities the project approved. An idle plugin's worker
-    // is reaped after a minute (GAP-RT-01): a thread must not be a leak.
-    this.pluginHost = new PluginHost({
-      projectDir,
-      resolveCapability: options.resolveCapability ?? (() => false),
-      workerIdleTimeoutMs: PERFORMANCE_LIMITS.pluginWorkerIdleTimeoutMs,
-    });
-
-      // Reconcile any writes interrupted by a previous crash before reading anything.
-      try {
-        this.recoveryReport = recoverTransactions(projectDir);
-      } catch {
-        this.recoveryReport = { recovered: [], failed: [] };
-      }
-      for (const failed of this.recoveryReport.failed) {
-        this.latestDiagnostics.push({
-          id: `diag-journal-${failed.transactionId}`,
-          code: DiagnosticCodes.SYS_JOURNAL_FAILED,
-          severity: "error",
-          impact: "degraded",
-          recovery: "needs-user-action",
-          origin: "nova-journal",
-          title: "Recovery journal could not be committed",
-          message: `Could not reconcile an interrupted write for '${failed.target || failed.transactionId}': ${failed.detail}`,
-          fingerprint: `fp:${DiagnosticCodes.SYS_JOURNAL_FAILED}:${failed.transactionId}`,
-          projectRevision: 1,
-          primary: { uri: failed.target || "nova.project.json", start: 0, end: 0 },
-        });
-      }
-
-      try {
-        const raw = JSON.parse(fs.readFileSync(path.join(projectDir, "nova.project.json"), "utf-8"));
-        const motionVal = validateMotion(raw && raw.motion, "nova.project.json");
-        if (motionVal.valid) this.projectMotion = motionVal.motion;
-        const vResult = validateProjectManifest(raw);
-        if (vResult.manifest) {
-          this.manifest = vResult.manifest;
-          this.entryFilePath = assertPathInside(projectDir, this.manifest.entry, "Manifest entry");
-          this.entryComponentName = path.basename(this.manifest.entry, path.extname(this.manifest.entry));
-          // The API contract: the preview checks its answers against it too.
-          const contractResult = loadProjectContract(projectDir, this.manifest.contract);
-          if (contractResult.contract !== undefined) this.contract = contractResult.contract;
-        } else if (raw && typeof raw.entry === "string") {
-          this.entryFilePath = assertPathInside(projectDir, raw.entry, "Manifest entry");
-          this.entryComponentName = path.basename(raw.entry, path.extname(raw.entry));
-        }
-      } catch {}
-    } else if (fs.existsSync(entryOrProject) && !fs.statSync(entryOrProject).isDirectory()) {
-      this.entryFilePath = path.resolve(entryOrProject);
-      this.entryComponentName = path.basename(entryOrProject, path.extname(entryOrProject));
-    }
+    this.bindProject(entryOrProject);
 
     // Pre-load active document for instant Studio readiness
     this.loadActiveDocument();
@@ -20617,6 +20791,32 @@ export class DevServer {
               }),
             );
           });
+          return;
+        }
+        // File > Open Folder: rebind this server to another Nova project
+        // directory in place. Capability-gated like the other mutating
+        // Studio surfaces. The client reloads after a success.
+        if (parsedUrl === "/__nova_api/open-folder" && req.method === "POST") {
+          if (this.maybeRespondCapability(req, res)) return;
+          let body: Record<string, unknown> = {};
+          try {
+            body = await readJsonBody(req);
+          } catch {
+            body = {};
+          }
+          const requested =
+            typeof body.path === "string" ? body.path.trim().slice(0, 1024) : "";
+          if (!requested) {
+            res.writeHead(400, { "Content-Type": "application/json; charset=utf-8", ...API_CORS_HEADERS });
+            res.end(JSON.stringify({ success: false, error: "'path' must be a non-empty string" }));
+            return;
+          }
+          const result = this.switchProject(requested);
+          res.writeHead(result.success ? 200 : 400, {
+            "Content-Type": "application/json; charset=utf-8",
+            ...API_CORS_HEADERS,
+          });
+          res.end(JSON.stringify(result));
           return;
         }
         // Studio API: job/status information (GAP-RT-01 Phase C)
@@ -22919,10 +23119,10 @@ export class DevServer {
 
         try {
           // If part of a Nova project, execute through the revision-aware async coalescing pipeline
-          if (projectDir && fs.existsSync(path.join(projectDir, "nova.project.json"))) {
+          if (this.projectDir && fs.existsSync(path.join(this.projectDir, "nova.project.json"))) {
             let result: PipelineResult;
             try {
-              result = await this.pipelineScheduler.run(projectDir, {
+              result = await this.pipelineScheduler.run(this.projectDir, {
                 enableLiveReload: true,
                 enableStudioBridge: true,
                 port,
