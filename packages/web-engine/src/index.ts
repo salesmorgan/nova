@@ -14898,10 +14898,35 @@ export function renderStudioHtml(appName: string, entryFile: string): string {
       if (search) { search.focus(); search.select(); }
     }
 
-    // The file explorer tree.
+    // The file explorer tree — VS Code-style lazy loading: the visible level
+    // renders instantly and each folder's children load on first expand, so
+    // opening any folder never shows a long "Loading project files..." state.
     let projectFiles = [];
     let activeTreePath = '';
     async function loadFileTree() {
+      // Quick-open (Ctrl+P) still needs the deep file list; load it in the
+      // background so it never blocks the Explorer's first paint.
+      fetch('/__nova_api/files').then(r => r.json()).then(d => {
+        if (d.success) {
+          projectFiles = d.files || [];
+          const filterEl = document.getElementById('command-search');
+          if (filterEl && filterEl.value.trim()) renderFileTree(filterEl.value);
+        }
+      }).catch(() => {});
+      try {
+        const res = await fetch('/__nova_api/tree');
+        if (!res.ok) { await legacyLoadFileTree(); return; }
+        const data = await res.json();
+        if (!data.success) { await legacyLoadFileTree(); return; }
+        const label = document.getElementById('explorer-root-label');
+        if (label) label.textContent = (data.root || 'PROJECT').toUpperCase() + ' — EXPLORER';
+        renderTreeLevelInto(document.getElementById('file-tree'), data.entries || [], 0);
+      } catch (err) {
+        console.error('Failed to load the file tree:', err);
+        await legacyLoadFileTree();
+      }
+    }
+    async function legacyLoadFileTree() {
       try {
         const res = await fetch('/__nova_api/files');
         if (!res.ok) return;
@@ -14910,9 +14935,52 @@ export function renderStudioHtml(appName: string, entryFile: string): string {
         projectFiles = data.files || [];
         const label = document.getElementById('explorer-root-label');
         if (label) label.textContent = (data.root || 'PROJECT').toUpperCase() + ' — EXPLORER';
-        renderFileTree('');
+        renderTreeInto(document.getElementById('file-tree'), buildTree(projectFiles), 0);
       } catch (err) {
         console.error('Failed to load the file tree:', err);
+      }
+    }
+    async function fetchTreeLevel(rel) {
+      const url = '/__nova_api/tree' + (rel ? '?dir=' + encodeURIComponent(rel) : '');
+      const res = await fetch(url);
+      if (!res.ok) return null;
+      const data = await res.json();
+      if (!data.success) return null;
+      return data.entries || [];
+    }
+    function renderTreeLevelInto(container, entries, depth) {
+      if (!container) return;
+      container.innerHTML = '';
+      const dirs = entries.filter(e => e.dir).sort((a, b) => a.name.localeCompare(b.name));
+      const files = entries.filter(e => !e.dir).sort((a, b) => a.name.localeCompare(b.name));
+      for (const d of dirs) {
+        const row = document.createElement('div');
+        row.className = 'tree-row';
+        row.style.paddingLeft = (10 + depth * 14) + 'px';
+        row.innerHTML = '<span class="twistie">▸</span><span class="icon">📁</span><span>' + escapeHtml(d.name) + '</span>';
+        const children = document.createElement('div');
+        children.className = 'tree-children';
+        children.hidden = true;
+        row.addEventListener('click', async () => {
+          children.hidden = !children.hidden;
+          row.querySelector('.twistie').textContent = children.hidden ? '▸' : '▾';
+          if (!children.hidden && !children.dataset.loaded) {
+            children.innerHTML = '<div class="empty-state" style="padding:2px 16px;">Loading…</div>';
+            const childEntries = await fetchTreeLevel(d.path);
+            children.dataset.loaded = '1';
+            renderTreeLevelInto(children, childEntries || [], depth + 1);
+          }
+        });
+        container.appendChild(row);
+        container.appendChild(children);
+      }
+      for (const file of files) {
+        const row = document.createElement('button');
+        row.className = 'tree-row' + (file.path === activeTreePath ? ' active-file' : '');
+        row.style.paddingLeft = (10 + depth * 14) + 'px';
+        row.innerHTML = '<span class="twistie"></span><span class="icon">' + fileIcon(file.name) + '</span><span>' + escapeHtml(file.name) + '</span>';
+        row.addEventListener('click', () => openProjectFile(file.path, row));
+        container.appendChild(row);
       }
     }
     function buildTree(items) {
@@ -22463,11 +22531,13 @@ export class DevServer {
             const SKIP_FILES = new Set(["nova.manifest.json"]);
             const INCLUDE_EXT = new Set([".nv", ".nova", ".json", ".toml", ".md", ".css", ".js", ".mjs", ".ts"]);
             const urlObj = new URL(req.url || "/", `http://${req.headers.host || "127.0.0.1"}`);
-            const walk = (dir: string, rel: string): { path: string; name: string; dir: boolean }[] => {
+            const walk = async (dir: string, rel: string, depth: number): Promise<{ path: string; name: string; dir: boolean }[]> => {
               const out: { path: string; name: string; dir: boolean }[] = [];
               let entries: fs.Dirent[] = [];
               try {
-                entries = fs.readdirSync(dir, { withFileTypes: true });
+                // Async readdir: a huge folder must never block the server's
+                // event loop (VS Code reads levels lazily for the same reason).
+                entries = await fs.promises.readdir(dir, { withFileTypes: true });
               } catch {
                 return out;
               }
@@ -22475,8 +22545,10 @@ export class DevServer {
               for (const entry of entries) {
                 if (entry.isDirectory()) {
                   if (SKIP_DIRS.has(entry.name)) continue;
-                  out.push({ path: rel ? `${rel}/${entry.name}` : entry.name, name: entry.name, dir: true });
-                  out.push(...walk(path.join(dir, entry.name), rel ? `${rel}/${entry.name}` : entry.name));
+                  const childRel = rel ? `${rel}/${entry.name}` : entry.name;
+                  out.push({ path: childRel, name: entry.name, dir: true });
+                  // Depth cap: pathological trees cannot hang quick-open.
+                  if (depth < 10) out.push(...(await walk(path.join(dir, entry.name), childRel, depth + 1)));
                 } else if (entry.isFile()) {
                   if (SKIP_FILES.has(entry.name)) continue;
                   const dot = entry.name.lastIndexOf(".");
@@ -22487,7 +22559,7 @@ export class DevServer {
               files.sort((a, b) => a.name.localeCompare(b.name));
               return [...out, ...files];
             };
-            const files = walk(this.projectDir, "").slice(0, 2000);
+            const files = (await walk(this.projectDir, "", 0)).slice(0, 2000);
             // A raw-file read for the Explorer: any listed file's content,
             // path-checked and size-capped (read-only; .nv files go through
             // the parse-verified source API instead).
@@ -22517,6 +22589,64 @@ export class DevServer {
             }
             res.writeHead(200, { "Content-Type": "application/json; charset=utf-8", ...API_CORS_HEADERS });
             res.end(JSON.stringify({ success: true, files, root: path.basename(this.projectDir) }));
+          } catch (err: any) {
+            res.writeHead(500, { "Content-Type": "application/json; charset=utf-8", ...API_CORS_HEADERS });
+            res.end(JSON.stringify({ success: false, error: err?.message || String(err) }));
+          }
+          return;
+        }
+
+        // Studio Explorer lazy tree (VS Code-style): ONE directory level per
+        // request. The Explorer renders the current level instantly and only
+        // reads a folder's children when the author expands it, so any folder
+        // (any tech stack, any size) opens with zero loading delay. Async IO
+        // keeps the event loop free; every file type is listed — Nova's
+        // editing features stay .nv-only, visibility does not.
+        if (parsedUrl === "/__nova_api/tree" && req.method === "GET") {
+          try {
+            if (!this.projectDir || !fs.existsSync(this.projectDir)) {
+              res.writeHead(400, { "Content-Type": "application/json; charset=utf-8", ...API_CORS_HEADERS });
+              res.end(JSON.stringify({ success: false, error: "No project directory available" }));
+              return;
+            }
+            const treeUrl = new URL(req.url || "/", `http://${req.headers.host || "127.0.0.1"}`);
+            const relDir = (treeUrl.searchParams.get("dir") || "").replace(/^\/+|\/+$/g, "");
+            const baseDir = path.resolve(this.projectDir);
+            const targetDir = relDir ? path.resolve(baseDir, relDir) : baseDir;
+            if (targetDir !== baseDir && !targetDir.startsWith(baseDir + path.sep)) {
+              res.writeHead(403, { "Content-Type": "application/json; charset=utf-8", ...API_CORS_HEADERS });
+              res.end(JSON.stringify({ success: false, error: "Path escapes the project directory." }));
+              return;
+            }
+            const SKIP_TREE_DIRS = new Set(["node_modules", ".nova", "dist", "target", ".git", ".agents"]);
+            let levelEntries: fs.Dirent[] = [];
+            try {
+              levelEntries = await fs.promises.readdir(targetDir, { withFileTypes: true });
+            } catch {
+              res.writeHead(200, { "Content-Type": "application/json; charset=utf-8", ...API_CORS_HEADERS });
+              res.end(JSON.stringify({ success: true, entries: [] }));
+              return;
+            }
+            const dirs: { path: string; name: string; dir: boolean }[] = [];
+            const treeFiles: { path: string; name: string; dir: boolean }[] = [];
+            for (const entry of levelEntries) {
+              const entryPath = relDir ? `${relDir}/${entry.name}` : entry.name;
+              if (entry.isDirectory()) {
+                if (SKIP_TREE_DIRS.has(entry.name)) continue;
+                dirs.push({ path: entryPath, name: entry.name, dir: true });
+              } else if (entry.isFile()) {
+                treeFiles.push({ path: entryPath, name: entry.name, dir: false });
+              }
+            }
+            dirs.sort((a, b) => a.name.localeCompare(b.name));
+            treeFiles.sort((a, b) => a.name.localeCompare(b.name));
+            res.writeHead(200, { "Content-Type": "application/json; charset=utf-8", ...API_CORS_HEADERS });
+            res.end(JSON.stringify({
+              success: true,
+              root: path.basename(baseDir),
+              dir: relDir,
+              entries: [...dirs, ...treeFiles].slice(0, 500),
+            }));
           } catch (err: any) {
             res.writeHead(500, { "Content-Type": "application/json; charset=utf-8", ...API_CORS_HEADERS });
             res.end(JSON.stringify({ success: false, error: err?.message || String(err) }));

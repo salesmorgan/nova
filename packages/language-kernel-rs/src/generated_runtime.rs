@@ -6596,10 +6596,35 @@ pub const STUDIO_SHELL_TEMPLATE: &str = r##"<!DOCTYPE html>
       if (search) { search.focus(); search.select(); }
     }
 
-    // The file explorer tree.
+    // The file explorer tree — VS Code-style lazy loading: the visible level
+    // renders instantly and each folder's children load on first expand, so
+    // opening any folder never shows a long "Loading project files..." state.
     let projectFiles = [];
     let activeTreePath = '';
     async function loadFileTree() {
+      // Quick-open (Ctrl+P) still needs the deep file list; load it in the
+      // background so it never blocks the Explorer's first paint.
+      fetch('/__nova_api/files').then(r => r.json()).then(d => {
+        if (d.success) {
+          projectFiles = d.files || [];
+          const filterEl = document.getElementById('command-search');
+          if (filterEl && filterEl.value.trim()) renderFileTree(filterEl.value);
+        }
+      }).catch(() => {});
+      try {
+        const res = await fetch('/__nova_api/tree');
+        if (!res.ok) { await legacyLoadFileTree(); return; }
+        const data = await res.json();
+        if (!data.success) { await legacyLoadFileTree(); return; }
+        const label = document.getElementById('explorer-root-label');
+        if (label) label.textContent = (data.root || 'PROJECT').toUpperCase() + ' — EXPLORER';
+        renderTreeLevelInto(document.getElementById('file-tree'), data.entries || [], 0);
+      } catch (err) {
+        console.error('Failed to load the file tree:', err);
+        await legacyLoadFileTree();
+      }
+    }
+    async function legacyLoadFileTree() {
       try {
         const res = await fetch('/__nova_api/files');
         if (!res.ok) return;
@@ -6608,9 +6633,52 @@ pub const STUDIO_SHELL_TEMPLATE: &str = r##"<!DOCTYPE html>
         projectFiles = data.files || [];
         const label = document.getElementById('explorer-root-label');
         if (label) label.textContent = (data.root || 'PROJECT').toUpperCase() + ' — EXPLORER';
-        renderFileTree('');
+        renderTreeInto(document.getElementById('file-tree'), buildTree(projectFiles), 0);
       } catch (err) {
         console.error('Failed to load the file tree:', err);
+      }
+    }
+    async function fetchTreeLevel(rel) {
+      const url = '/__nova_api/tree' + (rel ? '?dir=' + encodeURIComponent(rel) : '');
+      const res = await fetch(url);
+      if (!res.ok) return null;
+      const data = await res.json();
+      if (!data.success) return null;
+      return data.entries || [];
+    }
+    function renderTreeLevelInto(container, entries, depth) {
+      if (!container) return;
+      container.innerHTML = '';
+      const dirs = entries.filter(e => e.dir).sort((a, b) => a.name.localeCompare(b.name));
+      const files = entries.filter(e => !e.dir).sort((a, b) => a.name.localeCompare(b.name));
+      for (const d of dirs) {
+        const row = document.createElement('div');
+        row.className = 'tree-row';
+        row.style.paddingLeft = (10 + depth * 14) + 'px';
+        row.innerHTML = '<span class="twistie">▸</span><span class="icon">📁</span><span>' + escapeHtml(d.name) + '</span>';
+        const children = document.createElement('div');
+        children.className = 'tree-children';
+        children.hidden = true;
+        row.addEventListener('click', async () => {
+          children.hidden = !children.hidden;
+          row.querySelector('.twistie').textContent = children.hidden ? '▸' : '▾';
+          if (!children.hidden && !children.dataset.loaded) {
+            children.innerHTML = '<div class="empty-state" style="padding:2px 16px;">Loading…</div>';
+            const childEntries = await fetchTreeLevel(d.path);
+            children.dataset.loaded = '1';
+            renderTreeLevelInto(children, childEntries || [], depth + 1);
+          }
+        });
+        container.appendChild(row);
+        container.appendChild(children);
+      }
+      for (const file of files) {
+        const row = document.createElement('button');
+        row.className = 'tree-row' + (file.path === activeTreePath ? ' active-file' : '');
+        row.style.paddingLeft = (10 + depth * 14) + 'px';
+        row.innerHTML = '<span class="twistie"></span><span class="icon">' + fileIcon(file.name) + '</span><span>' + escapeHtml(file.name) + '</span>';
+        row.addEventListener('click', () => openProjectFile(file.path, row));
+        container.appendChild(row);
       }
     }
     function buildTree(items) {
