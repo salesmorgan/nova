@@ -15015,10 +15015,12 @@ export function renderStudioHtml(appName: string, entryFile: string): string {
         const nameEl = document.getElementById('editor-filename') || document.querySelector('.editor-tab-pill span');
         if (nameEl) nameEl.textContent = filePath;
         const badge = document.querySelector('.diag-badge-clean, .diag-badge-error');
-        if (badge) { badge.className = 'diag-badge-clean'; badge.textContent = 'Read-only'; }
+        if (badge) { badge.className = 'diag-badge-clean'; badge.textContent = 'Read-only \\u2014 Nova editing is for .nv files'; }
         const editorMode = document.getElementById('btn-view-code');
         if (editorMode) viewMode('code');
-        ta.addEventListener('focus', () => { ta.readOnly = false; }, { once: true });
+        // The file stays read-only on focus: Nova's editing features (parse,
+        // compile, save) apply to .nv documents only. Any other file from any
+        // tech stack is view-only in this editor.
       } catch (err) {
         console.error('Failed to open the file:', err);
       }
@@ -15318,7 +15320,7 @@ export function renderStudioHtml(appName: string, entryFile: string): string {
           activeEditorComponent = data.componentName || '';
           if (editorFilename) editorFilename.textContent = data.fileName || 'App.nv';
           if (editorComponentSelect) editorComponentSelect.value = activeEditorComponent;
-          if (editorTextarea) editorTextarea.value = data.source;
+          if (editorTextarea) { editorTextarea.value = data.source; editorTextarea.readOnly = false; }
           if (editorCodeDisplay) editorCodeDisplay.innerHTML = highlightNovaCode(data.source) + '\\n';
           updateEditorLineNumbers(data.source);
           setEditorDirty(false);
