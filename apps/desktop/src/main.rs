@@ -86,7 +86,7 @@ fn node_executable() -> String {
 }
 
 /// Start the sidecar and wait for the line that reports the ports.
-fn start_sidecar(app: &AppHandle) -> Result<(Child, String, String), String> {
+fn start_sidecar(app: &AppHandle) -> Result<(Child, String, String, bool), String> {
     // Fail closed on a damaged install: if this is an installed app (the
     // runtime manifest is present) but the vendored engine or sidecar is
     // gone, the sidecar must NOT silently fall back to whatever `node` is on
@@ -193,7 +193,15 @@ fn start_sidecar(app: &AppHandle) -> Result<(Child, String, String), String> {
         }
     });
 
-    Ok((child, studio, preview))
+    Ok((
+        child,
+        studio,
+        preview,
+        ready
+            .get("hasProject")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true),
+    ))
 }
 
 fn main() {
@@ -203,7 +211,8 @@ fn main() {
         // (capabilities/default.json allows it only for this server origin).
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
-            let (child, studio, preview) = start_sidecar(app.handle()).map_err(std::io::Error::other)?;
+            let (child, studio, preview, has_project) = start_sidecar(app.handle())
+                .map_err(std::io::Error::other)?;
             let mut url = Url::parse(&studio).map_err(std::io::Error::other)?;
             // GAP-SEC-04 Phase B: the Studio talks to the separate preview
             // through the server relay, not through a parent window handle.
@@ -218,7 +227,11 @@ fn main() {
             // F-76: the preview gets its own webview (its own JavaScript
             // realm). The Studio keeps the embedded preview for DOM editing;
             // this window is the isolated view and the capability-token host.
-            if std::env::var("NOVA_PREVIEW_WINDOW").unwrap_or_else(|_| "1".to_string()) != "0" {
+            // A Welcome-screen boot (no folder open yet) keeps it CLOSED:
+            // an empty preview page reads like a stray terminal window.
+            if has_project
+                && std::env::var("NOVA_PREVIEW_WINDOW").unwrap_or_else(|_| "1".to_string()) != "0"
+            {
                 let preview_url = Url::parse(&preview).map_err(std::io::Error::other)?;
                 // Its own profile keeps the preview in a separate browsing
                 // context; navigation is restricted to the preview origin so

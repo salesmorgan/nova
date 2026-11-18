@@ -11292,6 +11292,51 @@ export function readJsonBody(req: http.IncomingMessage): Promise<any> {
 }
 
 /**
+ * The preview's "nothing open yet" state: a styled card matching the
+ * Welcome screen, shown when a folder without a Nova page (.nv) and without
+ * its own index.html is previewed. A plain-text answer used to render like
+ * a stray terminal window.
+ */
+export function renderNoPreviewPage(): string {
+  return `<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Nova Preview</title>
+<style>
+  :root { color-scheme: dark; }
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body {
+    font-family: "Segoe UI", system-ui, sans-serif;
+    background: #0b1120; color: #cbd5e1;
+    min-height: 100vh; display: flex; align-items: center; justify-content: center;
+    padding: 24px;
+  }
+  .card {
+    max-width: 460px; width: 100%;
+    background: #111a2e; border: 1px solid #1e293b; border-radius: 12px;
+    padding: 28px; text-align: center;
+  }
+  .logo { font-size: 26px; color: #38bdf8; margin-bottom: 10px; }
+  h1 { font-size: 17px; color: #e2e8f0; margin-bottom: 10px; }
+  p { font-size: 13px; line-height: 1.65; margin-bottom: 8px; }
+  code { background: #0b1120; border: 1px solid #1e293b; border-radius: 4px; padding: 1px 6px; font-size: 12px; color: #7dd3fc; }
+  .hint { color: #64748b; font-size: 12px; }
+</style>
+</head>
+<body>
+  <div class="card">
+    <div class="logo">&#9670; Nova</div>
+    <h1>Nothing to preview yet</h1>
+    <p>This folder has no Nova page (<code>.nv</code>) open and no <code>index.html</code> of its own.</p>
+    <p>Open a <code>.nv</code> file in the Studio's Explorer to see it here, or drop an <code>index.html</code> into the folder to preview any web project.</p>
+    <p class="hint">Nova's visual engine renders Nova pages; static sites preview straight from their own files.</p>
+  </div>
+</body>
+</html>`;
+}
+
+/**
  * The full-page Welcome screen, served by /__nova_studio when no project is
  * open (the desktop shell boots the sidecar without a Nova project first).
  * It explains how to manage the app and its Open Folder / Open File buttons
@@ -23923,11 +23968,21 @@ export class DevServer {
 
           // Fallback for a standalone single file: render the currently
           // bound entry document. A plain folder workspace has no entry to
-          // render — answer with a clear 404 instead of a 500.
+          // render: any tech stack's own index.html previews as-is, and
+          // otherwise a styled state page explains what to open next (a
+          // raw text answer used to render like a stray terminal window).
           const fallbackEntry = this.entryFilePath;
           if (!fallbackEntry || !fs.existsSync(fallbackEntry) || fs.statSync(fallbackEntry).isDirectory()) {
-            res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
-            res.end("No Nova page is open: this folder has no .nv entry to preview.");
+            if (this.projectDir) {
+              const staticIndex = path.join(this.projectDir, "index.html");
+              if (fs.existsSync(staticIndex) && fs.statSync(staticIndex).isFile()) {
+                res.writeHead(200, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-cache" });
+                res.end(fs.readFileSync(staticIndex));
+                return;
+              }
+            }
+            res.writeHead(200, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-cache" });
+            res.end(renderNoPreviewPage());
             return;
           }
 

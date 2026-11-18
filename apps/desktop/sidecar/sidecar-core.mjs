@@ -203,6 +203,10 @@ export async function runSidecar(DevServer, hooks = {}) {
     port,
     studio: `http://127.0.0.1:${port}/__nova_studio`,
     preview: `http://127.0.0.1:${previewProxy.port}/`,
+    // The desktop shell keeps the separate preview window closed when
+    // nothing is bound yet (a Welcome-screen boot): an empty preview
+    // window would look like a stray terminal.
+    hasProject: !!(server.projectDir || server.entryFilePath),
     engine,
   });
 
