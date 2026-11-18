@@ -11506,14 +11506,30 @@ export function renderWelcomePageHtml(): string {
     });
   }
   function pickFolder() {
-    detectNative();
-    if (nativeDialog) {
-      nativeDialog({ directory: true, multiple: false, title: 'Open Folder' }).then(function (picked) {
-        if (picked && typeof picked === 'string') openPath(picked);
-      }).catch(function () { showError('The native picker was cancelled.'); });
-      return;
-    }
-    showPathRow('e.g. C:/projects/my-app');
+    // Preferred: the server's native Windows folder explorer (no shell-IPC
+    // dependency). Falls back to the Tauri dialog, then the path input.
+    fetch('/__nova_api/pick-folder', {
+      method: 'POST',
+      headers: Object.assign({ 'Content-Type': 'application/json' },
+        window.__NOVA_CAPABILITY__ ? { 'x-nova-capability': window.__NOVA_CAPABILITY__ } : {}),
+      body: '{}'
+    }).then(function (res) { return res.json(); }).then(function (data) {
+      if (data.success && typeof data.path === 'string' && data.path) {
+        openPath(data.path);
+        return;
+      }
+      if (data.success) return; // the author closed the explorer without picking
+      throw new Error(data.error || 'picker unavailable');
+    }).catch(function () {
+      detectNative();
+      if (nativeDialog) {
+        nativeDialog({ directory: true, multiple: false, title: 'Open Folder' }).then(function (picked) {
+          if (picked && typeof picked === 'string') openPath(picked);
+        }).catch(function () { showError('The native picker was cancelled.'); });
+        return;
+      }
+      showPathRow('e.g. C:/projects/my-app');
+    });
   }
   document.getElementById('btn-open-folder').addEventListener('click', pickFolder);
   document.getElementById('path-go').addEventListener('click', function () {
@@ -13654,6 +13670,18 @@ export function renderStudioHtml(appName: string, entryFile: string): string {
     // in its own window and origin; the Studio talks to it through the
     // server relay instead of the embedded iframe.
     const desktopPreview = /(?:\\?|&)desktop=1(?:&|$)/.test(window.location.search);
+    // The separate preview window only exists when the boot bound something
+    // previewable. Ask the relay whether it actually connected; if it did
+    // not, fall back to the embedded iframe (the same Browser view as a
+    // plain browser boot) instead of telling the author to use a window
+    // that does not exist.
+    var previewViaRelay = desktopPreview;
+    function useEmbeddedPreview() {
+      previewViaRelay = false;
+      if (previewFrame) previewFrame.style.display = '';
+      var note = document.getElementById('desktop-preview-note');
+      if (note && note.parentElement) note.parentElement.removeChild(note);
+    }
     if (desktopPreview) {
       previewFrame.style.display = 'none';
       const note = document.createElement('div');
@@ -13661,9 +13689,19 @@ export function renderStudioHtml(appName: string, entryFile: string): string {
       note.style.cssText = 'position:absolute;inset:0;display:flex;align-items:center;justify-content:center;color:#94a3b8;font-size:0.9rem;text-align:center;padding:2rem;pointer-events:none;';
       note.textContent = 'The preview is open in its own window. Click elements there to edit them here.';
       if (previewFrame.parentElement) previewFrame.parentElement.appendChild(note);
+      var peersTries = 0;
+      var peersPoll = setInterval(function () {
+        peersTries++;
+        fetch('/__nova_preview/peers').then(function (r) { return r.json(); }).then(function (data) {
+          if (data && Number(data.preview) > 0) { clearInterval(peersPoll); return; }
+          if (peersTries >= 8) { clearInterval(peersPoll); useEmbeddedPreview(); }
+        }).catch(function () {
+          if (peersTries >= 8) { clearInterval(peersPoll); useEmbeddedPreview(); }
+        });
+      }, 500);
     }
     function sendToPreview(msg) {
-      if (desktopPreview) {
+      if (desktopPreview && previewViaRelay) {
         fetch('/__nova_preview/send', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -13989,14 +14027,31 @@ export function renderStudioHtml(appName: string, entryFile: string): string {
     }
     function promptOpenFolder() {
       const proceed = function () {
-        const dialog = tauriNativeDialog({ directory: true, multiple: false, title: 'Open Folder' });
-        if (dialog) {
-          dialog.then(function (picked) {
-            if (picked && typeof picked === 'string') studioOpenPath(picked);
-          }).catch(function () {});
-          return;
-        }
-        openFolderModal();
+        // Preferred: the server's native Windows folder explorer (no
+        // shell-IPC dependency); falls back to the Tauri dialog, then the
+        // in-Studio path modal.
+        fetch('/__nova_api/pick-folder', {
+          method: 'POST',
+          headers: Object.assign({ 'Content-Type': 'application/json' },
+            window.__NOVA_CAPABILITY__ ? { 'x-nova-capability': window.__NOVA_CAPABILITY__ } : {}),
+          body: '{}'
+        }).then(function (res) { return res.json(); }).then(function (data) {
+          if (data.success && typeof data.path === 'string' && data.path) {
+            studioOpenPath(data.path);
+            return;
+          }
+          if (data.success) return; // explorer closed without picking
+          throw new Error(data.error || 'picker unavailable');
+        }).catch(function () {
+          const dialog = tauriNativeDialog({ directory: true, multiple: false, title: 'Open Folder' });
+          if (dialog) {
+            dialog.then(function (picked) {
+              if (picked && typeof picked === 'string') studioOpenPath(picked);
+            }).catch(function () {});
+            return;
+          }
+          openFolderModal();
+        });
       };
       if (editorIsDirty()) {
         showStudioModal('Unsaved Changes',
@@ -20382,6 +20437,16 @@ export class DevServer {
       return true;
     }
 
+    // The Studio asks whether the separate preview window actually
+    // connected (desktop boots with the window closed when nothing is
+    // previewable) so it can fall back to the embedded Browser view
+    // instead of pointing at a window that does not exist.
+    if (urlPath === "/__nova_preview/peers" && req.method === "GET") {
+      res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
+      res.end(JSON.stringify({ preview: (this.previewRelay.get("preview") ?? new Set()).size }));
+      return true;
+    }
+
     return false;
   }
 
@@ -21448,6 +21513,59 @@ export class DevServer {
               }),
             );
           });
+          return;
+        }
+        // Native folder picker: opens the real Windows file explorer
+        // (FolderBrowserDialog) from the sidecar process, so Open Folder
+        // never depends on the shell's IPC globals being injected. The
+        // request stays open until the author picks a folder or cancels.
+        if (parsedUrl === "/__nova_api/pick-folder" && req.method === "POST") {
+          if (this.maybeRespondCapability(req, res)) return;
+          if (process.platform !== "win32") {
+            res.writeHead(501, { "Content-Type": "application/json; charset=utf-8", ...API_CORS_HEADERS });
+            res.end(JSON.stringify({ success: false, error: "Native picker is only available on Windows." }));
+            return;
+          }
+          const psScript = [
+            "Add-Type -AssemblyName System.Windows.Forms | Out-Null",
+            "$owner = New-Object System.Windows.Forms.Form",
+            "$owner.TopMost = $true",
+            "$owner.ShowInTaskbar = $false",
+            "$dialog = New-Object System.Windows.Forms.FolderBrowserDialog",
+            "$dialog.Description = 'Open a project folder in Nova'",
+            "$dialog.ShowNewFolderButton = $false",
+            "if ($dialog.ShowDialog($owner) -eq [System.Windows.Forms.DialogResult]::OK) { [Console]::Out.Write($dialog.SelectedPath) }",
+          ].join("; ");
+          let picked = "";
+          let psErr = "";
+          try {
+            const ps = nodeSpawn(
+              "powershell.exe",
+              ["-NoProfile", "-NonInteractive", "-STA", "-Command", psScript],
+              { stdio: ["ignore", "pipe", "pipe"], windowsHide: true }
+            );
+            ps.stdout?.on("data", (chunk) => { picked += String(chunk); });
+            ps.stderr?.on("data", (chunk) => { psErr += String(chunk); });
+            const failTimer = setTimeout(() => { try { ps.kill(); } catch {} }, 10 * 60_000);
+            ps.on("error", () => {
+              clearTimeout(failTimer);
+              res.writeHead(500, { "Content-Type": "application/json; charset=utf-8", ...API_CORS_HEADERS });
+              res.end(JSON.stringify({ success: false, error: "Could not start the native folder picker." }));
+            });
+            ps.on("close", () => {
+              clearTimeout(failTimer);
+              const folder = picked.trim();
+              res.writeHead(200, { "Content-Type": "application/json; charset=utf-8", ...API_CORS_HEADERS });
+              res.end(JSON.stringify({
+                success: true,
+                path: folder || null,
+                error: folder ? undefined : (psErr.trim().slice(0, 300) || undefined),
+              }));
+            });
+          } catch (err: any) {
+            res.writeHead(500, { "Content-Type": "application/json; charset=utf-8", ...API_CORS_HEADERS });
+            res.end(JSON.stringify({ success: false, error: err?.message || String(err) }));
+          }
           return;
         }
         // File > Open Folder / Open File: rebind this server to another Nova

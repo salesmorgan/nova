@@ -5303,6 +5303,18 @@ pub const STUDIO_SHELL_TEMPLATE: &str = r##"<!DOCTYPE html>
     // in its own window and origin; the Studio talks to it through the
     // server relay instead of the embedded iframe.
     const desktopPreview = /(?:\?|&)desktop=1(?:&|$)/.test(window.location.search);
+    // The separate preview window only exists when the boot bound something
+    // previewable. Ask the relay whether it actually connected; if it did
+    // not, fall back to the embedded iframe (the same Browser view as a
+    // plain browser boot) instead of telling the author to use a window
+    // that does not exist.
+    var previewViaRelay = desktopPreview;
+    function useEmbeddedPreview() {
+      previewViaRelay = false;
+      if (previewFrame) previewFrame.style.display = '';
+      var note = document.getElementById('desktop-preview-note');
+      if (note && note.parentElement) note.parentElement.removeChild(note);
+    }
     if (desktopPreview) {
       previewFrame.style.display = 'none';
       const note = document.createElement('div');
@@ -5310,9 +5322,19 @@ pub const STUDIO_SHELL_TEMPLATE: &str = r##"<!DOCTYPE html>
       note.style.cssText = 'position:absolute;inset:0;display:flex;align-items:center;justify-content:center;color:#94a3b8;font-size:0.9rem;text-align:center;padding:2rem;pointer-events:none;';
       note.textContent = 'The preview is open in its own window. Click elements there to edit them here.';
       if (previewFrame.parentElement) previewFrame.parentElement.appendChild(note);
+      var peersTries = 0;
+      var peersPoll = setInterval(function () {
+        peersTries++;
+        fetch('/__nova_preview/peers').then(function (r) { return r.json(); }).then(function (data) {
+          if (data && Number(data.preview) > 0) { clearInterval(peersPoll); return; }
+          if (peersTries >= 8) { clearInterval(peersPoll); useEmbeddedPreview(); }
+        }).catch(function () {
+          if (peersTries >= 8) { clearInterval(peersPoll); useEmbeddedPreview(); }
+        });
+      }, 500);
     }
     function sendToPreview(msg) {
-      if (desktopPreview) {
+      if (desktopPreview && previewViaRelay) {
         fetch('/__nova_preview/send', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -5638,14 +5660,31 @@ pub const STUDIO_SHELL_TEMPLATE: &str = r##"<!DOCTYPE html>
     }
     function promptOpenFolder() {
       const proceed = function () {
-        const dialog = tauriNativeDialog({ directory: true, multiple: false, title: 'Open Folder' });
-        if (dialog) {
-          dialog.then(function (picked) {
-            if (picked && typeof picked === 'string') studioOpenPath(picked);
-          }).catch(function () {});
-          return;
-        }
-        openFolderModal();
+        // Preferred: the server's native Windows folder explorer (no
+        // shell-IPC dependency); falls back to the Tauri dialog, then the
+        // in-Studio path modal.
+        fetch('/__nova_api/pick-folder', {
+          method: 'POST',
+          headers: Object.assign({ 'Content-Type': 'application/json' },
+            window.__NOVA_CAPABILITY__ ? { 'x-nova-capability': window.__NOVA_CAPABILITY__ } : {}),
+          body: '{}'
+        }).then(function (res) { return res.json(); }).then(function (data) {
+          if (data.success && typeof data.path === 'string' && data.path) {
+            studioOpenPath(data.path);
+            return;
+          }
+          if (data.success) return; // explorer closed without picking
+          throw new Error(data.error || 'picker unavailable');
+        }).catch(function () {
+          const dialog = tauriNativeDialog({ directory: true, multiple: false, title: 'Open Folder' });
+          if (dialog) {
+            dialog.then(function (picked) {
+              if (picked && typeof picked === 'string') studioOpenPath(picked);
+            }).catch(function () {});
+            return;
+          }
+          openFolderModal();
+        });
       };
       if (editorIsDirty()) {
         showStudioModal('Unsaved Changes',

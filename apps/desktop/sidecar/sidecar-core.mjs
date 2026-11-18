@@ -198,15 +198,38 @@ export async function runSidecar(DevServer, hooks = {}) {
   server.enableCapabilityGating({ gateReads: true });
   const previewProxy = await startPreviewProxy(port);
 
+  // The desktop only opens the separate Preview window when there is
+  // actually something to render: a bound .nv entry on disk, or the
+  // project's own static index.html (root, src, public, dist, build).
+  // Otherwise the empty "Nothing to preview yet" card would read like a
+  // stray window; the Studio's embedded Browser view covers those cases.
+  const hasPreview = (() => {
+    const entry = server.entryFilePath;
+    try {
+      if (entry && fs.existsSync(entry) && fs.statSync(entry).isFile()) return true;
+    } catch {}
+    const dir = server.projectDir;
+    if (!dir) return false;
+    for (const sub of [".", "src", "public", "dist", "build"]) {
+      const candidate = path.join(dir, sub, "index.html");
+      try {
+        if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) return true;
+      } catch {}
+    }
+    return false;
+  })();
+
   emit({
     type: "ready",
     port,
     studio: `http://127.0.0.1:${port}/__nova_studio`,
     preview: `http://127.0.0.1:${previewProxy.port}/`,
     // The desktop shell keeps the separate preview window closed when
-    // nothing is bound yet (a Welcome-screen boot): an empty preview
-    // window would look like a stray terminal.
+    // nothing is bound yet (a Welcome-screen boot) or when the bound
+    // folder has nothing previewable: an empty preview window would
+    // look like a stray terminal / dead end.
     hasProject: !!(server.projectDir || server.entryFilePath),
+    hasPreview,
     engine,
   });
 

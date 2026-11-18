@@ -193,15 +193,16 @@ fn start_sidecar(app: &AppHandle) -> Result<(Child, String, String, bool), Strin
         }
     });
 
-    Ok((
-        child,
-        studio,
-        preview,
-        ready
-            .get("hasProject")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(true),
-    ))
+    // The sidecar reports hasPreview: a bound .nv entry on disk or the
+    // project's own static index.html. Without a previewable target the
+    // separate preview window stays closed (its empty state would read
+    // like a dead end); the Studio's embedded Browser view covers it.
+    let has_preview = ready
+        .get("hasPreview")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+
+    Ok((child, studio, preview, has_preview))
 }
 
 fn main() {
@@ -211,7 +212,7 @@ fn main() {
         // (capabilities/default.json allows it only for this server origin).
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
-            let (child, studio, preview, has_project) = start_sidecar(app.handle())
+            let (child, studio, preview, has_preview) = start_sidecar(app.handle())
                 .map_err(std::io::Error::other)?;
             let mut url = Url::parse(&studio).map_err(std::io::Error::other)?;
             // GAP-SEC-04 Phase B: the Studio talks to the separate preview
@@ -229,7 +230,7 @@ fn main() {
             // this window is the isolated view and the capability-token host.
             // A Welcome-screen boot (no folder open yet) keeps it CLOSED:
             // an empty preview page reads like a stray terminal window.
-            if has_project
+            if has_preview
                 && std::env::var("NOVA_PREVIEW_WINDOW").unwrap_or_else(|_| "1".to_string()) != "0"
             {
                 let preview_url = Url::parse(&preview).map_err(std::io::Error::other)?;
