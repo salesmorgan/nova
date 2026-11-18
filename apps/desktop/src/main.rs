@@ -16,12 +16,27 @@
 //! shell logs. With `NOVA_AUTO_UPDATE=1` the sidecar downloads and launches
 //! the installer.
 
+// Release builds are a GUI app: clicking the icon must open the Studio
+// straight away, with NO terminal/console window behind it. Debug builds
+// keep the console so `cargo tauri dev` logs stay visible.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::Mutex;
 
+// Windows-only: the CREATE_NO_WINDOW flag for child spawns.
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
+
 use tauri::{AppHandle, Manager, Url, WebviewUrl, WebviewWindowBuilder};
+
+/// Windows: spawn children without a console window (CREATE_NO_WINDOW).
+/// The sidecar is a Node process — without this flag it pops a second
+/// terminal next to the Studio window on every launch.
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 /// The sidecar process, so it can be stopped when the app exits.
 struct Sidecar(Mutex<Option<Child>>);
@@ -125,6 +140,9 @@ fn start_sidecar(app: &AppHandle) -> Result<(Child, String, String), String> {
         // inside the vendored runtime, so the packaged layout strips both.
         .env_remove("NODE_OPTIONS")
         .env_remove("NODE_PATH");
+    // Windows: never give the sidecar a visible console window.
+    #[cfg(windows)]
+    child_cmd.creation_flags(CREATE_NO_WINDOW);
     if let Some(recent) = &recent_project {
         child_cmd.env("NOVA_RECENT_PROJECT", recent);
     }
