@@ -11329,7 +11329,7 @@ export function renderNoPreviewPage(): string {
     <div class="logo">&#9670; Nova</div>
     <h1>Nothing to preview yet</h1>
     <p>This folder has no Nova page (<code>.nv</code>) open and no <code>index.html</code> of its own.</p>
-    <p>Open a <code>.nv</code> file in the Studio's Explorer to see it here, or drop an <code>index.html</code> into the folder to preview any web project.</p>
+    <p>Open a <code>.nv</code> file in the Studio's Explorer to see it here. To preview any web project, Nova looks for an <code>index.html</code> in the folder root, <code>src</code>, <code>public</code>, <code>dist</code>, or <code>build</code>.</p></p>
     <p class="hint">Nova's visual engine renders Nova pages; static sites preview straight from their own files.</p>
   </div>
 </body>
@@ -13270,21 +13270,6 @@ export function renderStudioHtml(appName: string, entryFile: string): string {
       <button class="btn" id="btn-assets" onclick="openAssetsPanel()" title="Project assets — import, insert, remove">Assets</button>
   <button class="btn" id="btn-design" onclick="openDesignPanel()" title="Design — fonts, palette, gradient">Design</button>
       <button class="btn" id="btn-lqip" onclick="toggleLqip()" title="Blur-up placeholders in the preview (LQIP)">LQIP: on</button>
-    </div>
-
-    <div class="toolbar-group">
-      <div class="mem-badge" id="mem-badge" title="Process RSS Memory vs ${PERFORMANCE_LIMITS.devServerRssBudgetMb} MB Budget">
-        <span class="mem-indicator" id="mem-indicator"></span>
-        <span id="mem-text">RSS: -- MB / ${PERFORMANCE_LIMITS.devServerRssBudgetMb} MB</span>
-      </div>
-      <div class="mem-badge" id="job-badge" title="Pipeline worker status (GAP-RT-01 Phase C)">
-        <span class="mem-indicator" id="job-indicator"></span>
-        <span id="job-text">pipeline: idle</span>
-      </div>
-      <div class="mem-badge" id="gov-badge" title="Memory governor (RT-02) — thins caches under pressure">
-        <span class="mem-indicator" id="gov-indicator"></span>
-        <span id="gov-text">memory: normal</span>
-      </div>
     </div>
   </header>
 
@@ -15830,6 +15815,7 @@ export function renderStudioHtml(appName: string, entryFile: string): string {
       if (!mem) return;
       const rssMB = parseFloat(mem.rssMB || (mem.rss / (1024 * 1024)).toFixed(2));
       const budgetMB = ${PERFORMANCE_LIMITS.devServerRssBudgetMb};
+      if (!memText || !memIndicator) return;
       memText.textContent = 'RSS: ' + rssMB.toFixed(1) + ' MB / ' + budgetMB + ' MB';
       if (rssMB < ${PERFORMANCE_LIMITS.studioMeterWarnMb}) {
         memIndicator.style.background = 'var(--success)';
@@ -24015,11 +24001,16 @@ export class DevServer {
           const fallbackEntry = this.entryFilePath;
           if (!fallbackEntry || !fs.existsSync(fallbackEntry) || fs.statSync(fallbackEntry).isDirectory()) {
             if (this.projectDir) {
-              const staticIndex = path.join(this.projectDir, "index.html");
-              if (fs.existsSync(staticIndex) && fs.statSync(staticIndex).isFile()) {
-                res.writeHead(200, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-cache" });
-                res.end(fs.readFileSync(staticIndex));
-                return;
+              // Real-world projects keep their static entry in different
+              // places (Vite: root, CRA: public/, Angular: src/, built
+              // sites: dist/ or build/). Serve the first index.html found.
+              for (const dir of [".", "src", "public", "dist", "build"]) {
+                const candidate = path.join(this.projectDir, dir, "index.html");
+                if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
+                  res.writeHead(200, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-cache" });
+                  res.end(fs.readFileSync(candidate));
+                  return;
+                }
               }
             }
             res.writeHead(200, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-cache" });

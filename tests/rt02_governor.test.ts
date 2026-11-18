@@ -224,9 +224,12 @@ describe("RT-02: DevServer integration", () => {
     expect(fs.readFileSync(sourcePath, "utf-8")).toBe(before);
   });
 
-  it("renders a Studio memory-governor badge", async () => {
+  it("keeps governor reporting on the status endpoint but no Studio badge", async () => {
+    const status = await (await fetch(`http://127.0.0.1:${port}/__nova_api/status`)).json();
+    expect(status.governor).toBeDefined();
+    // The badge was removed from the toolbar (visual noise); the status
+    // endpoint remains the machine-readable source of truth.
     const studio = await (await fetch(`http://127.0.0.1:${port}/__nova_studio`)).text();
-    expect(studio).toContain('id="gov-text"');
-    expect(studio).toContain("updateGovernorBadge");
+    expect(studio).not.toContain('id="gov-text"');
   });
 });

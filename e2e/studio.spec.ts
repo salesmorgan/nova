@@ -88,9 +88,9 @@ test("the preview shows the project and the Studio can edit it", async ({ page }
   const frame = page.frameLocator("#preview-frame");
   await expect(frame.locator("text=Hello from Nova")).toBeVisible({ timeout: 20_000 });
 
-  // The Studio's own chrome is there.
+  // The Studio's own chrome is there (the dev RSS badge was removed as
+  // visual noise; the status endpoint still reports memory).
   await expect(page.locator("#btn-refresh")).toBeVisible();
-  await expect(page.locator("#mem-badge")).toBeVisible();
 });
 
 test("a route change is client side: the data cache survives it", async ({ page }) => {

@@ -4920,21 +4920,6 @@ pub const STUDIO_SHELL_TEMPLATE: &str = r##"<!DOCTYPE html>
   <button class="btn" id="btn-design" onclick="openDesignPanel()" title="Design — fonts, palette, gradient">Design</button>
       <button class="btn" id="btn-lqip" onclick="toggleLqip()" title="Blur-up placeholders in the preview (LQIP)">LQIP: on</button>
     </div>
-
-    <div class="toolbar-group">
-      <div class="mem-badge" id="mem-badge" title="Process RSS Memory vs 100 MB Budget">
-        <span class="mem-indicator" id="mem-indicator"></span>
-        <span id="mem-text">RSS: -- MB / 100 MB</span>
-      </div>
-      <div class="mem-badge" id="job-badge" title="Pipeline worker status (GAP-RT-01 Phase C)">
-        <span class="mem-indicator" id="job-indicator"></span>
-        <span id="job-text">pipeline: idle</span>
-      </div>
-      <div class="mem-badge" id="gov-badge" title="Memory governor (RT-02) — thins caches under pressure">
-        <span class="mem-indicator" id="gov-indicator"></span>
-        <span id="gov-text">memory: normal</span>
-      </div>
-    </div>
   </header>
 
   <div class="workspace">
@@ -7479,6 +7464,7 @@ pub const STUDIO_SHELL_TEMPLATE: &str = r##"<!DOCTYPE html>
       if (!mem) return;
       const rssMB = parseFloat(mem.rssMB || (mem.rss / (1024 * 1024)).toFixed(2));
       const budgetMB = 100;
+      if (!memText || !memIndicator) return;
       memText.textContent = 'RSS: ' + rssMB.toFixed(1) + ' MB / ' + budgetMB + ' MB';
       if (rssMB < 80) {
         memIndicator.style.background = 'var(--success)';

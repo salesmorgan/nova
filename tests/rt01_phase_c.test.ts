@@ -239,8 +239,9 @@ describe("GAP-RT-01 Phase C: DevServer integration", () => {
     expect(status.pipeline.mode).toBeTruthy();
 
     const studio = await (await fetch(`http://127.0.0.1:${port}/__nova_studio`)).text();
-    expect(studio).toContain('id="job-text"');
-    expect(studio).toContain("updateJobBadge");
+    // The pipeline still reports on the status endpoint; the Studio toolbar
+    // no longer shows a job badge (visual noise removed).
+    expect(studio).not.toContain('id="job-text"');
   });
 
   it("serves the last good preview with a warning when the source has an error", async () => {
