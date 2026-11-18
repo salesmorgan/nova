@@ -11464,7 +11464,11 @@ export function renderWelcomePageHtml(): string {
   var nativeDialog = null;
   function detectNative() {
     try {
-      if (window.__TAURI && window.__TAURI.core && typeof window.__TAURI.core.invoke === 'function') {
+      if (window.__TAURI && window.__TAURI.dialog && typeof window.__TAURI.dialog.open === 'function') {
+        nativeDialog = function (options) {
+          return window.__TAURI.dialog.open(options);
+        };
+      } else if (window.__TAURI && window.__TAURI.core && typeof window.__TAURI.core.invoke === 'function') {
         nativeDialog = function (options) {
           return window.__TAURI.core.invoke('plugin:dialog|open', { options: options });
         };
@@ -13524,6 +13528,36 @@ export function renderStudioHtml(appName: string, entryFile: string): string {
   </div>
 
   <script>
+    // The capability token rides on EVERY Studio API call. In the desktop
+    // the server gates reads as well as writes (F-31/GAP-SEC-04), so one
+    // missed header would silently break that surface (the Explorer's
+    // "Loading project files..." state). Wrap fetch once at boot: every
+    // same-origin /__nova_api/ request carries the header automatically.
+    (function () {
+      var origFetch = window.fetch ? window.fetch.bind(window) : null;
+      if (!origFetch) return;
+      window.fetch = function (input, init) {
+        try {
+          var url = typeof input === 'string' ? input : (input && input.url) || '';
+          if (url.indexOf('/__nova_api/') !== -1 && window.__NOVA_CAPABILITY__) {
+            init = init || {};
+            var headers = init.headers;
+            var plain = true;
+            try { plain = !(headers instanceof Headers); } catch (e) { plain = true; }
+            if (plain) {
+              var obj = Object.assign({}, headers || {});
+              if (!obj['x-nova-capability']) obj['x-nova-capability'] = window.__NOVA_CAPABILITY__;
+              init.headers = obj;
+            } else {
+              if (!headers.has('x-nova-capability')) headers.set('x-nova-capability', window.__NOVA_CAPABILITY__);
+              init.headers = headers;
+            }
+          }
+        } catch (e) { /* never break a call because of the wrapper */ }
+        return origFetch(input, init);
+      };
+    })();
+
     let activeDoc = null;
     let selectedId = null;
     let canUndo = false;
@@ -13925,6 +13959,13 @@ export function renderStudioHtml(appName: string, entryFile: string): string {
     // API; a plain browser does not and falls back to the path-input modal.
     function tauriNativeDialog(options) {
       try {
+        // Tauri v2 exposes two shapes: the generated plugin namespace
+        // (window.__TAURI.dialog.open) and the raw IPC invoke. Try both so
+        // the native file explorer opens whichever way the shell injected
+        // the global API; null lets the caller fall back to the path input.
+        if (window.__TAURI && window.__TAURI.dialog && typeof window.__TAURI.dialog.open === 'function') {
+          return window.__TAURI.dialog.open(options);
+        }
         if (window.__TAURI && window.__TAURI.core && typeof window.__TAURI.core.invoke === 'function') {
           return window.__TAURI.core.invoke('plugin:dialog|open', { options: options });
         }
