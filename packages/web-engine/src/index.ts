@@ -15058,12 +15058,13 @@ export function renderStudioHtml(appName: string, entryFile: string): string {
       activeTreePath = filePath;
       document.querySelectorAll('.tree-row.active-file').forEach(r => r.classList.remove('active-file'));
       if (rowEl) rowEl.classList.add('active-file');
-      const stem = filePath.slice(filePath.lastIndexOf('/') + 1).replace(/\\.(nv|nova)$/i, '');
       // Component files go through the parse-verified source API; every other
       // listed file opens read-only in the editor via the raw-file API.
       if (/\\.(nv|nova)$/i.test(filePath)) {
-        const name = stem.charAt(0).toUpperCase() + stem.slice(1);
-        await loadEditorSource(name);
+        // Pass the full relative path: the server resolves any nested file
+        // (stem-only lookups missed files outside root/src and used to load
+        // the entry file instead — the wrong document).
+        await loadEditorSource(filePath);
         const editorMode = document.getElementById('btn-view-code');
         if (editorMode) viewMode('code');
         return;
@@ -15385,9 +15386,11 @@ export function renderStudioHtml(appName: string, entryFile: string): string {
         if (data.success && typeof data.source === 'string') {
           editorRawSource = data.source;
           editorBaseHash = typeof data.hash === 'string' ? data.hash : '';
-          activeEditorComponent = data.componentName || '';
+          // componentPath (e.g. src/pages/Home.nv) round-trips through saves;
+          // componentName (the stem) stays for the component pill display.
+          activeEditorComponent = data.componentPath || data.componentName || '';
           if (editorFilename) editorFilename.textContent = data.fileName || 'App.nv';
-          if (editorComponentSelect) editorComponentSelect.value = activeEditorComponent;
+          if (editorComponentSelect) editorComponentSelect.value = data.componentName || '';
           if (editorTextarea) { editorTextarea.value = data.source; editorTextarea.readOnly = false; }
           if (editorCodeDisplay) editorCodeDisplay.innerHTML = highlightNovaCode(data.source) + '\\n';
           updateEditorLineNumbers(data.source);
@@ -20500,6 +20503,64 @@ export class DevServer {
   }
 
   /**
+   * Resolve a component reference to its .nv source file inside the project.
+   * Two accepted forms:
+   *  - a relative path ("src/pages/Home.nv") — resolved path-safely;
+   *  - a component stem ("Home") — exact candidates first (root, src/),
+   *    then a case-insensitive stem search across the project's .nv files
+   *    (shallowest match wins), so any nested file opens by its name.
+   * Returns undefined when the reference cannot be resolved — callers must
+   * answer 404 instead of silently falling back to the entry file (which
+   * used to make the editor load the WRONG file and clobber others on save).
+   */
+  private resolveNvComponent(component: string): string | undefined {
+    if (!this.projectDir) return undefined;
+    const baseDir = path.resolve(this.projectDir);
+    const rel = String(component).replace(/^\/+/, "").replace(/\\/g, "/");
+    if (rel.includes("/")) {
+      const resolved = path.resolve(baseDir, rel);
+      if (!resolved.startsWith(baseDir + path.sep)) return undefined;
+      if (!/\.nv$/i.test(resolved)) return undefined;
+      if (!fs.existsSync(resolved) || !fs.statSync(resolved).isFile()) return undefined;
+      return resolved;
+    }
+    const cleanName = path.basename(rel).replace(/\.nv$/i, "");
+    if (!/^[A-Za-z0-9_-]+$/.test(cleanName)) return undefined;
+    const exactCandidates = [path.join(baseDir, `${cleanName}.nv`), path.join(baseDir, "src", `${cleanName}.nv`)];
+    for (const cand of exactCandidates) {
+      if (fs.existsSync(cand)) return cand;
+    }
+    // Case-insensitive stem search (depth-capped, shallowest match wins).
+    let best: string | undefined;
+    let bestDepth = Infinity;
+    const visit = (dir: string, depth: number): void => {
+      if (depth > 8 || best !== undefined) return;
+      let entries: fs.Dirent[] = [];
+      try {
+        entries = fs.readdirSync(dir, { withFileTypes: true });
+      } catch {
+        return;
+      }
+      for (const entry of entries) {
+        if (best !== undefined) return;
+        const full = path.join(dir, entry.name);
+        if (entry.isDirectory()) {
+          if (["node_modules", ".git", "dist", "target", ".nova", ".agents"].includes(entry.name)) continue;
+          visit(full, depth + 1);
+        } else if (entry.isFile() && entry.name.toLowerCase() === `${cleanName.toLowerCase()}.nv`) {
+          const depthScore = full.split(path.sep).length;
+          if (depthScore < bestDepth) {
+            best = full;
+            bestDepth = depthScore;
+          }
+        }
+      }
+    };
+    visit(baseDir, 0);
+    return best;
+  }
+
+  /**
    * Bind the server to a project directory (or an entry file, whose
    * ancestors are searched for a manifest). Used both at boot and by
    * File > Open Folder's in-place switchProject.
@@ -21981,13 +22042,41 @@ export class DevServer {
           if (this.maybeRespondCapability(req, res)) return;
           try {
             const body = (await readJsonBody(req)) as any;
+            // Validate BEFORE persisting: the project-model manifest
+            // validator blocks the whole preview when a setting is the
+            // wrong shape (NOVA-PROJ-3004 "theme must be a non-empty
+            // string"), so a malformed theme call must not poison the
+            // manifest. null clears the setting back to the default.
+            const isPlainObject = (v: unknown): boolean =>
+              typeof v === "object" && v !== null && !Array.isArray(v);
+            const invalid: string[] = [];
+            if (body.theme !== undefined && body.theme !== null &&
+                (typeof body.theme !== "string" || body.theme.trim().length === 0)) {
+              invalid.push("'theme' must be a non-empty string (or null to reset).");
+            }
+            if (body.themePreset !== undefined && body.themePreset !== null && body.themePreset !== "" &&
+                (typeof body.themePreset !== "string" || body.themePreset.trim().length === 0)) {
+              invalid.push("'themePreset' must be a non-empty string (or null/'' to reset).");
+            }
+            if (body.themeTokens !== undefined && body.themeTokens !== null && !isPlainObject(body.themeTokens)) {
+              invalid.push("'themeTokens' must be an object (or null to reset).");
+            }
+            if (body.fonts !== undefined && body.fonts !== null && !Array.isArray(body.fonts)) {
+              invalid.push("'fonts' must be an array (or null to reset).");
+            }
+            if (invalid.length) {
+              res.writeHead(400, { "Content-Type": "application/json; charset=utf-8", ...API_CORS_HEADERS });
+              res.end(JSON.stringify({ success: false, error: invalid.join(" ") }));
+              return;
+            }
             if (this.projectDir && fs.existsSync(this.projectDir)) {
               const manifestPath = path.join(this.projectDir, "nova.project.json");
               if (fs.existsSync(manifestPath)) {
                 const rawManifest = JSON.parse(fs.readFileSync(manifestPath, "utf-8"));
                 rawManifest.settings = rawManifest.settings || {};
                 if (body.theme !== undefined) {
-                  rawManifest.settings.theme = body.theme;
+                  if (body.theme === null) delete rawManifest.settings.theme;
+                  else rawManifest.settings.theme = body.theme;
                 }
                 if (body.themePreset !== undefined) {
                   if (body.themePreset === null || body.themePreset === "") {
@@ -21997,11 +22086,13 @@ export class DevServer {
                   }
                 }
                 if (body.themeTokens !== undefined) {
-                  rawManifest.settings.themeTokens = body.themeTokens;
+                  if (body.themeTokens === null) delete rawManifest.settings.themeTokens;
+                  else rawManifest.settings.themeTokens = body.themeTokens;
                 }
                 // The self-hosted fonts: the design panel changes them.
                 if (body.fonts !== undefined) {
-                  rawManifest.settings.fonts = body.fonts;
+                  if (body.fonts === null) delete rawManifest.settings.fonts;
+                  else rawManifest.settings.fonts = body.fonts;
                 }
                 this.persistProjectFile(manifestPath, JSON.stringify(rawManifest, null, 2));
                 this.manifest = rawManifest;
@@ -22096,27 +22187,24 @@ export class DevServer {
           try {
             const urlObj = new URL(req.url || "/", `http://${req.headers.host || "127.0.0.1"}`);
             const requestedComp = urlObj.searchParams.get("component");
-            let targetFile = this.entryFilePath;
+            // No component requested: the entry document. A requested
+            // component must RESOLVE — an unknown name is a 404, never a
+            // silent entry fallback (the editor must never display, or
+            // later save over, the wrong file).
+            const targetFile = requestedComp ? this.resolveNvComponent(requestedComp) : this.entryFilePath;
 
-            if (requestedComp && this.projectDir) {
-              const cleanName = path.basename(requestedComp).replace(/\.nv$/i, "");
-              if (/^[A-Za-z0-9_]+$/.test(cleanName)) {
-                const cand1 = path.join(this.projectDir, `${cleanName}.nv`);
-                const cand2 = path.join(this.projectDir, "src", `${cleanName}.nv`);
-                if (fs.existsSync(cand1)) targetFile = cand1;
-                else if (fs.existsSync(cand2)) targetFile = cand2;
-              }
-            }
-
-            if (!targetFile || !fs.existsSync(targetFile)) {
+            if (!targetFile) {
               res.writeHead(404, { "Content-Type": "application/json; charset=utf-8", ...API_CORS_HEADERS });
-              res.end(JSON.stringify({ success: false, error: "Source file not found." }));
+              res.end(JSON.stringify({ success: false, error: requestedComp ? `Component '${requestedComp}' not found.` : "Source file not found." }));
               return;
             }
 
             const source = fs.readFileSync(targetFile, "utf-8");
             const hash = computeTextHash(source);
             this.recordSourceSession(targetFile, source);
+            const componentPath = this.projectDir
+              ? path.relative(this.projectDir, targetFile).replace(/\\/g, "/")
+              : path.basename(targetFile);
             res.writeHead(200, { "Content-Type": "application/json; charset=utf-8", ...API_CORS_HEADERS });
             res.end(
               JSON.stringify({
@@ -22124,6 +22212,7 @@ export class DevServer {
                 source,
                 fileName: path.basename(targetFile),
                 componentName: path.basename(targetFile, ".nv"),
+                componentPath,
                 hash,
                 version: this.currentVersion,
               })
@@ -22144,13 +22233,7 @@ export class DevServer {
             let targetFile: string | undefined;
 
             if (body.component && this.projectDir) {
-              const cleanName = path.basename(body.component).replace(/\.nv$/i, "");
-              if (/^[A-Za-z0-9_]+$/.test(cleanName)) {
-                const cand1 = path.join(this.projectDir, `${cleanName}.nv`);
-                const cand2 = path.join(this.projectDir, "src", `${cleanName}.nv`);
-                if (fs.existsSync(cand1)) targetFile = cand1;
-                else if (fs.existsSync(cand2)) targetFile = cand2;
-              }
+              targetFile = this.resolveNvComponent(String(body.component));
               // Never silently overwrite the entry file when the requested component is missing.
               if (!targetFile) {
                 res.writeHead(404, { "Content-Type": "application/json; charset=utf-8", ...API_CORS_HEADERS });
@@ -22467,8 +22550,13 @@ export class DevServer {
             }
 
             const cleanSegment = route.slice(1).replace(/[^a-zA-Z0-9_-]/g, "");
-            const compName = body.componentName || ((cleanSegment ? cleanSegment.charAt(0).toUpperCase() + cleanSegment.slice(1) : "New") + "Page");
-            const fileName = body.pageFile || (cleanSegment ? `${compName}.nv` : "NewPage.nv");
+            // The component name is interpolated into generated NV source:
+            // keep it a valid identifier or the page would not parse.
+            const rawName = typeof body.componentName === "string" ? body.componentName : "";
+            const safeName = rawName.replace(/[^A-Za-z0-9_]/g, "");
+            const compName = safeName || ((cleanSegment ? cleanSegment.charAt(0).toUpperCase() + cleanSegment.slice(1) : "New") + "Page");
+            const rawFile = typeof body.pageFile === "string" ? body.pageFile : "";
+            const fileName = (rawFile && /\.nv$/i.test(rawFile) ? rawFile : (cleanSegment ? `${compName}.nv` : "NewPage.nv"));
             const fullFilePath = path.join(this.projectDir, fileName);
 
             // Assert path inside project

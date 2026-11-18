@@ -6756,12 +6756,13 @@ pub const STUDIO_SHELL_TEMPLATE: &str = r##"<!DOCTYPE html>
       activeTreePath = filePath;
       document.querySelectorAll('.tree-row.active-file').forEach(r => r.classList.remove('active-file'));
       if (rowEl) rowEl.classList.add('active-file');
-      const stem = filePath.slice(filePath.lastIndexOf('/') + 1).replace(/\.(nv|nova)$/i, '');
       // Component files go through the parse-verified source API; every other
       // listed file opens read-only in the editor via the raw-file API.
       if (/\.(nv|nova)$/i.test(filePath)) {
-        const name = stem.charAt(0).toUpperCase() + stem.slice(1);
-        await loadEditorSource(name);
+        // Pass the full relative path: the server resolves any nested file
+        // (stem-only lookups missed files outside root/src and used to load
+        // the entry file instead — the wrong document).
+        await loadEditorSource(filePath);
         const editorMode = document.getElementById('btn-view-code');
         if (editorMode) viewMode('code');
         return;
@@ -7083,9 +7084,11 @@ pub const STUDIO_SHELL_TEMPLATE: &str = r##"<!DOCTYPE html>
         if (data.success && typeof data.source === 'string') {
           editorRawSource = data.source;
           editorBaseHash = typeof data.hash === 'string' ? data.hash : '';
-          activeEditorComponent = data.componentName || '';
+          // componentPath (e.g. src/pages/Home.nv) round-trips through saves;
+          // componentName (the stem) stays for the component pill display.
+          activeEditorComponent = data.componentPath || data.componentName || '';
           if (editorFilename) editorFilename.textContent = data.fileName || 'App.nv';
-          if (editorComponentSelect) editorComponentSelect.value = activeEditorComponent;
+          if (editorComponentSelect) editorComponentSelect.value = data.componentName || '';
           if (editorTextarea) { editorTextarea.value = data.source; editorTextarea.readOnly = false; }
           if (editorCodeDisplay) editorCodeDisplay.innerHTML = highlightNovaCode(data.source) + '\n';
           updateEditorLineNumbers(data.source);
