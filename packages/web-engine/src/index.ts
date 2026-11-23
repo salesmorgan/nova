@@ -19877,6 +19877,19 @@ const ASSET_MIME_TYPES: Record<string, string> = {
   glb: "model/gltf-binary",
   gltf: "model/gltf+json",
   ktx2: "image/ktx2",
+  // Plain-file preview (any tech stack): the Browser window serves the
+  // project's own pages and resources untouched.
+  html: "text/html; charset=utf-8",
+  htm: "text/html; charset=utf-8",
+  json: "application/json; charset=utf-8",
+  txt: "text/plain; charset=utf-8",
+  md: "text/markdown; charset=utf-8",
+  xml: "application/xml; charset=utf-8",
+  webmanifest: "application/manifest+json",
+  map: "application/json; charset=utf-8",
+  wasm: "application/wasm",
+  pdf: "application/pdf",
+  zip: "application/zip",
 };
 
 /** Max size of a single asset upload via the Studio API (64 MB). */
@@ -20793,6 +20806,59 @@ export class DevServer {
   }
 
   /**
+   * Plain-file preview: serve a real file from the bound project directory
+   * exactly as it is on disk. This is what lets the Browser window open every
+   * kind of page a project has (multi-page static HTML, docs, CSS/JS, JSON,
+   * images, fonts...) while Nova's visual/editing features stay `.nv`-only:
+   * nothing is parsed, compiled or instrumented on this path.
+   *
+   * Returns true when the response has been written.
+   */
+  private tryServeProjectFile(urlPath: string, method: string, res: http.ServerResponse): boolean {
+    if (!this.projectDir) return false;
+    let rel = urlPath.replace(/^\/+/, "");
+    if (!rel) return false;
+    try {
+      rel = decodeURIComponent(rel);
+    } catch {
+      return false;
+    }
+    if (rel.toLowerCase().endsWith(".nv")) return false;
+    const segments = rel.split("/").filter(Boolean);
+    if (segments.some((s) => s === "node_modules" || s === ".git" || s === ".svn" || s === ".hg")) return false;
+    const baseName = segments[segments.length - 1] || "";
+    if (!baseName || baseName.startsWith(".env")) return false;
+    let target: string;
+    try {
+      target = assertPathInside(this.projectDir, path.join(this.projectDir, rel), "Preview file");
+      if (!fs.existsSync(target)) return false;
+      const stat = fs.statSync(target);
+      if (stat.isDirectory()) {
+        target = path.join(target, "index.html");
+        if (!fs.existsSync(target) || !fs.statSync(target).isFile()) return false;
+      } else if (!stat.isFile()) {
+        return false;
+      }
+    } catch {
+      return false;
+    }
+    let body: Buffer;
+    try {
+      body = fs.readFileSync(target);
+    } catch {
+      return false;
+    }
+    const ext = path.extname(target).slice(1).toLowerCase();
+    res.writeHead(200, {
+      "Content-Type": ASSET_MIME_TYPES[ext] || "application/octet-stream",
+      "Content-Length": String(body.length),
+      "Cache-Control": "no-cache",
+    });
+    res.end(method === "HEAD" ? undefined : body);
+    return true;
+  }
+
+  /**
    * File > Open Folder: rebind the whole server to another directory
    * in place. The HTTP listener, SSE clients and studio shell
    * survive; every project-scoped cache is dropped first so nothing from
@@ -21143,6 +21209,13 @@ export class DevServer {
       allowExternal?: boolean;
       allowedHosts?: string[];
       /**
+       * Bind the boot directory as a plain file workspace even when it has
+       * no Nova manifest (the CLI `nova dev` case: any tech stack previews).
+       * The desktop shell leaves this off so its default directory keeps
+       * showing the Welcome page.
+       */
+      bindAnyFolder?: boolean;
+      /**
        * "Is this capability granted to this package?" The permission store
        * answers it; the plugin host asks it before every privileged call.
        */
@@ -21172,7 +21245,7 @@ export class DevServer {
       ...(options.allowedHosts ?? []),
     ]);
 
-    this.bindProject(entryOrProject);
+    this.bindProject(entryOrProject, options.bindAnyFolder === true);
     // A manifest-less boot (the desktop shell's default directory) reopens
     // the folder the user opened last, when the shell passed
     // NOVA_RECENT_PROJECT and the folder still exists.
@@ -23981,6 +24054,28 @@ export class DevServer {
           return;
         }
 
+        // The Browser window opens any page of the project: serve the
+        // project's own files untouched (multi-page static sites, docs,
+        // CSS/JS/JSON/images...). A manifest route wins below, and this runs
+        // before the Nova entry renderer so `/about.html` is the real file
+        // and not the bound app. Nova's editing features stay `.nv`-only.
+        if ((req.method === "GET" || req.method === "HEAD") && this.projectDir) {
+          const isNovaRoute = !!(this.manifest?.routes && this.manifest.routes[parsedUrl]);
+          if (!isNovaRoute && this.tryServeProjectFile(parsedUrl, req.method, res)) return;
+          // SPA fallback: an extension-less path in a plain folder workspace
+          // (React/Vue/Angular client routing) resolves to its index.html.
+          if (!isNovaRoute && !this.entryFilePath && !path.extname(parsedUrl) && parsedUrl !== "/") {
+            for (const dir of [".", "src", "public", "dist", "build"]) {
+              const candidate = path.join(this.projectDir, dir, "index.html");
+              if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
+                res.writeHead(200, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-cache" });
+                res.end(req.method === "HEAD" ? undefined : fs.readFileSync(candidate));
+                return;
+              }
+            }
+          }
+        }
+
         // Resolve the route key outside the try so the catch block can also access it
         // (const declarations inside a try block are not visible in the sibling catch block).
         let routeEntryFile: string | undefined;
@@ -24130,6 +24225,19 @@ export class DevServer {
                   return;
                 }
               }
+              // No index.html: still open the project's first top-level HTML
+              // page (a plain multi-page site often has about.html etc.).
+              try {
+                const firstHtml = fs
+                  .readdirSync(this.projectDir, { withFileTypes: true })
+                  .find((entry) => entry.isFile() && /\.html?$/i.test(entry.name));
+                if (firstHtml) {
+                  const candidate = path.join(this.projectDir, firstHtml.name);
+                  res.writeHead(200, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-cache" });
+                  res.end(fs.readFileSync(candidate));
+                  return;
+                }
+              } catch {}
             }
             res.writeHead(200, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-cache" });
             res.end(renderNoPreviewPage());

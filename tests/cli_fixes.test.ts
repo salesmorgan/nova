@@ -10,6 +10,7 @@ import {
   initProjectResult,
   assetsProject,
   fixProject,
+  devProject,
 } from "@nova/cli";
 
 const CLI = path.resolve("packages/cli/dist/bin.js");
@@ -187,9 +188,16 @@ describeCli("cli fixes: the built CLI honours the exit policy", () => {
     expect(res.status).toBe(2);
   });
 
-  it("exits 2 for `nova dev` outside a project", () => {
-    const res = runCli(["dev", "0"], dir);
-    expect(res.status).toBe(2);
+  it("previews a plain folder with `nova dev` (any tech stack, no manifest)", async () => {
+    fs.writeFileSync(path.join(dir, "index.html"), "<h1>PLAIN-DEV</h1>");
+    const handle = await devProject(dir, 0);
+    try {
+      const res = await fetch(`http://127.0.0.1:${handle.port}/`);
+      expect(res.status).toBe(200);
+      expect(await res.text()).toContain("PLAIN-DEV");
+    } finally {
+      await handle.stop();
+    }
   });
 
   it("exits 3 when the build output cannot be written", () => {

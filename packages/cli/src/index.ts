@@ -2863,28 +2863,31 @@ export async function devProject(
   options: { environment?: string; vars?: Record<string, string>; replay?: boolean } = {}
 ): Promise<DevServerHandle> {
   const manifestPath = path.join(projectDir, "nova.project.json");
-  if (!fs.existsSync(manifestPath)) {
-    const msg = `Error: No 'nova.project.json' found in ${projectDir}`;
-    console.error(msg);
-    throw new Error(msg);
-  }
-
-  let rawJson: unknown;
-  try {
-    rawJson = JSON.parse(fs.readFileSync(manifestPath, "utf-8"));
-  } catch {
-    const msg = `Error: Malformed 'nova.project.json' in ${projectDir}`;
-    console.error(msg);
-    throw new Error(msg);
-  }
-
-  const manifestVal = validateProjectManifest(rawJson);
-  if (!manifestVal.valid || !manifestVal.manifest) {
-    console.error(`Error: Invalid project manifest in ${manifestPath}`);
-    for (const d of manifestVal.diagnostics) {
-      console.error(`  [${d.severity.toUpperCase()}] ${d.code}: ${d.message}`);
+  let manifest: { name: string; entry: string } | undefined;
+  if (fs.existsSync(manifestPath)) {
+    let rawJson: unknown;
+    try {
+      rawJson = JSON.parse(fs.readFileSync(manifestPath, "utf-8"));
+    } catch {
+      const msg = `Error: Malformed 'nova.project.json' in ${projectDir}`;
+      console.error(msg);
+      throw new Error(msg);
     }
-    throw new Error(`Invalid project manifest in ${manifestPath}`);
+
+    const manifestVal = validateProjectManifest(rawJson);
+    if (!manifestVal.valid || !manifestVal.manifest) {
+      console.error(`Error: Invalid project manifest in ${manifestPath}`);
+      for (const d of manifestVal.diagnostics) {
+        console.error(`  [${d.severity.toUpperCase()}] ${d.code}: ${d.message}`);
+      }
+      throw new Error(`Invalid project manifest in ${manifestPath}`);
+    }
+    manifest = manifestVal.manifest;
+  } else {
+    // Plain folder workspace: `nova dev` in any directory previews that
+    // directory as-is (HTML/CSS/JS, or any tech stack). Nova's visual
+    // features only activate for `.nv` files.
+    console.log(`  No 'nova.project.json' here - previewing ${projectDir} as a plain folder workspace.`);
   }
 
   const server = new DevServer();
@@ -2904,6 +2907,10 @@ export async function devProject(
   // approved, before every privileged call a plugin makes.
   const permissions = loadPermissions(projectDir);
   const actualPort = await server.start(projectDir, port, "127.0.0.1", {
+    // `nova dev` in any folder is a preview server: a plain directory
+    // (HTML/CSS/JS, or any tech stack) previews as-is, while Nova's visual
+    // features only activate for `.nv` files.
+    bindAnyFolder: true,
     resolveCapability: (packageName: string, capability: string) =>
       isGranted(permissions, packageName, capability),
   });
@@ -2923,7 +2930,11 @@ export async function devProject(
 
   console.log(`\n  Nova dev server running at: http://127.0.0.1:${actualPort}`);
   console.log(`  Visual Studio available at: http://127.0.0.1:${actualPort}/__nova_studio`);
-  console.log(`  Live preview watching project: ${manifestVal.manifest.name} (${manifestVal.manifest.entry})\n`);
+  if (manifest) {
+    console.log(`  Live preview watching project: ${manifest.name} (${manifest.entry})\n`);
+  } else {
+    console.log(`  Live preview watching folder: ${projectDir}\n`);
+  }
 
   // Debounced file watcher for live-reload updates
   let debounceTimer: NodeJS.Timeout | undefined;

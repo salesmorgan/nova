@@ -216,6 +216,14 @@ export async function runSidecar(DevServer, hooks = {}) {
         if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) return true;
       } catch {}
     }
+    // A plain multi-page site may have no index.html at all; any top-level
+    // HTML page is previewable too (the Browser can navigate from it).
+    try {
+      const firstHtml = fs
+        .readdirSync(dir, { withFileTypes: true })
+        .find((entry) => entry.isFile() && /\.html?$/i.test(entry.name));
+      if (firstHtml) return true;
+    } catch {}
     return false;
   })();
 
