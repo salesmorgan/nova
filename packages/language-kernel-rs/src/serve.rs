@@ -855,7 +855,7 @@ pub fn compose_document(
     doc.push_str(&palette_declarations(&dark));
     doc.push_str("      }\n");
     doc.push_str("    }\n\n");
-    doc.push_str("    /* Default Nova Engine Canvas CSS */\n");
+        doc.push_str("    /* Default Nova Engine Canvas CSS */\n");
     doc.push_str("    * { box-sizing: border-box; margin: 0; padding: 0; }\n");
     doc.push_str(&format!(
         "    body {{ font-family: var(--nova-font, -apple-system, BlinkMacSystemFont, \"Segoe UI\", Roboto, Helvetica, Arial, sans-serif); background: {}; color: {}; padding: 2rem; min-height: 100vh; background: var(--nova-bg); color: var(--nova-text); }}\n",

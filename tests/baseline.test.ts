@@ -2733,7 +2733,7 @@ describe("Nova Review Baseline Tests", () => {
     fs.writeFileSync(path.join(tmpProjectDir, "src", "index.nv"), nvContent, "utf-8");
 
     const server = new DevServer();
-    const port = 51234;
+    const port = 3793;
 
     try {
       await server.start(tmpProjectDir, port);

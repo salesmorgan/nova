@@ -32,6 +32,11 @@ function makeProject(): string {
     path.join(dir, "src", "index.nv"),
     'component App { render { view { text(content: "Hello from Nova") } } }'
   );
+  fs.writeFileSync(
+    path.join(dir, "NOTES.md"),
+    "# Notes for the E2E project\n\nThe editor must show this text read-only.\n"
+  );
+  fs.writeFileSync(path.join(dir, "logo.glb"), Buffer.from([0x67, 0x6c, 0x54, 0x46, 0x02, 0x00, 0x00, 0x00]));
   return dir;
 }
 
@@ -91,6 +96,31 @@ test("the preview shows the project and the Studio can edit it", async ({ page }
   // The Studio's own chrome is there (the dev RSS badge was removed as
   // visual noise; the status endpoint still reports memory).
   await expect(page.locator("#btn-refresh")).toBeVisible();
+});
+
+test("non-Nova files open read-only with their real content", async ({ page }) => {
+  await page.goto(`${BASE}/__nova_studio`, { waitUntil: "domcontentloaded" });
+
+  // A text file from any tech stack: the visible highlight layer must carry
+  // the file's content (the textarea is transparent), not the previous .nv
+  // document and not an empty panel.
+  await page.locator("#file-tree .tree-row", { hasText: "NOTES.md" }).click();
+  await expect(page.locator("#editor-code-display")).toContainText("Notes for the E2E project");
+  await expect(page.locator("#editor-code-display")).not.toContainText("component App");
+  expect(
+    await page.locator("#editor-textarea").evaluate((el) => (el as HTMLTextAreaElement).readOnly)
+  ).toBe(true);
+  await expect(page.locator("#editor-component-select")).toBeHidden();
+  await expect(page.locator("#editor-diagnostics-badge")).toContainText("Read-only");
+  await expect(page.locator("#btn-save-code")).toBeDisabled();
+
+  // A binary asset must never be dumped into the Nova editor (it used to
+  // parse as DSL and report dozens of errors).
+  await page.locator("#file-tree .tree-row", { hasText: "logo.glb" }).click();
+  await expect(page.locator("#editor-code-display")).toContainText("Binary asset");
+  await expect(page.locator("#editor-code-display")).not.toContainText("component");
+  await expect(page.locator("#editor-diagnostics-badge")).toContainText("Read-only");
+  await expect(page.locator("#editor-diagnostics-badge")).not.toContainText("Error");
 });
 
 test("a route change is client side: the data cache survives it", async ({ page }) => {

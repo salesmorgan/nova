@@ -1486,7 +1486,7 @@ component Dashboard {
     it("THEME-ANIM-04: renderStudioHtml includes Theme & Tokens tab, controls, and fluid animation controls", () => {
       const studioHtml = renderStudioHtml("ThemeTestApp", "App.nv");
       expect(studioHtml).toContain('id="tab-btn-theme"');
-      expect(studioHtml).toContain("Theme & Tokens");
+      expect(studioHtml).toMatch(/Theme\s*(?:&amp;|&)\s*Tokens/);
       expect(studioHtml).toContain("renderThemeInspector()");
       expect(studioHtml).toContain("saveThemeSettings()");
       expect(studioHtml).toContain("currentThemeTokens");

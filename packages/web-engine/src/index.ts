@@ -11307,21 +11307,33 @@ export function renderNoPreviewPage(): string {
   :root { color-scheme: dark; }
   * { margin: 0; padding: 0; box-sizing: border-box; }
   body {
-    font-family: "Segoe UI", system-ui, sans-serif;
-    background: #0b1120; color: #cbd5e1;
-    min-height: 100vh; display: flex; align-items: center; justify-content: center;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    text-rendering: optimizeLegibility;
+    background: #1e1e1e;
+    color: #cccccc;
+    min-height: 100vh;
+    display: flex;
+    align-items: center;
+    justify-content: center;
     padding: 24px;
   }
   .card {
-    max-width: 460px; width: 100%;
-    background: #111a2e; border: 1px solid #1e293b; border-radius: 12px;
-    padding: 28px; text-align: center;
+    max-width: 480px;
+    width: 100%;
+    background: #252526;
+    border: 1px solid #333333;
+    border-radius: 8px;
+    padding: 32px 28px;
+    text-align: center;
+    box-shadow: 0 10px 25px rgba(0, 0, 0, 0.45);
   }
-  .logo { font-size: 26px; color: #38bdf8; margin-bottom: 10px; }
-  h1 { font-size: 17px; color: #e2e8f0; margin-bottom: 10px; }
-  p { font-size: 13px; line-height: 1.65; margin-bottom: 8px; }
-  code { background: #0b1120; border: 1px solid #1e293b; border-radius: 4px; padding: 1px 6px; font-size: 12px; color: #7dd3fc; }
-  .hint { color: #64748b; font-size: 12px; }
+  .logo { font-size: 16px; font-weight: 700; color: #38bdf8; margin-bottom: 8px; }
+  h1 { font-size: 18px; font-weight: 600; color: #ffffff; margin-bottom: 8px; letter-spacing: -0.01em; }
+  p { font-size: 13px; line-height: 1.55; color: #999999; margin-bottom: 12px; }
+  code { background: #1e1e1e; border: 1px solid #3c3c3c; border-radius: 4px; padding: 2px 6px; font-size: 12px; color: #38bdf8; font-family: "Cascadia Code", "Cascadia Mono", Consolas, monospace; }
+  .hint { font-size: 11px; color: #6e7681; margin-top: 16px; margin-bottom: 0; }
 </style>
 </head>
 <body>
@@ -11329,32 +11341,28 @@ export function renderNoPreviewPage(): string {
     <div class="logo">&#9670; Nova</div>
     <h1>Nothing to preview yet</h1>
     <p>This folder has no Nova page (<code>.nv</code>) open and no <code>index.html</code> of its own.</p>
-    <p>Open a <code>.nv</code> file in the Studio's Explorer to see it here. To preview any web project, Nova looks for an <code>index.html</code> in the folder root, <code>src</code>, <code>public</code>, <code>dist</code>, or <code>build</code>.</p></p>
+    <p>Open a <code>.nv</code> file in the Studio's Explorer to see it here. To preview any web project, Nova looks for an <code>index.html</code> in the folder root, <code>src</code>, <code>public</code>, <code>dist</code>, or <code>build</code>.</p>
     <p class="hint">Nova's visual engine renders Nova pages; static sites preview straight from their own files.</p>
   </div>
 </body>
 </html>`;
 }
 
-/**
- * The full-page Welcome screen, served by /__nova_studio when no project is
- * open (the desktop shell boots the sidecar without a Nova project first).
- * It explains how to manage the app and its Open Folder / Open File buttons
- * use the native file explorer when a Tauri shell provides the dialog
- * plugin, falling back to a path input in a plain browser.
- */
 export function renderWelcomePageHtml(): string {
   return `<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Nova \u2014 Welcome</title>
+<title>Nova — Welcome</title>
 <style>
+  :root { color-scheme: dark; }
   * { margin: 0; padding: 0; box-sizing: border-box; }
-  html, body { height: 100%; }
+  html, body { height: 100%; color-scheme: dark; }
   body {
-    font-family: "Segoe UI", system-ui, sans-serif;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
     background: #1e1e1e; color: #cccccc;
     display: flex; align-items: center; justify-content: center;
     padding: 24px; overflow: auto;
@@ -11386,163 +11394,98 @@ export function renderWelcomePageHtml(): string {
   }
   .path-row button:hover { background: #1177bb; }
   .path-error { color: #f48771; font-size: 12px; min-height: 16px; margin: -28px 0 22px; }
-  .details { display: grid; grid-template-columns: 1fr 1fr; gap: 22px; }
-  .detail-card {
-    background: #252526; border: 1px solid #333; border-radius: 8px; padding: 18px 20px;
-  }
-  .detail-card h3 { font-size: 13px; text-transform: uppercase; letter-spacing: 0.08em; color: #9cdcfe; margin-bottom: 12px; }
-  .detail-card p, .detail-card li { font-size: 13px; line-height: 1.7; color: #b6b6b6; }
-  .detail-card ul { margin-left: 18px; }
-  .detail-card code {
-    background: #1e1e1e; border: 1px solid #3a3a3a; border-radius: 4px;
-    padding: 1px 7px; font-family: Consolas, monospace; font-size: 12px; color: #ce9178;
-  }
-  .key { display: inline-block; background: #2d2d2d; border: 1px solid #454545; border-radius: 4px; padding: 0 7px; font-family: Consolas, monospace; font-size: 11px; color: #d7d7d7; }
-  .status-line { margin-top: 30px; font-size: 12px; color: #6b6b6b; text-align: center; }
-  .status-line .ok { color: #4ec9b0; }
 </style>
 </head>
 <body>
   <div class="welcome-card">
-    <div class="logo-row"><span class="logo">&#9670;</span><h1>Nova Studio</h1></div>
-    <div class="subtitle">No folder open \u2014 open any folder to start working.</div>
-
+    <div class="logo-row">
+      <div class="logo">&#9670;</div>
+      <h1>Nova Studio</h1>
+    </div>
+    <div class="subtitle">Open a folder to start editing visually.</div>
     <div class="actions">
-      <button class="action-btn" id="btn-open-folder"><span class="icon">&#128193;</span>Open Folder</button>
+      <button class="action-btn" id="btn-open-folder"><span class="icon">&#128194;</span> Open Folder...</button>
+      <button class="action-btn" id="btn-open-file"><span class="icon">&#128196;</span> Open File...</button>
     </div>
     <div class="path-row" id="path-row">
-      <input type="text" id="path-input" placeholder="e.g. C:/projects/my-app (type a folder or .nv file path)">
-      <button id="path-go">Open</button>
+      <input type="text" id="path-input" placeholder="Enter absolute folder path..." />
+      <button type="button" id="path-open-btn">Open</button>
     </div>
     <div class="path-error" id="path-error"></div>
-
-    <div class="details">
-      <div class="detail-card">
-        <h3>Create a project</h3>
-        <ul>
-          <li><code>nova init my-app</code> \u2014 scaffold a new Nova project</li>
-          <li><code>nova dev</code> \u2014 run the dev server + Studio</li>
-          <li><code>nova build</code> \u2014 production build</li>
-          <li><code>nova export --minify</code> \u2014 static export</li>
-        </ul>
-        <p style="margin-top:10px;">A project is any folder with a <code>nova.project.json</code> manifest.</p>
-      </div>
-      <div class="detail-card">
-        <h3>Manage the app</h3>
-        <ul>
-          <li><strong>Open Folder</strong> opens any folder \u2014 Nova projects or plain folders</li>
-          <li>Nova's visual editor works on Nova DSL (<code>.nv</code>) files; other files open in the Explorer</li>
-          <li><strong>File &gt; Close Folder</strong> returns here and forgets the folder</li>
-          <li><strong>Terminal</strong> menu runs real commands in the project</li>
-          <li>Everything is local: no telemetry, no cloud sync</li>
-        </ul>
-      </div>
-      <div class="detail-card">
-        <h3>Editing in the Studio</h3>
-        <ul>
-          <li>Drag elements on the canvas, edit text inline</li>
-          <li><span class="key">Ctrl+3</span> Split view \u2014 write Nova DSL directly</li>
-          <li><span class="key">Ctrl+1</span> Code, <span class="key">Ctrl+2</span> Browser</li>
-          <li><span class="key">Ctrl+S</span> applies your source</li>
-        </ul>
-      </div>
-      <div class="detail-card">
-        <h3>Handy shortcuts</h3>
-        <ul>
-          <li><span class="key">Ctrl+P</span> find and open files fast</li>
-          <li><span class="key">Ctrl+Shift+E</span> Explorer</li>
-          <li><span class="key">Ctrl+Backtick</span> toggle the terminal</li>
-          <li><span class="key">F8</span> next problem, <span class="key">F11</span> full screen</li>
-        </ul>
-      </div>
-    </div>
-
-    <div class="status-line">Nova engine <span class="ok">ready</span> \u2014 the dev server is running on this machine.</div>
   </div>
+  <script>
+    (function () {
+      const btnFolder = document.getElementById('btn-open-folder');
+      const btnFile = document.getElementById('btn-open-file');
+      const pathRow = document.getElementById('path-row');
+      const pathInput = document.getElementById('path-input');
+      const pathOpenBtn = document.getElementById('path-open-btn');
+      const pathError = document.getElementById('path-error');
 
-<script>
-  var nativeDialog = null;
-  function detectNative() {
-    try {
-      if (window.__TAURI && window.__TAURI.dialog && typeof window.__TAURI.dialog.open === 'function') {
-        nativeDialog = function (options) {
-          return window.__TAURI.dialog.open(options);
-        };
-      } else if (window.__TAURI && window.__TAURI.core && typeof window.__TAURI.core.invoke === 'function') {
-        nativeDialog = function (options) {
-          return window.__TAURI.core.invoke('plugin:dialog|open', { options: options });
-        };
+      function showError(msg) {
+        if (pathError) pathError.textContent = msg || '';
       }
-    } catch (e) { nativeDialog = null; }
-  }
-  function showPathRow(kindLabel) {
-    document.getElementById('path-row').classList.add('open');
-    document.getElementById('path-input').placeholder = kindLabel;
-    document.getElementById('path-input').focus();
-  }
-  function showError(msg) {
-    document.getElementById('path-error').textContent = msg || '';
-  }
-  function openPath(userPath) {
-    showError('');
-    fetch('/__nova_api/open-folder', {
-      method: 'POST',
-      headers: Object.assign({ 'Content-Type': 'application/json' },
-        window.__NOVA_CAPABILITY__ ? { 'x-nova-capability': window.__NOVA_CAPABILITY__ } : {}),
-      body: JSON.stringify({ path: userPath })
-    }).then(function (res) { return res.json(); }).then(function (data) {
-      if (data.success) {
-        var query = window.location.search.replace(/^\\?/, '');
-        var target = '/__nova_studio' + (query ? '?' + query : '');
-        if (data.openFile) {
-          target += (query ? '&' : '?') + 'file=' + encodeURIComponent(data.openFile);
+
+      async function openPath(targetPath) {
+        if (!targetPath) return;
+        showError('');
+        try {
+          const res = await fetch('/__nova_api/open-folder', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ path: targetPath })
+          });
+          const data = await res.json();
+          if (data && data.success) {
+            window.location.reload();
+          } else {
+            showError((data && data.error) || 'Failed to open path.');
+          }
+        } catch (e) {
+          showError('Failed to connect to dev server.');
         }
-        window.location.href = target;
-      } else {
-        showError(data.error || 'Could not open that path.');
       }
-    }).catch(function (err) {
-      showError(String(err && err.message || err));
-    });
-  }
-  function pickFolder() {
-    // Preferred: the server's native Windows folder explorer (no shell-IPC
-    // dependency). Falls back to the Tauri dialog, then the path input.
-    fetch('/__nova_api/pick-folder', {
-      method: 'POST',
-      headers: Object.assign({ 'Content-Type': 'application/json' },
-        window.__NOVA_CAPABILITY__ ? { 'x-nova-capability': window.__NOVA_CAPABILITY__ } : {}),
-      body: '{}'
-    }).then(function (res) { return res.json(); }).then(function (data) {
-      if (data.success && typeof data.path === 'string' && data.path) {
-        openPath(data.path);
-        return;
+
+      if (btnFolder) {
+        btnFolder.addEventListener('click', async () => {
+          if (window.__TAURI__ && window.__TAURI__.dialog) {
+            try {
+              const selected = await window.__TAURI__.dialog.open({ directory: true, multiple: false });
+              if (selected) openPath(selected);
+              return;
+            } catch (e) {}
+          }
+          if (pathRow) {
+            pathRow.classList.toggle('open');
+            if (pathRow.classList.contains('open') && pathInput) pathInput.focus();
+          }
+        });
       }
-      if (data.success) return; // the author closed the explorer without picking
-      throw new Error(data.error || 'picker unavailable');
-    }).catch(function () {
-      detectNative();
-      if (nativeDialog) {
-        nativeDialog({ directory: true, multiple: false, title: 'Open Folder' }).then(function (picked) {
-          if (picked && typeof picked === 'string') openPath(picked);
-        }).catch(function () { showError('The native picker was cancelled.'); });
-        return;
+
+      if (btnFile) {
+        btnFile.addEventListener('click', async () => {
+          if (window.__TAURI__ && window.__TAURI__.dialog) {
+            try {
+              const selected = await window.__TAURI__.dialog.open({ directory: false, multiple: false });
+              if (selected) openPath(selected);
+              return;
+            } catch (e) {}
+          }
+          if (pathRow) {
+            pathRow.classList.toggle('open');
+            if (pathRow.classList.contains('open') && pathInput) pathInput.focus();
+          }
+        });
       }
-      showPathRow('e.g. C:/projects/my-app');
-    });
-  }
-  document.getElementById('btn-open-folder').addEventListener('click', pickFolder);
-  document.getElementById('path-go').addEventListener('click', function () {
-    var value = document.getElementById('path-input').value.trim();
-    if (value) openPath(value);
-  });
-  document.getElementById('path-input').addEventListener('keydown', function (e) {
-    if (e.key === 'Enter') {
-      var value = document.getElementById('path-input').value.trim();
-      if (value) openPath(value);
-    }
-  });
-</script>
+
+      if (pathOpenBtn && pathInput) {
+        pathOpenBtn.addEventListener('click', () => openPath(pathInput.value.trim()));
+        pathInput.addEventListener('keydown', (e) => {
+          if (e.key === 'Enter') openPath(pathInput.value.trim());
+        });
+      }
+    })();
+  </script>
 </body>
 </html>`;
 }
@@ -11589,22 +11532,98 @@ export function renderStudioHtml(appName: string, entryFile: string): string {
   </script>
   <style>
     :root {
-      --bg-base: #090d16;
-      --bg-panel: #0f172a;
-      --bg-card: #1e293b;
-      --bg-hover: #334155;
-      --border: #334155;
-      --text-main: #f8fafc;
-      --text-muted: #94a3b8;
-      --accent: #3b82f6;
-      --accent-hover: #2563eb;
-      --danger: #ef4444;
-      --success: #10b981;
-      --warning: #f59e0b;
+      color-scheme: dark;
+      --bg-base: #1e1e1e;
+      --bg-panel: #252526;
+      --bg-card: #2d2d2d;
+      --bg-hover: #37373d;
+      --border: #333333;
+      --text-main: #cccccc;
+      --text-muted: #858585;
+      --accent: #0078d4;
+      --accent-hover: #0284c7;
+      --danger: #f14c4c;
+      --success: #73c991;
+      --warning: #cca700;
+      --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+      --font-mono: "Cascadia Code", "Cascadia Mono", Consolas, "Courier New", monospace;
     }
     * { box-sizing: border-box; margin: 0; padding: 0; }
+    /* VS Code Dark Scrollbars (No native scrollbar-color to prevent Windows opaque white glitch) */
+    ::-webkit-scrollbar {
+      width: 10px;
+      height: 10px;
+    }
+    ::-webkit-scrollbar-track {
+      background: transparent;
+    }
+    ::-webkit-scrollbar-thumb {
+      background: rgba(121, 121, 121, 0.4);
+      border-radius: 5px;
+      border: 2px solid transparent;
+      background-clip: padding-box;
+    }
+    ::-webkit-scrollbar-thumb:hover {
+      background: rgba(100, 100, 100, 0.7);
+      background-clip: padding-box;
+    }
+    ::-webkit-scrollbar-thumb:active {
+      background: rgba(191, 191, 191, 0.4);
+      background-clip: padding-box;
+    }
+    ::-webkit-scrollbar-corner {
+      background: transparent;
+    }
+    ::-webkit-scrollbar-button {
+      display: none;
+      width: 0;
+      height: 0;
+    }
     body {
-      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      color-scheme: dark;
+    }
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+      scrollbar-width: thin;
+      scrollbar-color: rgba(255, 255, 255, 0.18) transparent;
+    }
+    /* Modern VS Code dark scrollbars */
+    ::-webkit-scrollbar {
+      width: 10px;
+      height: 10px;
+    }
+    ::-webkit-scrollbar-track {
+      background: transparent;
+    }
+    ::-webkit-scrollbar-thumb {
+      background: rgba(255, 255, 255, 0.16);
+      border-radius: 5px;
+      border: 2px solid transparent;
+      background-clip: padding-box;
+    }
+    ::-webkit-scrollbar-thumb:hover {
+      background: rgba(255, 255, 255, 0.32);
+      background-clip: padding-box;
+    }
+    ::-webkit-scrollbar-thumb:active {
+      background: rgba(255, 255, 255, 0.48);
+      background-clip: padding-box;
+    }
+    ::-webkit-scrollbar-corner {
+      background: transparent;
+    }
+    ::-webkit-scrollbar-button {
+      display: none;
+      width: 0;
+      height: 0;
+    }
+    body {
+      font-family: var(--font-sans);
+      -webkit-font-smoothing: antialiased;
+      -moz-osx-font-smoothing: grayscale;
+      text-rendering: optimizeLegibility;
       background: var(--bg-base);
       color: var(--text-main);
       height: 100vh;
@@ -11612,6 +11631,9 @@ export function renderStudioHtml(appName: string, entryFile: string): string {
       flex-direction: column;
       overflow: hidden;
       font-size: 13px;
+    }
+    code, pre, .file-pill, .mem-badge, .editor-gutter, .editor-textarea, .editor-highlight, .dim-input, .viewport-spec-badge, .overflow-badge, .editor-tab-pill, .state-key-name, .action-preset-btn, .range-val-badge, .route-pill {
+      font-family: var(--font-mono) !important;
     }
     header {
       height: 48px;
@@ -11877,7 +11899,7 @@ export function renderStudioHtml(appName: string, entryFile: string): string {
       outline: none;
       font-family: inherit;
     }
-    .command-palette-list { max-height: 340px; overflow: auto; padding: 4px; }
+    .command-palette-list { max-height: 340px; overflow-y: auto; overflow-x: hidden; padding: 4px; }
     .command-row {
       display: flex;
       justify-content: space-between;
@@ -11912,9 +11934,7 @@ export function renderStudioHtml(appName: string, entryFile: string): string {
       background: #1f1f1f;
       border: 1px solid #454545;
       border-radius: 8px;
-      box-shadow: 0 12px 40px rgba(0,0,0,0.6);
-      padding: 16px 18px;
-      overflow: auto;
+      box-shadow: 0 12px 40px rgba(0,0,0,0.6); padding: 16px 18px; overflow-y: auto; overflow-x: hidden;
       color: #cccccc;
       font-size: 12.5px;
     }
@@ -11955,6 +11975,9 @@ export function renderStudioHtml(appName: string, entryFile: string): string {
       cursor: pointer;
       border-radius: 6px;
       position: relative;
+      display: flex;
+      align-items: center;
+      justify-content: center;
     }
     .activity-btn:hover { color: #ffffff; }
     .activity-btn.active { color: #ffffff; }
@@ -11967,9 +11990,17 @@ export function renderStudioHtml(appName: string, entryFile: string): string {
       width: 2px;
       background: #3b82f6;
     }
+    .activitybar-divider {
+      width: 24px;
+      height: 1px;
+      background: var(--border);
+      margin: 6px 0;
+      flex-shrink: 0;
+    }
     /* File explorer tree */
     .explorer-section { flex: 1; display: flex; flex-direction: column; overflow: hidden; }
-    .file-tree { flex: 1; overflow: auto; padding: 4px 0; }
+    .file-tree { flex: 1; overflow-y: auto; overflow-x: hidden; padding: 4px 0; }
+    .file-tree:hover { overflow-x: auto; }
     .tree-row {
       display: flex;
       align-items: center;
@@ -11987,8 +12018,16 @@ export function renderStudioHtml(appName: string, entryFile: string): string {
     }
     .tree-row:hover { background: #2a2d2e; }
     .tree-row.active-file { background: #04395e; color: #ffffff; }
-    .tree-row .twistie { width: 12px; display: inline-block; text-align: center; font-size: 10px; color: #8b8b8b; }
-    .tree-row .icon { font-size: 12px; }
+    .tree-row .twistie { width: 12px; display: inline-block; text-align: center; font-size: 10px; color: #8b8b8b; flex-shrink: 0; }
+    .tree-row .icon { font-size: 12px; flex-shrink: 0; }
+    .tree-row .tree-label,
+    .tree-row span:last-child {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      flex: 1;
+      min-width: 0;
+    }
     .tree-children[hidden] { display: none; }
     .sidebar.hidden, .activitybar.hidden, .inspector-sidebar.hidden { display: none; }
     .sidebar {
@@ -12027,11 +12066,7 @@ export function renderStudioHtml(appName: string, entryFile: string): string {
     }
     /* The library grid scrolls on its own so a full catalog never pushes the
        component tree below the fold of the sidebar. */
-    #library-grid {
-      max-height: 132px;
-      overflow-y: auto;
-      align-content: start;
-    }
+    #library-grid { max-height: 132px; overflow-y: auto; overflow-x: hidden; align-content: start; }
     .palette-btn {
       padding: 8px;
       background: var(--bg-card);
@@ -12053,11 +12088,8 @@ export function renderStudioHtml(appName: string, entryFile: string): string {
       border-color: var(--accent);
       color: #fff;
     }
-    .tree-scroll {
-      flex: 1;
-      overflow-y: auto;
-      padding: 8px;
-    }
+    .tree-scroll { flex: 1; overflow-y: auto; overflow-x: hidden; padding: 8px; }
+    .tree-scroll:hover { overflow-x: auto; }
     .tree-node {
       padding: 6px 8px;
       border-radius: 4px;
@@ -12120,14 +12152,12 @@ export function renderStudioHtml(appName: string, entryFile: string): string {
       flex: 1;
       display: flex;
       flex-direction: column;
-      align-items: center;
-      justify-content: center;
-      background: #020617;
-      background-image: radial-gradient(#1e293b 1px, transparent 1px);
-      background-size: 20px 20px;
+      align-items: stretch;
+      justify-content: flex-start;
+      background: var(--bg-base);
       position: relative;
-      overflow: auto;
-      padding: 24px;
+      overflow: hidden;
+      padding: 0;
     }
     .viewport-bar {
       margin-bottom: 12px;
@@ -12348,16 +12378,12 @@ export function renderStudioHtml(appName: string, entryFile: string): string {
       width: 100%;
       height: 100%;
       max-width: 100%;
-      background: var(--bg-workspace, #0c1017);
-      background-image: radial-gradient(rgba(255, 255, 255, 0.08) 1px, transparent 1px);
-      background-size: 20px 20px;
-      border-radius: 8px;
-      box-shadow: inset 0 0 0 1px var(--border);
-      overflow: auto;
+      background: var(--bg-base);
+      overflow: hidden;
       display: flex;
-      align-items: flex-start;
+      align-items: center;
       justify-content: center;
-      padding: 24px;
+      padding: 0;
       box-sizing: border-box;
       position: relative;
     }
@@ -12365,9 +12391,11 @@ export function renderStudioHtml(appName: string, entryFile: string): string {
       display: flex;
       align-items: center;
       justify-content: center;
+      width: 100%;
+      height: 100%;
       transform-origin: top center;
       transition: transform 0.18s cubic-bezier(0.16, 1, 0.3, 1);
-      margin: auto;
+      margin: 0;
     }
     #device-shell {
       position: relative;
@@ -12385,11 +12413,12 @@ export function renderStudioHtml(appName: string, entryFile: string): string {
       overflow: hidden;
     }
     #device-shell.device-responsive {
-      width: 100%;
-      height: 100%;
-      border-radius: 8px;
-      border: 1px solid var(--border);
-      padding: 0;
+      width: 100% !important;
+      height: 100% !important;
+      border-radius: 0 !important;
+      border: none !important;
+      padding: 0 !important;
+      box-shadow: none !important;
       overflow: hidden;
     }
     #device-shell.device-frame-active {
@@ -12640,10 +12669,8 @@ export function renderStudioHtml(appName: string, entryFile: string): string {
       align-items: center;
       gap: 6px;
     }
-    .inspector-scroll {
-      flex: 1;
-      overflow-y: auto;
-    }
+    .inspector-scroll { flex: 1; overflow-y: auto; overflow-x: hidden; }
+    .inspector-scroll:hover { overflow-x: auto; }
     .field-row {
       margin-bottom: 10px;
     }
@@ -12696,29 +12723,15 @@ export function renderStudioHtml(appName: string, entryFile: string): string {
     }
     .inspector-tab-bar {
       display: flex;
-      border-bottom: 1px solid var(--border);
-      background: var(--bg-panel);
+      flex-direction: column;
+      align-items: center;
+      gap: 2px;
+      width: 100%;
     }
     .inspector-tab-btn {
-      flex: 1;
-      padding: 8px 12px;
-      font-size: 12px;
-      font-weight: 500;
-      color: var(--text-muted);
-      background: transparent;
-      border: none;
-      cursor: pointer;
-      border-bottom: 2px solid transparent;
-      transition: all 0.15s ease;
-    }
-    .inspector-tab-btn:hover {
-      color: var(--text-main);
-    }
-    .inspector-tab-btn.active {
-      color: var(--accent);
-      border-bottom-color: var(--accent);
-      font-weight: 600;
-      background: rgba(56, 189, 248, 0.05);
+      display: flex;
+      align-items: center;
+      justify-content: center;
     }
     .state-item-card {
       background: var(--bg-card);
@@ -12831,6 +12844,7 @@ export function renderStudioHtml(appName: string, entryFile: string): string {
       color: var(--accent);
       min-width: 36px;
       text-align: right;
+    }
     /* Multi-Page Route Navigation */
     .route-nav-bar {
       display: flex;
@@ -13291,10 +13305,35 @@ export function renderStudioHtml(appName: string, entryFile: string): string {
 
   <div class="workspace">
     <nav class="activitybar" id="activitybar">
-      <button class="activity-btn active" id="ab-explorer" onclick="activityShow('explorer')" title="Explorer (Ctrl+Shift+E)">📁</button>
-      <button class="activity-btn" id="ab-elements" onclick="activityShow('elements')" title="Elements">🧩</button>
-      <button class="activity-btn" id="ab-assets" onclick="activityShow('assets')" title="Assets">🖼</button>
-      <button class="activity-btn" id="ab-search" onclick="focusExplorer()" title="Search files">🔍</button>
+      <button class="activity-btn active" id="ab-explorer" onclick="activityShow('explorer')" title="Explorer (Ctrl+Shift+E)">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M13 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z"/><polyline points="13 2 13 9 20 9"/></svg>
+      </button>
+      <button class="activity-btn" id="ab-elements" onclick="activityShow('elements')" title="Elements">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M19.4 7.8c0-1.6-1.3-2.8-2.8-2.8s-2.8 1.3-2.8 2.8H9.9c0-1.6-1.3-2.8-2.8-2.8S4.2 6.3 4.2 7.8v3.9c1.6 0 2.8 1.3 2.8 2.8s-1.3 2.8-2.8 2.8v3.9h3.9c0-1.6 1.3-2.8 2.8-2.8s2.8 1.3 2.8 2.8h3.9v-3.9c-1.6 0-2.8-1.3-2.8-2.8s1.3-2.8 2.8-2.8V7.8z"/></svg>
+      </button>
+      <button class="activity-btn" id="ab-assets" onclick="activityShow('assets')" title="Assets">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><polyline points="21 15 16 10 5 21"/></svg>
+      </button>
+
+      <div class="activitybar-divider"></div>
+
+      <div class="inspector-tab-bar">
+        <button class="activity-btn inspector-tab-btn active" id="tab-btn-properties" onclick="switchInspectorTab('properties')" title="Properties">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/><line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/><line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/><line x1="1" y1="14" x2="7" y2="14"/><line x1="9" y1="8" x2="15" y2="8"/><line x1="17" y1="16" x2="23" y2="16"/></svg>
+        </button>
+        <button class="activity-btn inspector-tab-btn" id="tab-btn-state" onclick="switchInspectorTab('state')" title="State &amp; Props">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M21 12c0 1.66-4 3-9 3s-9-1.34-9-3"/><path d="M3 5v14c0 1.66 4 3 9 3s9-1.34 9-3V5"/></svg>
+        </button>
+        <button class="activity-btn inspector-tab-btn" id="tab-btn-timeline" onclick="switchInspectorTab('timeline')" title="Timeline ⏱">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>
+        </button>
+        <button class="activity-btn inspector-tab-btn" id="tab-btn-motion" onclick="switchInspectorTab('motion')" title="Motion ▶">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="5 3 19 12 5 21 5 3"/></svg>
+        </button>
+        <button class="activity-btn inspector-tab-btn" id="tab-btn-theme" onclick="switchInspectorTab('theme')" title="Theme &amp; Tokens">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2C6.5 2 2 6.5 2 12s4.5 10 10 10c.9 0 1.6-.7 1.6-1.7 0-.4-.2-.8-.4-1.1-.3-.3-.4-.7-.4-1.1 0-.9.7-1.7 1.7-1.7h2c3 0 5.5-2.5 5.5-5.5C22 6.5 17.5 2 12 2z"/><circle cx="7.5" cy="10.5" r="1" fill="currentColor"/><circle cx="12" cy="7.5" r="1" fill="currentColor"/><circle cx="16.5" cy="10.5" r="1" fill="currentColor"/></svg>
+        </button>
+      </div>
     </nav>
     <aside class="sidebar">
       <div class="explorer-section" id="explorer-view">
@@ -13509,14 +13548,6 @@ export function renderStudioHtml(appName: string, entryFile: string): string {
     </main>
 
     <aside class="sidebar inspector-sidebar">
-      <div class="inspector-tab-bar">
-        <button class="inspector-tab-btn active" id="tab-btn-properties" onclick="switchInspectorTab('properties')">Properties</button>
-        <button class="inspector-tab-btn" id="tab-btn-state" onclick="switchInspectorTab('state')">State & Props</button>
-        <button class="inspector-tab-btn" id="tab-btn-timeline" onclick="switchInspectorTab('timeline')">Timeline ⏱</button>
-        <button class="inspector-tab-btn" id="tab-btn-motion" onclick="switchInspectorTab('motion')">Motion ▶</button>
-        <button class="inspector-tab-btn" id="tab-btn-theme" onclick="switchInspectorTab('theme')">Theme & Tokens</button>
-      </div>
-
       <div class="panel-section">
         <div class="panel-section-title" id="inspector-section-title">Element Inspector</div>
         <div id="inspector-header" style="font-size: 12px; color: var(--text-muted); font-family: monospace;">No element selected</div>
@@ -13781,6 +13812,7 @@ export function renderStudioHtml(appName: string, entryFile: string): string {
       ta.focus();
       if (cmd === 'selectAll') { ta.select(); return; }
       if (cmd === 'paste') {
+        if (!ensureEditableEditor()) return;
         // execCommand('paste') is blocked by the browser: use the async
         // clipboard API and land the text at the cursor.
         try {
@@ -13863,6 +13895,7 @@ export function renderStudioHtml(appName: string, entryFile: string): string {
       }
       const r = document.getElementById('find-r');
       const replaceOne = () => {
+        if (!ensureEditableEditor()) return;
         const query = q.value;
         const replacement = r.value;
         if (!query) { document.getElementById('find-status').textContent = 'Type what to find.'; return; }
@@ -13876,6 +13909,7 @@ export function renderStudioHtml(appName: string, entryFile: string): string {
       };
       document.getElementById('find-replace-one').addEventListener('click', replaceOne);
       document.getElementById('find-replace-all').addEventListener('click', () => {
+        if (!ensureEditableEditor()) return;
         const query = q.value;
         if (!query) { document.getElementById('find-status').textContent = 'Type what to find.'; return; }
         const count = ta.value.split(query).length - 1;
@@ -13889,6 +13923,7 @@ export function renderStudioHtml(appName: string, entryFile: string): string {
     function editorToggleComment() {
       const ta = document.getElementById('code-textarea') || document.querySelector('#editor-wrapper textarea');
       if (!ta) return;
+      if (!ensureEditableEditor()) return;
       ta.focus();
       const value = ta.value;
       let start = value.lastIndexOf('\\n', ta.selectionStart - 1) + 1;
@@ -14166,6 +14201,15 @@ export function renderStudioHtml(appName: string, entryFile: string): string {
     function getTa() {
       return document.getElementById('code-textarea') || document.querySelector('#editor-wrapper textarea');
     }
+    function ensureEditableEditor() {
+      const ta = getTa();
+      if (!ta) return false;
+      if (ta.readOnly) {
+        toast('This file is read-only \u2014 Nova editing is for .nv files.');
+        return false;
+      }
+      return true;
+    }
     function toast(msg) {
       let el = document.getElementById('nova-toast');
       if (!el) {
@@ -14316,11 +14360,17 @@ export function renderStudioHtml(appName: string, entryFile: string): string {
     function newScratchFile() {
       const ta = getTa();
       if (!ta) return;
-      ta.value = '// Untitled — scratch buffer. Use File > Save As… to persist.\\n';
+      readOnlyEditorFile = '';
+      setEditorNovaActionsEnabled(true);
+      ta.value = '// Untitled \u2014 scratch buffer. Use File > Save As\u2026 to persist.\\n';
       ta.readOnly = false;
       editorRawSource = ta.value;
       editorBaseHash = '';
       activeEditorComponent = '';
+      if (editorCodeDisplay) editorCodeDisplay.innerHTML = highlightNovaCode(ta.value) + '\\n';
+      updateEditorLineNumbers(ta.value);
+      setEditorDirty(false);
+      showEditorDiagnostics([]);
       const nameEl = document.getElementById('editor-filename') || document.querySelector('.editor-tab-pill span');
       if (nameEl) nameEl.textContent = 'Untitled';
       viewMode('code');
@@ -14402,6 +14452,7 @@ export function renderStudioHtml(appName: string, entryFile: string): string {
     function editorMoveLines(dir) {
       const ta = getTa();
       if (!ta) return;
+      if (!ensureEditableEditor()) return;
       ta.focus();
       const value = ta.value;
       const first = lineBounds(ta, ta.selectionStart);
@@ -14430,6 +14481,7 @@ export function renderStudioHtml(appName: string, entryFile: string): string {
     function editorCopyLines(down) {
       const ta = getTa();
       if (!ta) return;
+      if (!ensureEditableEditor()) return;
       ta.focus();
       const value = ta.value;
       const first = lineBounds(ta, ta.selectionStart);
@@ -14462,6 +14514,7 @@ export function renderStudioHtml(appName: string, entryFile: string): string {
     function editorToggleBlockComment() {
       const ta = getTa();
       if (!ta) return;
+      if (!ensureEditableEditor()) return;
       ta.focus();
       const sel = ta.value.slice(ta.selectionStart, ta.selectionEnd);
       if (!sel) return;
@@ -14740,6 +14793,7 @@ export function renderStudioHtml(appName: string, entryFile: string): string {
     function insertPlayground() {
       const ta = getTa();
       if (!ta) return;
+      if (!ensureEditableEditor()) return;
       ta.value += '\\n\\ncomponent Playground {\\n  render {\\n    view(padding: 32, background: "#0f172a", color: "#f8fafc") {\\n      text(content: "Hello from the Playground", color: "#38bdf8", font-size: 22)\\n      text(content: "Edit this sample and hit Apply Code.", color: "#94a3b8")\\n    }\\n  }\\n}\\n';
       ta.dispatchEvent(new Event('input', { bubbles: true }));
       viewMode('code');
@@ -15083,7 +15137,8 @@ export function renderStudioHtml(appName: string, entryFile: string): string {
         const row = document.createElement('div');
         row.className = 'tree-row';
         row.style.paddingLeft = (10 + depth * 14) + 'px';
-        row.innerHTML = '<span class="twistie">▸</span><span class="icon">📁</span><span>' + escapeHtml(d.name) + '</span>';
+        row.title = d.path || d.name;
+        row.innerHTML = '<span class="twistie">▸</span><span class="icon">📁</span><span class="tree-label">' + escapeHtml(d.name) + '</span>';
         const children = document.createElement('div');
         children.className = 'tree-children';
         children.hidden = true;
@@ -15139,7 +15194,8 @@ export function renderStudioHtml(appName: string, entryFile: string): string {
         const row = document.createElement('div');
         row.className = 'tree-row';
         row.style.paddingLeft = (10 + depth * 14) + 'px';
-        row.innerHTML = '<span class="twistie">▸</span><span class="icon">📁</span><span>' + escapeHtml(name) + '</span>';
+        row.title = name;
+        row.innerHTML = '<span class="twistie">▸</span><span class="icon">📁</span><span class="tree-label">' + escapeHtml(name) + '</span>';
         const children = document.createElement('div');
         children.className = 'tree-children';
         children.hidden = true;
@@ -15171,7 +15227,8 @@ export function renderStudioHtml(appName: string, entryFile: string): string {
         for (const file of items.slice(0, 200)) {
           const row = document.createElement('button');
           row.className = 'tree-row';
-          row.innerHTML = '<span class="twistie"></span><span class="icon">' + fileIcon(file.name) + '</span><span>' + escapeHtml(file.path) + '</span>';
+          row.title = file.path;
+        row.innerHTML = '<span class="twistie"></span><span class="icon">' + fileIcon(file.name) + '</span><span class="tree-label">' + escapeHtml(file.path) + '</span>';
           row.addEventListener('click', () => openProjectFile(file.path, row));
           container.appendChild(row);
         }
@@ -15180,45 +15237,108 @@ export function renderStudioHtml(appName: string, entryFile: string): string {
       }
       renderTreeInto(container, buildTree(items), 0);
     }
+    const BINARY_FILE_EXTENSIONS = new Set([
+      'png', 'jpg', 'jpeg', 'gif', 'webp', 'avif', 'ico', 'bmp', 'tif', 'tiff', 'psd',
+      'mp3', 'mp4', 'm4a', 'webm', 'wav', 'ogg', 'flac', 'mov', 'avi', 'mkv',
+      'woff', 'woff2', 'ttf', 'otf', 'eot',
+      'zip', 'gz', 'tgz', 'tar', 'rar', '7z', 'pdf', 'wasm',
+      'glb', 'fbx', 'hdr', 'exr', 'blend', 'bin', 'dat', 'db', 'sqlite',
+      'class', 'jar', 'exe', 'dll', 'so', 'dylib', 'node', 'pyc'
+    ]);
+
+    function setEditorNovaActionsEnabled(enabled) {
+      const applyBtn = document.getElementById('btn-save-code');
+      const revertBtn = document.getElementById('btn-revert-code');
+      if (applyBtn) {
+        applyBtn.disabled = !enabled;
+        applyBtn.title = enabled ? 'Apply edits to the running app (Ctrl+S)' : 'Nova editing is for .nv files';
+      }
+      if (revertBtn) {
+        revertBtn.disabled = !enabled;
+        revertBtn.title = enabled ? 'Revert to disk state' : 'Nova editing is for .nv files';
+      }
+      const select = document.getElementById('editor-component-select');
+      if (select) select.style.display = enabled ? '' : 'none';
+    }
+
+    function renderReadOnlyEditor(text) {
+      const ta = document.getElementById('code-textarea') || document.querySelector('#editor-wrapper textarea');
+      const display = document.getElementById('editor-code-display');
+      // A queued live analysis or highlight from the previous .nv document
+      // must not land on top of a read-only file (it used to overwrite the
+      // badge with "N Errors" after opening an asset).
+      if (typeof analyzeTimer !== 'undefined' && analyzeTimer) { clearTimeout(analyzeTimer); analyzeTimer = 0; }
+      if (typeof highlightRaf !== 'undefined' && highlightRaf) { cancelAnimationFrame(highlightRaf); highlightRaf = 0; }
+      if (ta) {
+        ta.value = text;
+        ta.readOnly = true;
+        ta.scrollTop = 0;
+        ta.scrollLeft = 0;
+      }
+      if (display) {
+        display.textContent = text;
+        display.scrollTop = 0;
+        display.scrollLeft = 0;
+      }
+      if (typeof updateEditorLineNumbers === 'function') {
+        updateEditorLineNumbers(text);
+      }
+      if (typeof setEditorDirty === 'function') {
+        setEditorDirty(false);
+      }
+      if (typeof showEditorDiagnostics === 'function') {
+        showEditorDiagnostics([]);
+      }
+      if (typeof editorGutter !== 'undefined' && editorGutter) {
+        editorGutter.scrollTop = 0;
+      }
+    }
+
     async function openProjectFile(filePath, rowEl) {
       activeTreePath = filePath;
       document.querySelectorAll('.tree-row.active-file').forEach(r => r.classList.remove('active-file'));
       if (rowEl) rowEl.classList.add('active-file');
-      // Component files go through the parse-verified source API; every other
-      // listed file opens read-only in the editor via the raw-file API.
-      if (/\\.(nv|nova)$/i.test(filePath)) {
-        // Pass the full relative path: the server resolves any nested file
-        // (stem-only lookups missed files outside root/src and used to load
-        // the entry file instead — the wrong document).
+      if (/\.(nv|nova)$/i.test(filePath)) {
+        readOnlyEditorFile = '';
+        setEditorNovaActionsEnabled(true);
         await loadEditorSource(filePath);
         const editorMode = document.getElementById('btn-view-code');
         if (editorMode) viewMode('code');
         return;
       }
-      try {
-        const res = await fetch('/__nova_api/files?file=' + encodeURIComponent(filePath));
-        if (!res.ok) return;
-        const data = await res.json();
-        if (!data.success || typeof data.content !== 'string') return;
-        const ta = document.getElementById('code-textarea') || document.querySelector('#editor-wrapper textarea');
-        if (!ta) return;
-        ta.value = data.content;
-        ta.readOnly = true;
-        editorRawSource = data.content;
-        editorBaseHash = '';
-        activeEditorComponent = '';
-        const nameEl = document.getElementById('editor-filename') || document.querySelector('.editor-tab-pill span');
-        if (nameEl) nameEl.textContent = filePath;
-        const badge = document.querySelector('.diag-badge-clean, .diag-badge-error');
-        if (badge) { badge.className = 'diag-badge-clean'; badge.textContent = 'Read-only \\u2014 Nova editing is for .nv files'; }
-        const editorMode = document.getElementById('btn-view-code');
-        if (editorMode) viewMode('code');
-        // The file stays read-only on focus: Nova's editing features (parse,
-        // compile, save) apply to .nv documents only. Any other file from any
-        // tech stack is view-only in this editor.
-      } catch (err) {
-        console.error('Failed to open the file:', err);
+      setEditorNovaActionsEnabled(false);
+      readOnlyEditorFile = filePath;
+      const nameEl = document.getElementById('editor-filename') || document.querySelector('.editor-tab-pill span');
+      if (nameEl) nameEl.textContent = filePath;
+      const ext = (filePath.split('.').pop() || '').toLowerCase();
+      if (BINARY_FILE_EXTENSIONS.has(ext)) {
+        renderReadOnlyEditor("// " + filePath + "\\n// Binary asset \\u2014 Nova code editor displays text sources only.\\n// Preview this file in the Browser view or open it in an external editor.");
+      } else {
+        try {
+          const res = await fetch('/__nova_api/files?file=' + encodeURIComponent(filePath));
+          const data = res.ok ? await res.json() : null;
+          if (data && data.success && typeof data.content === 'string') {
+            if (data.content.indexOf(String.fromCharCode(0)) !== -1) {
+              renderReadOnlyEditor("// " + filePath + "\\n// Binary asset \\u2014 Nova code editor displays text sources only.\\n// Preview this file in the Browser view or open it in an external editor.");
+            } else {
+              renderReadOnlyEditor(data.content);
+            }
+          } else {
+            renderReadOnlyEditor('// ' + filePath + '\\n// The file could not be read' + (res.ok ? '.' : ' (' + res.status + ').'));
+          }
+        } catch (err) {
+          console.error('Failed to open the file:', err);
+          renderReadOnlyEditor('// ' + filePath + '\\n// Failed to open the file.');
+        }
       }
+      const ta = document.getElementById('code-textarea') || document.querySelector('#editor-wrapper textarea');
+      editorRawSource = ta ? ta.value : '';
+      editorBaseHash = '';
+      activeEditorComponent = '';
+      const badge = document.getElementById('editor-diagnostics-badge') || document.querySelector('.diag-badge-clean, .diag-badge-error');
+      if (badge) { badge.className = 'diag-badge-clean'; badge.textContent = 'Read-only \u2014 Nova editing is for .nv files'; }
+      const editorMode = document.getElementById('btn-view-code');
+      if (editorMode) viewMode('code');
     }
     function onCommandSearch(value) {
       renderFileTree(value.trim());
@@ -15360,6 +15480,7 @@ export function renderStudioHtml(appName: string, entryFile: string): string {
     let editorRawSource = '';
     let editorBaseHash = '';
     let pendingConflict = null;
+    let readOnlyEditorFile = '';
 
     const studioStage = document.getElementById('studio-stage');
     const editorWrapper = document.getElementById('editor-wrapper');
@@ -15411,7 +15532,7 @@ export function renderStudioHtml(appName: string, entryFile: string): string {
       }
 
       if (mode === 'split' || mode === 'code') {
-        if (!editorRawSource) {
+        if (!editorRawSource && !readOnlyEditorFile) {
           loadEditorSource();
         }
       }
@@ -15510,6 +15631,8 @@ export function renderStudioHtml(appName: string, entryFile: string): string {
         if (!res.ok) return;
         const data = await res.json();
         if (data.success && typeof data.source === 'string') {
+          readOnlyEditorFile = '';
+          setEditorNovaActionsEnabled(true);
           editorRawSource = data.source;
           editorBaseHash = typeof data.hash === 'string' ? data.hash : '';
           // componentPath (e.g. src/pages/Home.nv) round-trips through saves;
@@ -15531,6 +15654,10 @@ export function renderStudioHtml(appName: string, entryFile: string): string {
 
     async function saveEditorSource() {
       if (!editorTextarea) return;
+      if (editorTextarea.readOnly) {
+        toast('This file is read-only \u2014 Nova editing is for .nv files.');
+        return;
+      }
       const source = editorTextarea.value;
       const btn = document.getElementById('btn-save-code');
       if (btn) btn.textContent = 'Applying...';
@@ -15668,6 +15795,7 @@ export function renderStudioHtml(appName: string, entryFile: string): string {
     }
 
     function switchEditorComponent(comp) {
+      if (readOnlyEditorFile) return;
       if (isEditorDirty) {
         if (!confirm('You have unsaved changes in ' + (editorFilename?.textContent || 'the current file') + '. Discard and switch?')) {
           if (editorComponentSelect) editorComponentSelect.value = activeEditorComponent;
@@ -15699,6 +15827,13 @@ export function renderStudioHtml(appName: string, entryFile: string): string {
       if (tabBtnTimeline) tabBtnTimeline.classList.toggle('active', tab === 'timeline');
       if (tabBtnMotion) tabBtnMotion.classList.toggle('active', tab === 'motion');
       if (tabBtnTheme) tabBtnTheme.classList.toggle('active', tab === 'theme');
+
+      const inspector = document.querySelector('.workspace > .inspector-sidebar');
+      if (inspector && inspector.classList.contains('hidden')) {
+        inspector.classList.remove('hidden');
+        const btn = document.getElementById('lt-inspector');
+        if (btn) btn.classList.remove('active');
+      }
 
       if (tab === 'state') {
         if (inspectorSectionTitle) inspectorSectionTitle.textContent = 'Live State & Props Inspector';
@@ -15794,7 +15929,7 @@ export function renderStudioHtml(appName: string, entryFile: string): string {
           }
         }
 
-        if (!isEditorDirty && (currentViewMode === 'split' || currentViewMode === 'code')) {
+        if (!isEditorDirty && !readOnlyEditorFile && (currentViewMode === 'split' || currentViewMode === 'code')) {
           loadEditorSource();
         }
 
@@ -19060,6 +19195,7 @@ export function renderStudioHtml(appName: string, entryFile: string): string {
         });
       };
       editorTextarea.addEventListener('input', () => {
+        if (editorTextarea.readOnly) return;
         const val = editorTextarea.value;
         scheduleHighlight(val);
         setEditorDirty(val !== editorRawSource);
@@ -19077,6 +19213,13 @@ export function renderStudioHtml(appName: string, entryFile: string): string {
       });
 
       editorTextarea.addEventListener('keydown', (e) => {
+        if (editorTextarea.readOnly) {
+          if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
+            e.preventDefault();
+            toast('This file is read-only \u2014 Nova editing is for .nv files.');
+          }
+          return;
+        }
         if (e.key === 'Tab') {
           e.preventDefault();
           const start = editorTextarea.selectionStart;
